@@ -7,6 +7,8 @@ import random
 from typing import TYPE_CHECKING, Generator, List, Literal, NamedTuple
 
 if TYPE_CHECKING:
+    from wandb.sdk.artifacts.artifact import Artifact
+
     from art.dev import TrainSFTConfig as DevTrainSFTConfig
     from art.model import TrainableModel
     from art.trajectories import Trajectory
@@ -339,9 +341,29 @@ def iterate_file(
                 yield traj
 
 
+def _download_jsonl(dataset_artifact: "str | Artifact") -> str:
+    from pathlib import Path
+
+    from art.utils import wandb_sdk
+
+    artifact = (
+        wandb_sdk.api().artifact(wandb_sdk.artifact_path(dataset_artifact))
+        if isinstance(dataset_artifact, str)
+        else dataset_artifact
+    )
+    jsonl_files = sorted(Path(artifact.download()).rglob("*.jsonl"))
+    if len(jsonl_files) != 1:
+        raise ValueError(
+            f"Expected one .jsonl file in artifact {artifact.name}, found "
+            f"{len(jsonl_files)}. Download it yourself and pass file_path along "
+            "with dataset_artifact."
+        )
+    return str(jsonl_files[0])
+
+
 async def train_sft_from_file(
     model: "TrainableModel",
-    file_path: str,
+    file_path: str | None = None,
     epochs: int = 1,
     batch_size: int = 2,
     peak_lr: float = 2e-4,
@@ -354,6 +376,7 @@ async def train_sft_from_file(
     shuffle_buffer_size: int = 10000,
     log_metrics: bool = True,
     assistant_turns: Literal["all", "last"] = "all",
+    dataset_artifact: "str | Artifact | None" = None,
 ) -> None:
     """
     Train a model using supervised fine-tuning from a JSONL file.
@@ -365,6 +388,7 @@ async def train_sft_from_file(
         file_path: Path to JSONL file containing training data. Each line should have:
                    - messages: List of chat messages
                    - tools: Optional list of tools
+                   May be omitted if dataset_artifact is given.
         epochs: Number of times to iterate over the dataset. Default: 1
         batch_size: Number of trajectories per batch. Default: 2
         peak_lr: Peak learning rate. Default: 2e-4
@@ -381,6 +405,11 @@ async def train_sft_from_file(
         assistant_turns: Which assistant turns contribute to the training loss.
             Use "last" to train only on the final assistant turn in each trajectory.
             Default: "all".
+        dataset_artifact: W&B dataset artifact the training data comes from, as an
+            Artifact or a path such as "wandb-registry-<registry>/<collection>:latest".
+            It is recorded as an input of the model's run so that checkpoints show
+            the dataset in their lineage. If file_path is omitted, the artifact is
+            downloaded and its only .jsonl file is used.
 
     Example:
         await train_sft_from_file(
@@ -391,7 +420,16 @@ async def train_sft_from_file(
             peak_lr=2e-4,
             assistant_turns="last",
         )
+
+        await train_sft_from_file(
+            model=model,
+            dataset_artifact="wandb-registry-datasets/my-sft-data:latest",
+        )
     """
+    if file_path is None:
+        if dataset_artifact is None:
+            raise ValueError("Provide file_path or dataset_artifact")
+        file_path = _download_jsonl(dataset_artifact)
     from art.types import TrainSFTConfig
 
     row_count = get_file_row_count(file_path)
@@ -458,4 +496,5 @@ async def train_sft_from_file(
         _config=_config,
         verbose=verbose,
         log_metrics=log_metrics,
+        input_artifacts=[dataset_artifact] if dataset_artifact is not None else None,
     )

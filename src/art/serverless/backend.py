@@ -618,6 +618,12 @@ class ServerlessBackend:
                 settings=wandb_sdk.settings(api_key=self._client.api_key),
             )
             try:
+                for input_artifact in dev_config.get("input_artifacts", []):
+                    run.use_artifact(
+                        wandb_sdk.artifact_path(input_artifact)
+                        if isinstance(input_artifact, str)
+                        else input_artifact
+                    )
                 artifact = wandb_sdk.artifact(
                     artifact_name,
                     type="dataset",

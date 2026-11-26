@@ -117,6 +117,94 @@ async def test_train_sft_from_file_forwards_assistant_turns():
     assert config.assistant_turns == "last"
 
 
+def _mock_model() -> tuple[TrainableModel[Any, dict[str, Any]], AsyncMock]:
+    train_sft = AsyncMock()
+    model = cast(
+        TrainableModel[Any, dict[str, Any]],
+        SimpleNamespace(train_sft=train_sft),
+    )
+    return model, train_sft
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_records_dataset_artifact():
+    jsonl_file = create_temp_jsonl(2)
+    model, train_sft = _mock_model()
+
+    try:
+        await train_sft_from_file(
+            model=model,
+            file_path=str(jsonl_file),
+            dataset_artifact="wandb-registry-datasets/sft-data:latest",
+        )
+    finally:
+        jsonl_file.unlink()
+
+    await_args = train_sft.await_args
+    assert await_args is not None
+    assert await_args.kwargs["input_artifacts"] == [
+        "wandb-registry-datasets/sft-data:latest"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_without_dataset_artifact_records_nothing():
+    jsonl_file = create_temp_jsonl(2)
+    model, train_sft = _mock_model()
+
+    try:
+        await train_sft_from_file(model=model, file_path=str(jsonl_file))
+    finally:
+        jsonl_file.unlink()
+
+    await_args = train_sft.await_args
+    assert await_args is not None
+    assert await_args.kwargs["input_artifacts"] is None
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_downloads_dataset_artifact(tmp_path: Path):
+    jsonl_file = create_temp_jsonl(4)
+    (tmp_path / "nested").mkdir()
+    jsonl_file.rename(tmp_path / "nested" / "train.jsonl")
+    dataset = SimpleNamespace(name="sft-data:v0", download=lambda: str(tmp_path))
+    model, train_sft = _mock_model()
+
+    await train_sft_from_file(
+        model=model,
+        dataset_artifact=dataset,  # type: ignore[arg-type]
+        batch_size=2,
+    )
+
+    await_args = train_sft.await_args
+    assert await_args is not None
+    assert len(list(await_args.args[0])) == 4
+    assert await_args.kwargs["input_artifacts"] == [dataset]
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_rejects_ambiguous_dataset_artifact(
+    tmp_path: Path,
+):
+    (tmp_path / "a.jsonl").write_text("")
+    (tmp_path / "b.jsonl").write_text("")
+    dataset = SimpleNamespace(name="sft-data:v0", download=lambda: str(tmp_path))
+    model, train_sft = _mock_model()
+
+    with pytest.raises(ValueError, match="Expected one .jsonl file"):
+        await train_sft_from_file(model=model, dataset_artifact=dataset)  # type: ignore[arg-type]
+    train_sft.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_requires_a_data_source():
+    model, train_sft = _mock_model()
+
+    with pytest.raises(ValueError, match="file_path or dataset_artifact"):
+        await train_sft_from_file(model=model)
+    train_sft.assert_not_awaited()
+
+
 def test_lr_schedule_warmup_not_zero():
     """Test that warmup doesn't start at lr=0."""
     lrs = create_lr_schedule(
