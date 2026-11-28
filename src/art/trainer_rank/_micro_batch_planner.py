@@ -793,37 +793,116 @@ def _search_next_micro_batch(
         return result
 
     rejected_widths: set[int] = set()
+    width_recovery_attempted = False
+
+    def _can_reclaim_native_cache(check: _MemoryCheck) -> bool:
+        if self.device.type != "cuda" or not _impl.torch.cuda.is_available():
+            return False
+        state = self._recovery_state()
+        local_eligible = float(state.owner is None and not state.invalid)
+        local_required = (
+            check.estimated_required_bytes
+            if check.local_required_bytes is None
+            else check.local_required_bytes
+        )
+        local_available = (
+            check.available_bytes
+            if check.local_available_bytes is None
+            else check.local_available_bytes
+        )
+        local_needs = 0.0
+        if local_available >= local_required:
+            local_can_fit = 1.0
+        else:
+            local_can_fit = 0.0
+            try:
+                if _impl.torch.cuda.get_allocator_backend() == "native":
+                    allocated = int(_impl.torch.cuda.memory_allocated(self.device))
+                    reserved = int(_impl.torch.cuda.memory_reserved(self.device))
+                    reclaimable = max(0, reserved - allocated)
+                    cap_blocks = False
+                    if _impl.os.environ.get(_impl._TEST_HOOKS_ENV) == "1":
+                        limit = _impl.os.environ.get(_impl._TEST_MEMORY_LIMIT_ENV)
+                        if limit:
+                            cap_blocks = local_required > max(0, int(limit) - allocated)
+                    if reclaimable > 0 and not cap_blocks:
+                        local_needs = 1.0
+                        if local_available + reclaimable >= local_required:
+                            local_can_fit = 1.0
+            except Exception:
+                local_can_fit = 0.0
+                local_needs = 0.0
+        reduced = self._recovery_reduce(
+            [local_can_fit, -local_needs, local_eligible],
+            op="MIN",
+            sync_across_dp=True,
+        )
+        return reduced[0] == 1.0 and reduced[1] < 0.0 and reduced[2] == 1.0
 
     def fits(width: int) -> tuple[bool, bool]:
+        nonlocal exact_failed_width, width_recovery_attempted
         width = normalize(width)
-        result = estimate(width)
-        if result is None:
-            # Estimator unavailable (device inputs, or CP per-rank floors):
-            # admit on the materialized plan, trying the cost-optimal
-            # layouts first and the memory-minimal layouts if those do not
-            # fit or fall outside the profile's trust window.
-            def price(plan: _FlatForwardPlan) -> tuple[_MemoryCheck, bool, bool]:
-                check = self._memory_check(
-                    plan, sync_across_dp=True, sync_planning_errors=True
-                )
-                trusted = self._all_ranks_have_memory_profile(
-                    packed_tokens=plan.packed_tokens,
-                    signature=plan.signature,
-                )
-                profiled = self._all_ranks_true(plan.signature in self._memory_profiles)
-                return check, trusted, profiled
+        for attempt in range(2):
+            prev_layout_mode = layout_modes.get(width)
+            result = estimate(width)
+            if result is None:
+                # Estimator unavailable (device inputs, or CP per-rank floors):
+                # admit on the materialized plan, trying the cost-optimal
+                # layouts first and the memory-minimal layouts if those do not
+                # fit or fall outside the profile's trust window.
+                def price(plan: _FlatForwardPlan) -> tuple[_MemoryCheck, bool, bool]:
+                    check = self._memory_check(
+                        plan, sync_across_dp=True, sync_planning_errors=True
+                    )
+                    trusted = self._all_ranks_have_memory_profile(
+                        packed_tokens=plan.packed_tokens,
+                        signature=plan.signature,
+                    )
+                    profiled = self._all_ranks_true(
+                        plan.signature in self._memory_profiles
+                    )
+                    return check, trusted, profiled
 
-            plan = materialize(width)
-            check, trusted, profiled = price(plan)
-            if (not check.fits or (profiled and not trusted)) and not layout_modes.get(
-                width, False
-            ):
-                layout_modes[width] = True
-                plans.pop(width, None)
                 plan = materialize(width)
                 check, trusted, profiled = price(plan)
-        else:
-            check, trusted, profiled = result
+                if (
+                    not check.fits or (profiled and not trusted)
+                ) and not layout_modes.get(width, False):
+                    layout_modes[width] = True
+                    plans.pop(width, None)
+                    plan = materialize(width)
+                    check, trusted, profiled = price(plan)
+            else:
+                check, trusted, profiled = result
+            if (
+                attempt == 0
+                and not check.fits
+                and not width_recovery_attempted
+                and _can_reclaim_native_cache(check)
+            ):
+                # A wider microbatch failed only because PyTorch's native
+                # caching allocator retains idle reserved blocks that are
+                # excluded from physical free memory. Reclaim once under the
+                # shared recovery budget before splitting the batch.
+                width_recovery_attempted = True
+                with self._cache_recovery_episode() as (owner, started):
+                    recovered = self._try_cache_recovery(
+                        check,
+                        sync_across_dp=True,
+                        owner=owner,
+                        started=started,
+                    )
+                if recovered:
+                    estimates.clear()
+                    checked_plans.clear()
+                    exact_failed_width = None
+                    if prev_layout_mode is None:
+                        layout_modes.pop(width, None)
+                    else:
+                        layout_modes[width] = prev_layout_mode
+                    plans.pop(width, None)
+                    continue
+            break
         if width in plans:
             checked_plans[width] = check
         if not check.fits:
