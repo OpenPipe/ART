@@ -21,6 +21,7 @@ from torch._dynamo.utils import counters
 _PATCH_APPLIED = False
 _TILE_PATCH_APPLIED = False
 _DQ_POSTPROCESS_PATCH_APPLIED = False
+_SM90_PACK_GQA_PATCH_APPLIED = False
 _DETERMINISTIC_BWD_PATCH_APPLIED = False
 _FLASH_TRITON_BACKWARD_HEAD_DIMS = frozenset({64})
 _FLASH_BACKWARD_COMPATIBILITY_KEY = "bwd_ART_TRITON_BACKWARD_VERSION"
@@ -205,6 +206,108 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
     _DQ_POSTPROCESS_PATCH_APPLIED = True
 
 
+def _should_disable_sm90_pack_gqa(
+    *,
+    arch: int,
+    head_dim: int,
+    head_dim_v: int,
+    qhead_per_kvhead: int,
+    tile_m: int,
+) -> bool:
+    """Disable SM90 FA4 `pack_gqa` when `tile_m % qhead_per_kvhead != 0` on wide heads.
+
+    In FA4 CuTe DSL (`flash_fwd_sm90.py`), `pack_gqa=True` with `tile_m % qhead_per_kvhead != 0`
+    (e.g. Qwen3.8-27B `head_dim=256`, `GQA=6`, `tile_m=128`) disables TMA Q/O loads and lowers
+    MMA warpgroup registers from 240 to 224, triggering inner-loop register spilling and a ~6x
+    forward throughput cliff (~113 vs ~685 TFLOP/s). Passing `pack_gqa=False` keeps TMA Q/O and
+    240 MMA registers with bit-identical output and LSE.
+    """
+    return (
+        int(arch) // 10 == 9
+        and int(qhead_per_kvhead) > 1
+        and max(int(head_dim), int(head_dim_v)) > 128
+        and int(tile_m) > 0
+        and int(tile_m) % int(qhead_per_kvhead) != 0
+    )
+
+
+def _apply_flash_sm90_pack_gqa_patch() -> None:
+    global _SM90_PACK_GQA_PATCH_APPLIED
+    if _SM90_PACK_GQA_PATCH_APPLIED:
+        return
+
+    try:
+        import flash_attn.cute.interface as cute_interface  # ty: ignore[unresolved-import]
+    except ModuleNotFoundError:
+        _SM90_PACK_GQA_PATCH_APPLIED = True
+        return
+
+    cute_interface_any = cast(Any, cute_interface)
+    original_flash_attn_fwd = cute_interface_any._flash_attn_fwd
+
+    def flash_attn_fwd_art(
+        q: Any,
+        k: Any,
+        v: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        pack_gqa = kwargs.get("pack_gqa")
+        if pack_gqa is None and len(args) < 19:
+            try:
+                _arch = kwargs.get("_arch")
+                arch = cute_interface_any._get_device_arch() if _arch is None else _arch
+                num_head = int(q.shape[-2])
+                num_head_kv = int(k.shape[-2])
+                head_dim = int(q.shape[-1])
+                head_dim_v = int(v.shape[-1])
+                if num_head_kv > 0 and num_head % num_head_kv == 0:
+                    qhead_per_kvhead = num_head // num_head_kv
+                    tile_mn = kwargs.get("tile_mn")
+                    if tile_mn is not None:
+                        tile_m = int(tile_mn[0])
+                    elif int(arch) // 10 == 9:
+                        causal_eff, local_eff, _, _ = (
+                            cute_interface_any._resolve_causal_local_window(
+                                bool(kwargs.get("causal", False)),
+                                kwargs.get("window_size_left"),
+                                kwargs.get("window_size_right"),
+                                kwargs.get("mask_mod"),
+                            )
+                        )
+                        tile_m = int(
+                            cute_interface_any._tile_size_fwd_sm90(
+                                head_dim,
+                                head_dim_v,
+                                causal_eff,
+                                local_eff,
+                                kwargs.get("block_sparse_tensors") is not None,
+                            ).m_block_size
+                        )
+                    else:
+                        tile_m = 0
+                    if _should_disable_sm90_pack_gqa(
+                        arch=int(arch),
+                        head_dim=head_dim,
+                        head_dim_v=head_dim_v,
+                        qhead_per_kvhead=qhead_per_kvhead,
+                        tile_m=tile_m,
+                    ):
+                        kwargs = {**kwargs, "pack_gqa": False}
+            except Exception:
+                pass
+        return original_flash_attn_fwd(q, k, v, *args, **kwargs)
+
+    if hasattr(original_flash_attn_fwd, "compile_cache"):
+        setattr(
+            flash_attn_fwd_art,
+            "compile_cache",
+            original_flash_attn_fwd.compile_cache,
+        )
+    cute_interface_any._flash_attn_fwd = flash_attn_fwd_art
+    _SM90_PACK_GQA_PATCH_APPLIED = True
+
+
 def _patched_flash_backward_template_source(source: str) -> str:
     patched = source
     kernel_replacements = (
@@ -246,6 +349,7 @@ def apply_flash_flex_dlse_patch() -> None:
     global _PATCH_APPLIED
     _apply_flash_flex_block_sparse_tile_patch()
     _apply_flash_block_sparse_dq_postprocess_patch()
+    _apply_flash_sm90_pack_gqa_patch()
     if _PATCH_APPLIED:
         return
 
