@@ -1249,22 +1249,52 @@ def _hidden_layout_exchange_context(
     tp_rank = _tp_rank(projection)
     tp_cp_group = _default_tp_cp_group(plan.cp_size, tp_size)
     tp_cp_rank = _group_rank(tp_cp_group)
-    sharded_forward = shard_cp_exchange_plan_for_sequence_parallel(
-        forward_plan,
-        cp_rank=int(plan.cp_rank),
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        tp_cp_rank=tp_cp_rank,
-        device=_exchange_plan_device(forward_plan),
+    fwd_device = _exchange_plan_device(forward_plan)
+    bwd_device = _exchange_plan_device(backward_plan)
+    fwd_cache_key = (
+        int(plan.cp_rank),
+        tp_rank,
+        tp_size,
+        tp_cp_rank,
+        str(fwd_device),
     )
-    sharded_backward = shard_cp_exchange_plan_for_sequence_parallel(
-        backward_plan,
-        cp_rank=int(plan.cp_rank),
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        tp_cp_rank=tp_cp_rank,
-        device=_exchange_plan_device(backward_plan),
+    bwd_cache_key = (
+        int(plan.cp_rank),
+        tp_rank,
+        tp_size,
+        tp_cp_rank,
+        str(bwd_device),
     )
+    fwd_cache = getattr(forward_plan, "_sp_plan_cache", None)
+    sharded_forward = (
+        fwd_cache.get(fwd_cache_key) if isinstance(fwd_cache, dict) else None
+    )
+    if sharded_forward is None:
+        sharded_forward = shard_cp_exchange_plan_for_sequence_parallel(
+            forward_plan,
+            cp_rank=int(plan.cp_rank),
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_cp_rank=tp_cp_rank,
+            device=fwd_device,
+        )
+        if isinstance(fwd_cache, dict):
+            fwd_cache[fwd_cache_key] = sharded_forward
+    bwd_cache = getattr(backward_plan, "_sp_plan_cache", None)
+    sharded_backward = (
+        bwd_cache.get(bwd_cache_key) if isinstance(bwd_cache, dict) else None
+    )
+    if sharded_backward is None:
+        sharded_backward = shard_cp_exchange_plan_for_sequence_parallel(
+            backward_plan,
+            cp_rank=int(plan.cp_rank),
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_cp_rank=tp_cp_rank,
+            device=bwd_device,
+        )
+        if isinstance(bwd_cache, dict):
+            bwd_cache[bwd_cache_key] = sharded_backward
     return (
         sharded_forward.plan,
         sharded_backward.plan,

@@ -63,6 +63,83 @@ def pre_process_bwd_summary_multi(
     return summary
 
 
+def _select_transition_tile_and_stages(
+    *,
+    key_block: int,
+    major: int,
+    shared_limit: int,
+) -> tuple[int, int, int]:
+    """Choose `(BT, BC, num_stages)` for `_summary_transition_kernel` within device shared memory."""
+    # Prefer 2-stage software pipelining with BT=64, BC=32 when SMEM allows
+    # (SM90/SM100/SM103 at all widths up to BK=256; SM120 up to BK=64).
+    stage2_smem_estimate = (
+        4 * (2 * 64 * key_block + max(64, key_block) * 32 + key_block * 64) + 1024
+    )
+    if stage2_smem_estimate <= shared_limit:
+        return 64, 32, 2
+
+    # Fall back to single-stage tiling for tight shared-memory limits (e.g. SM120 BK>=128).
+    # For BK>=256 under tight SMEM (<104 KiB), narrow BC to 16 so tf32x3 fits cleanly on SM90/SM120.
+    col_block = 16 if key_block >= 256 and shared_limit < 106_496 else 32
+    token_block = 16 if key_block >= 256 else 64
+    if major >= 12 and key_block >= 256:
+        token_block = 16
+    while (
+        4
+        * max(
+            2 * token_block * key_block,
+            key_block * (token_block + 2 * col_block),
+            token_block * (key_block + col_block) + key_block * col_block,
+        )
+        + 512
+        > shared_limit
+    ):
+        token_block //= 2
+        if token_block < 16:
+            raise ValueError("Insufficient device shared memory for GDN transition")
+    return token_block, col_block, 1
+
+
+def _select_transition_num_splits(
+    *,
+    tokens: int,
+    heads: int,
+    key_dim: int,
+    sequences: int,
+) -> int:
+    """Choose associative chunk-split factor to saturate SMs on long CP rank shards."""
+    avg_tokens = tokens // max(sequences, 1)
+    avg_chunks = triton.cdiv(avg_tokens, 64)
+    if avg_chunks < 128 or sequences > 4:
+        return 1
+    # Cap temporary partial-product buffer at 64 MiB.
+    max_temp_bytes = 64 * 1024 * 1024
+    per_split_bytes = sequences * heads * key_dim * key_dim * 4
+    if per_split_bytes <= 0 or per_split_bytes * 2 > max_temp_bytes:
+        return 1
+    max_splits = min(8, avg_chunks // 32, max_temp_bytes // per_split_bytes)
+    splits = 1
+    while splits * 2 <= max_splits:
+        splits *= 2
+    return splits
+
+
+def _compose_transition_splits(partials: Tensor, *, reverse: bool) -> Tensor:
+    """Tree-reduce `[S_seq, num_splits, H, K, K]` partial transition matrices in FP64."""
+    cur = partials.double()
+    while int(cur.shape[1]) > 1:
+        count = int(cur.shape[1])
+        pairs = count // 2
+        first = cur[:, 0 : 2 * pairs : 2]
+        second = cur[:, 1 : 2 * pairs : 2]
+        merged = torch.matmul(first, second) if reverse else torch.matmul(second, first)
+        if count % 2 == 1:
+            cur = torch.cat((merged, cur[:, -1:]), dim=1)
+        else:
+            cur = merged
+    return cur[:, 0].to(dtype=torch.float32)
+
+
 def fill_summary_transition(
     summary: Tensor,
     *,
@@ -75,35 +152,61 @@ def fill_summary_transition(
     """Form the rank carry in FP32 without rounding decays or matrix products.
 
     FLA still computes the affine offset with its production local recurrence.
-    Only the transition matrix uses IEEE FP32 contractions. Apply its
-    low-rank factors directly to avoid materializing a dense chunk matrix.
+    The transition matrix keeps scalar chunk decays in exact FP32 and runs its
+    low-rank WY contractions in Tensor-Core `tf32x3` (exact FP32 precision) to
+    avoid materializing dense chunk matrices or stalling on FP32 SIMT cores.
+    Long shards split chunks associatively across CTAs and compose partial
+    products in FP64.
     """
     _, tokens, heads, key_dim = k.shape
     value_dim = summary.shape[-1] - key_dim
     sequences = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
     key_block = max(16, triton.next_power_of_2(key_dim))
     properties = torch.cuda.get_device_properties(k.device)
-    # SM120 has less shared memory than Hopper and datacenter Blackwell.
-    # Stage one token tile at a time. Bound the FP32 operand staging,
-    # the carry/product tiles when splitting a
-    # chunk, and BT x (BK + BC) for small keys, plus scratch.
-    token_block = 32 if properties.major >= 12 and key_block >= 256 else 64
-    shared_limit = properties.shared_memory_per_block_optin
-    while (
-        4
-        * max(
-            2 * token_block * key_block,
-            key_block * (token_block + 2 * 32),
-            token_block * (key_block + 32) + key_block * 32,
+    token_block, col_block, num_stages = _select_transition_tile_and_stages(
+        key_block=key_block,
+        major=int(properties.major),
+        shared_limit=int(properties.shared_memory_per_block_optin),
+    )
+    num_splits = _select_transition_num_splits(
+        tokens=int(tokens),
+        heads=int(heads),
+        key_dim=int(key_dim),
+        sequences=int(sequences),
+    )
+    if num_splits > 1:
+        partials = k.new_empty(
+            (sequences, num_splits, heads, key_dim, key_dim),
+            dtype=torch.float32,
         )
-        + 512
-        > shared_limit
-    ):
-        token_block //= 2
-        if token_block < 16:
-            raise ValueError("Insufficient device shared memory for GDN transition")
+        split_kernel = cast(Any, _summary_transition_split_kernel)
+        split_kernel[(triton.cdiv(key_dim, col_block), heads, sequences * num_splits)](
+            k,
+            w,
+            g,
+            partials,
+            cu_seqlens,
+            tokens,
+            heads,
+            key_dim,
+            BK=key_block,
+            BC=col_block,
+            BT=token_block,
+            NUM_SPLITS=num_splits,
+            IS_VARLEN=cu_seqlens is not None,
+            REVERSE=reverse,
+            num_warps=4,
+            num_stages=num_stages,
+        )
+        reduced = _compose_transition_splits(partials, reverse=reverse)
+        if summary.ndim == 3:
+            summary[..., value_dim:].copy_(reduced[0])
+        else:
+            summary[..., value_dim:].copy_(reduced)
+        return
+
     kernel = cast(Any, _summary_transition_kernel)
-    kernel[(triton.cdiv(key_dim, 32), heads, sequences)](
+    kernel[(triton.cdiv(key_dim, col_block), heads, sequences)](
         k,
         w,
         g,
@@ -114,12 +217,12 @@ def fill_summary_transition(
         key_dim,
         value_dim,
         BK=key_block,
-        BC=32,
+        BC=col_block,
         BT=token_block,
         IS_VARLEN=cu_seqlens is not None,
         REVERSE=reverse,
         num_warps=4,
-        num_stages=1,
+        num_stages=num_stages,
     )
 
 
@@ -170,14 +273,80 @@ def _summary_transition_kernel(
             gates = tl.load(G_ptr + (bos + positions) * H + head, valid, other=0)
             key = key * tl.where(valid, exp(gate_last - gates), 0)[:, None]
             if REVERSE:
-                projected = tl.dot(key, matrix, input_precision="ieee")
-                product += tl.dot(tl.trans(wy), projected, input_precision="ieee")
+                projected = tl.dot(key, matrix, input_precision="tf32x3")
+                product += tl.dot(tl.trans(wy), projected, input_precision="tf32x3")
             else:
-                projected = tl.dot(wy, matrix, input_precision="ieee")
-                product += tl.dot(tl.trans(key), projected, input_precision="ieee")
+                projected = tl.dot(wy, matrix, input_precision="tf32x3")
+                product += tl.dot(tl.trans(key), projected, input_precision="tf32x3")
         matrix = exp(gate_last) * matrix - product
     offsets = ((sequence * H + head) * K + row[:, None]) * (V + K) + V + col[None, :]
     tl.store(Summary + offsets, matrix, (row[:, None] < K) & (col[None, :] < K))
+
+
+@triton.jit(do_not_specialize=["T"])
+def _summary_transition_split_kernel(
+    K_ptr,
+    W_ptr,
+    G_ptr,
+    Out_ptr,
+    Cu,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    BC: tl.constexpr,
+    BT: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    REVERSE: tl.constexpr,
+):
+    column, head = tl.program_id(0), tl.program_id(1)
+    seq_and_split = tl.program_id(2)
+    split_id = seq_and_split % NUM_SPLITS
+    sequence = (seq_and_split // NUM_SPLITS).to(tl.int64)
+    if IS_VARLEN:
+        bos = tl.load(Cu + sequence).to(tl.int64)
+        eos = tl.load(Cu + sequence + 1).to(tl.int64)
+    else:
+        bos, eos = tl.full((), 0, tl.int64), T.to(tl.int64)
+    length = eos - bos
+    total_chunks = tl.cdiv(length, 64)
+    chunks_per_split = tl.cdiv(total_chunks, NUM_SPLITS)
+    c_begin = split_id * chunks_per_split
+    c_end = tl.minimum(c_begin + chunks_per_split, total_chunks)
+    row = tl.arange(0, BK)
+    col = column * BC + tl.arange(0, BC)
+    token = tl.arange(0, BT)
+    matrix = tl.where(row[:, None] == col[None, :], 1.0, 0.0)
+    count = tl.maximum(c_end - c_begin, 0)
+    for step in range(count):
+        chunk = (c_end - 1 - step) if REVERSE else (c_begin + step)
+        last = tl.minimum((chunk + 1) * 64, length) - 1
+        gate_last = tl.load(G_ptr + (bos + last) * H + head)
+        product = tl.full((BK, BC), 0, tl.float32)
+        for part in range(64 // BT):
+            positions = chunk * 64 + part * BT + token
+            valid = positions < length
+            offsets = ((bos + positions[:, None]) * H + head) * K + row[None, :]
+            key = tl.load(
+                K_ptr + offsets, valid[:, None] & (row[None, :] < K), other=0
+            ).to(tl.float32)
+            wy = tl.load(
+                W_ptr + offsets, valid[:, None] & (row[None, :] < K), other=0
+            ).to(tl.float32)
+            gates = tl.load(G_ptr + (bos + positions) * H + head, valid, other=0)
+            key = key * tl.where(valid, exp(gate_last - gates), 0)[:, None]
+            if REVERSE:
+                projected = tl.dot(key, matrix, input_precision="tf32x3")
+                product += tl.dot(tl.trans(wy), projected, input_precision="tf32x3")
+            else:
+                projected = tl.dot(wy, matrix, input_precision="tf32x3")
+                product += tl.dot(tl.trans(key), projected, input_precision="tf32x3")
+        matrix = exp(gate_last) * matrix - product
+    out_offsets = (
+        ((sequence * NUM_SPLITS + split_id) * H + head) * K + row[:, None]
+    ) * K + col[None, :]
+    tl.store(Out_ptr + out_offsets, matrix, (row[:, None] < K) & (col[None, :] < K))
 
 
 @triton.heuristics(
