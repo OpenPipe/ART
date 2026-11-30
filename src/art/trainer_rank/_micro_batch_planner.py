@@ -481,11 +481,16 @@ def _split_chunk_lower_cost(
         // signature.topology[2],
     )
     profile = self._memory_profiles.get(signature)
+    ratio_trust = (
+        _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if _impl._no_grad_packed_priced(signature)
+        else _impl._MEMORY_PROFILE_TRUST_GROWTH
+    )
     if (
         profile is not None
         and profile.retained_compute_bytes_per_token is not None
         and logical_tokens / max(1, packed_tokens)
-        > profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH
+        > profile.logical_per_packed * ratio_trust
         and logical_tokens
         / max(
             1,
@@ -494,7 +499,7 @@ def _split_chunk_lower_cost(
                 profile.packed_tokens * _impl._MEMORY_PROFILE_TRUST_GROWTH,
             ),
         )
-        <= profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH
+        <= profile.logical_per_packed * ratio_trust
     ):
         # A larger layout may trust retained compute where full sharing
         # cannot. Its full-required retention is not a pruning lower bound.

@@ -27,12 +27,13 @@ from art.trainer_rank import (
 RATE = 85_000
 WORKSPACE = 300_000_000
 # These are deliberately inflated flag-off admission operands after one tiny
-# wave, ordered as 8K, 32K, shared-prompt plan. Each row starts a fresh ladder.
-OFF_WARM_BEFORE = (2_085_988_044, 8_343_952_179, 1_845_610_516)
+# wave, ordered as 8K, 32K, shared-prompt plan (no_grad packed-priced at 3,648
+# physical tokens). Each row starts a fresh ladder.
+OFF_WARM_BEFORE = (2_085_988_044, 8_343_952_179, 928_932_391)
 OFF_WARM_AFTER = {
-    8: (338_685_952_000, 1_354_743_808_000, 299_657_688_000),
-    16: (169_725_952_000, 678_903_808_000, 150_167_688_000),
-    32: (85_245_952_000, 340_983_808_000, 75_422_688_000),
+    8: (338_685_952_000, 1_354_743_808_000, 150_821_103_840),
+    16: (169_725_952_000, 678_903_808_000, 75_581_103_840),
+    32: (85_245_952_000, 340_983_808_000, 37_961_103_840),
 }
 
 

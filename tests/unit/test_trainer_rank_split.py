@@ -618,7 +618,17 @@ def test_retained_ratio_lower_bound_reaches_exact_split_admission(
     # full-sharing rows. The latter crosses the retained-ratio limit; the
     # smaller profile also puts no-sharing beyond the packed-profile window.
     requests = _retained_ratio_requests()
-    requests += [replace(request, no_grad=True) for request in requests]
+    # Keep the second child outside packed pricing (wide 17-column no_grad
+    # targets) so its full-sharing layout still crosses the 8x retained-ratio
+    # limit and exercises the split-ladder relaxation and 4-subforward path.
+    requests += [
+        replace(
+            request,
+            no_grad=True,
+            target_tokens=request.target_tokens.unsqueeze(-1).repeat(1, 17),
+        )
+        for request in requests
+    ]
     children = [rank._plan_flat_forward(requests[i : i + 16]) for i in (0, 16)]
     parent = rank._plan_flat_forward(requests)
     rank._memory_profiles[parent.signature] = _MemoryProfile(16 * 131_072, 16_000)
