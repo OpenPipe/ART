@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import sys
 from types import MethodType
 from typing import Any, Callable, Iterable, Literal, NamedTuple, Sequence, cast
 
@@ -50,12 +51,26 @@ class _GdnIslandBoundary(NamedTuple):
 
 
 class _GdnRuntimeState:
-    __slots__ = ("active_shape_key", "hidden_layout", "original_shapes")
+    __slots__ = (
+        "active_shape_key",
+        "hidden_layout",
+        "original_shapes",
+        "recompute_local_initial",
+    )
 
     def __init__(self) -> None:
         self.active_shape_key: int | None = None
         self.hidden_layout: Literal["attention", "gdn"] = "attention"
         self.original_shapes: dict[int, tuple[int, int, int]] = {}
+        self.recompute_local_initial: dict[tuple[int, int], Tensor] = {}
+
+
+def _is_megatron_checkpointing() -> bool:
+    mod = sys.modules.get("megatron.core.tensor_parallel.random")
+    if mod is None:
+        return False
+    fn = getattr(mod, "is_checkpointing", None)
+    return bool(fn()) if callable(fn) else False
 
 
 def set_gdn_trace_token_uid_hooks(hooks: Any | None) -> Any | None:
@@ -383,6 +398,11 @@ def _prefix_tree_forward(
         _mark_cp_layout_active(
             attention_bias, hidden_states, gdn=self, layout=input_layout
         )
+    recompute_local_initial_cache = (
+        _gdn_runtime_state(attention_bias).recompute_local_initial
+        if mark_layout and _is_megatron_checkpointing()
+        else None
+    )
     output = gdn_prefix_tree_forward(
         self,
         hidden_states,
@@ -393,6 +413,7 @@ def _prefix_tree_forward(
         input_layout=input_layout,
         output_layout=output_layout,
         require_prebuilt_plan=True,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
     return output
 
@@ -410,6 +431,7 @@ def gdn_prefix_tree_forward(
     require_prebuilt_plan: bool = False,
     input_layout: Literal["attention", "gdn"] = "attention",
     output_layout: Literal["attention", "gdn"] = "attention",
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run one GDN layer over ART prefix-tree packed rows."""
 
@@ -424,6 +446,7 @@ def gdn_prefix_tree_forward(
         require_prebuilt_plan=require_prebuilt_plan,
         input_layout=input_layout,
         output_layout=output_layout,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
 
 
@@ -440,6 +463,7 @@ def run_gdn_layer(
     require_prebuilt_plan: bool = False,
     input_layout: Literal["attention", "gdn"] = "attention",
     output_layout: Literal["attention", "gdn"] = "attention",
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run one production prefix-tree GDN layer."""
 
@@ -526,6 +550,7 @@ def run_gdn_layer(
             group=cp_group or _default_cp_group(execution_plan.cp_size),
             input_layout=input_layout,
             output_layout=output_layout,
+            recompute_local_initial_cache=recompute_local_initial_cache,
         )
     if input_layout != "attention" or output_layout != "attention":
         raise ValueError("GDN layout controls require a CP execution plan")
@@ -563,6 +588,7 @@ def _run_tree_depth_buckets(
     state_reference: Tensor,
     group: Any | None = None,
     cp_dependency: Tensor | None = None,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     state_cache = _TreeStateChunkCache(
         device=state_reference.device,
@@ -593,6 +619,7 @@ def _run_tree_depth_buckets(
                     cp_dependency=cp_dependency,
                     recurrent_cp=True,
                     scale_parent_state_gradient=1.0 / plan.cp_size,
+                    recompute_local_initial_cache=recompute_local_initial_cache,
                 )
 
         for bucket in buckets:
@@ -625,13 +652,15 @@ def _run_tree_bucket(
     cp_dependency: Tensor | None = None,
     recurrent_cp: bool = False,
     scale_parent_state_gradient: float | None = None,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
+    has_parent_state = _bucket_has_parent_state(bucket)
     parent_conv, parent_rec = state_cache.parent_states(
         gdn,
         bucket,
         state_reference=state_reference,
     )
-    if _bucket_has_parent_state(bucket):
+    if has_parent_state:
         parent_conv, parent_rec = _couple_parent_states(parent_conv, parent_rec)
         if scale_parent_state_gradient is not None:
             parent_conv = _scale_state_gradient(
@@ -649,8 +678,9 @@ def _run_tree_bucket(
         segment_qkv = _add_autograd_dependency(segment_qkv, cp_dependency)
         segment_beta = _add_autograd_dependency(segment_beta, cp_dependency)
         segment_g = _add_autograd_dependency(segment_g, cp_dependency)
-        parent_conv = _add_autograd_dependency(parent_conv, cp_dependency)
-        parent_rec = _add_autograd_dependency(parent_rec, cp_dependency)
+        if has_parent_state:
+            parent_conv = _add_autograd_dependency(parent_conv, cp_dependency)
+            parent_rec = _add_autograd_dependency(parent_rec, cp_dependency)
     segment_out, segment_conv, segment_rec = run_gdn_bucket(
         bucket,
         (segment_qkv, segment_beta, segment_g),
@@ -658,7 +688,8 @@ def _run_tree_bucket(
         gdn=gdn,
         group=group,
         recurrent_cp=recurrent_cp,
-        output_final_state=bucket.needs_final_state or recurrent_cp,
+        output_final_state=bucket.needs_final_state,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
     if bucket.needs_final_state and (segment_conv is None or segment_rec is None):
         raise RuntimeError("tree GDN execution must return final states")
@@ -938,6 +969,7 @@ def _run_cp_planned_prefixes_and_completions(
     group: Any,
     input_layout: Literal["attention", "gdn"],
     output_layout: Literal["attention", "gdn"],
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     if plan.attention_to_gdn is None or plan.gdn_to_attention is None:
         raise ValueError("CP GDN execution requires prebuilt exchange plans")
@@ -981,6 +1013,7 @@ def _run_cp_planned_prefixes_and_completions(
         state_reference=qkv,
         group=group,
         cp_dependency=cp_dependency,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
     projected, out_bias = _project_cp_gdn_output(
         gdn,
@@ -2293,6 +2326,7 @@ def run_gdn_bucket(
     group: Any | None = None,
     recurrent_cp: bool = False,
     output_final_state: bool = True,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     _disable_reentrant_te_linear_transpose_cache(gdn)
     qkv, beta, recurrent_g = projected_streams
@@ -2385,6 +2419,16 @@ def run_gdn_bucket(
     if recurrent_cp:
         if group is None:
             raise ValueError("CP recurrent GDN bucket requires a process group")
+        precomputed_local_initial: Tensor | None = None
+        capture_local_initial: list[Tensor] | None = None
+        cache_key = (id(gdn), id(bucket))
+        if recompute_local_initial_cache is not None:
+            if torch.is_grad_enabled():
+                precomputed_local_initial = recompute_local_initial_cache.pop(
+                    cache_key, None
+                )
+            else:
+                capture_local_initial = []
         recurrent_out, recurrent_final = chunk_gated_delta_rule_native_cp(
             query,
             key,
@@ -2397,7 +2441,11 @@ def run_gdn_bucket(
             cu_seqlens=bucket.cu_seqlens,
             cu_seqlens_cpu=bucket.cu_seqlens_cpu,
             lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
+            precomputed_local_initial=precomputed_local_initial,
+            capture_local_initial=capture_local_initial,
         )
+        if recompute_local_initial_cache is not None and capture_local_initial:
+            recompute_local_initial_cache[cache_key] = capture_local_initial[0]
     else:
         recurrent_out, recurrent_final = _chunk_gated_delta_rule(
             query,

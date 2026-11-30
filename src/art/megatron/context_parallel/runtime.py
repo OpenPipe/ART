@@ -250,16 +250,19 @@ def _get_or_build_bundle_rank_plan(
     cached = _RANK_RUNTIME_PLAN_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    plan = _build_rank_runtime_plan(
-        row_spec=bundle.row_spec,
-        chunk_ranges=bundle.chunk_ranges,
-        owners=bundle.owners,
-        wave_assignment=bundle.wave_assignment,
-        token_layout_index=bundle.token_layout_index,
-        cp_size=len(bundle.token_layout_index.token_counts_by_rank),
-        original_seq_len=original_seq_len,
-        target_rank=target_rank,
-        block_size=block_size,
+    plan = replace(
+        _build_rank_runtime_plan(
+            row_spec=bundle.row_spec,
+            chunk_ranges=bundle.chunk_ranges,
+            owners=bundle.owners,
+            wave_assignment=bundle.wave_assignment,
+            token_layout_index=bundle.token_layout_index,
+            cp_size=len(bundle.token_layout_index.token_counts_by_rank),
+            original_seq_len=original_seq_len,
+            target_rank=target_rank,
+            block_size=block_size,
+        ),
+        planning_key=planning_key,
     )
     _cache_put(_RANK_RUNTIME_PLAN_CACHE, cache_key, plan)
     return plan

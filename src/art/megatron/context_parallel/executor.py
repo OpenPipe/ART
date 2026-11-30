@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch._dynamo import config as dynamo_config
 import torch.distributed as dist
@@ -51,6 +53,11 @@ _DYNAMO_CONFIG = cast(Any, dynamo_config)
 _DYNAMO_CONFIG.recompile_limit = max(int(_DYNAMO_CONFIG.recompile_limit), 256)
 _DYNAMO_CONFIG.cache_size_limit = max(int(_DYNAMO_CONFIG.cache_size_limit), 256)
 _STAGE_QUERY_GATHER_STREAMS: dict[tuple[str, int | None], torch.cuda.Stream] = {}
+_STAGE_BLOCK_MASK_LRU_LIMIT = 16
+_STAGE_BLOCK_MASK_LRU: OrderedDict[
+    tuple[str, int, int, tuple[int, int], str, int | None],
+    tuple[StageExecutionSpec, BlockMask | None],
+] = OrderedDict()
 
 
 def _stage_sparse_block_size(
@@ -851,6 +858,29 @@ def _stage_block_mask_cache_key(
     )
 
 
+def _stage_block_mask_lru_key(
+    *,
+    stage_plan: StagePlan,
+    state: ArtContextParallelState,
+    block_size: tuple[int, int],
+    sliding_window: int | None,
+    device: torch.device,
+) -> tuple[str, int, int, tuple[int, int], str, int | None] | None:
+    if sliding_window is not None:
+        return None
+    planning_key = getattr(state.rank_plan, "planning_key", None)
+    if not isinstance(planning_key, str) or not planning_key:
+        return None
+    return (
+        planning_key,
+        int(state.rank_plan.rank),
+        int(stage_plan.stage_index),
+        block_size,
+        device.type,
+        device.index,
+    )
+
+
 def prepare_context_parallel_execution_state(
     *,
     state: ArtContextParallelState,
@@ -866,27 +896,67 @@ def prepare_context_parallel_execution_state(
         if stage_plan.q_len <= 0 or stage_plan.k_len <= 0 or not stage_plan.slices:
             continue
         for variant in variants:
+            resolved_block_size = normalize_sparse_block_size(variant.block_size)
+            lru_key = _stage_block_mask_lru_key(
+                stage_plan=stage_plan,
+                state=state,
+                block_size=resolved_block_size,
+                sliding_window=variant.sliding_window,
+                device=device,
+            )
+            cached_pair = (
+                _STAGE_BLOCK_MASK_LRU.get(lru_key) if lru_key is not None else None
+            )
+            if cached_pair is not None:
+                assert lru_key is not None
+                _STAGE_BLOCK_MASK_LRU.move_to_end(lru_key)
+                execution_spec, mask = cached_pair
+                state.execution_cache.stage_execution_specs[
+                    (int(stage_plan.stage_index), resolved_block_size)
+                ] = execution_spec
+                if execution_spec.k_align_dst_indices is not None:
+                    _k_align_dst_index_tensor(
+                        state=state,
+                        stage_index=int(stage_plan.stage_index),
+                        block_size=resolved_block_size,
+                        dst_indices=execution_spec.k_align_dst_indices,
+                        device=device,
+                    )
+                cache_key = _stage_block_mask_cache_key(
+                    stage_plan=stage_plan,
+                    execution_spec=execution_spec,
+                    block_size=resolved_block_size,
+                    sliding_window=variant.sliding_window,
+                    device=device,
+                )
+                state.execution_cache.block_masks[cache_key] = mask
+                continue
             execution_spec = _resolve_stage_execution_spec(
                 stage_plan=stage_plan,
                 state=state,
-                block_size=variant.block_size,
+                block_size=resolved_block_size,
             )
             if execution_spec.k_align_dst_indices is not None:
                 _k_align_dst_index_tensor(
                     state=state,
                     stage_index=int(stage_plan.stage_index),
-                    block_size=normalize_sparse_block_size(variant.block_size),
+                    block_size=resolved_block_size,
                     dst_indices=execution_spec.k_align_dst_indices,
                     device=device,
                 )
-            _build_stage_block_mask(
+            mask = _build_stage_block_mask(
                 stage_plan=stage_plan,
                 state=state,
                 device=device,
                 execution_spec=execution_spec,
-                block_size=variant.block_size,
+                block_size=resolved_block_size,
                 sliding_window=variant.sliding_window,
             )
+            if lru_key is not None:
+                _STAGE_BLOCK_MASK_LRU[lru_key] = (execution_spec, mask)
+                _STAGE_BLOCK_MASK_LRU.move_to_end(lru_key)
+                while len(_STAGE_BLOCK_MASK_LRU) > _STAGE_BLOCK_MASK_LRU_LIMIT:
+                    _STAGE_BLOCK_MASK_LRU.popitem(last=False)
 
 
 def _validate_stage_block_alignment(
@@ -934,6 +1004,43 @@ def _pad_stage_token_tensor(
     return torch.cat((tensor, pad), dim=dim)
 
 
+def _compute_group_aligned_k_map_np(
+    k_token_indices: np.ndarray,
+    group_ids: np.ndarray,
+    *,
+    k_block: int,
+) -> tuple[tuple[int, ...], int] | None:
+    """Vectorized NumPy implementation of group-boundary K block alignment."""
+    n_k = int(k_token_indices.size)
+    if k_block <= 1 or n_k <= 1:
+        return None
+    n_groups = int(group_ids.size)
+    if n_groups == 0:
+        return None
+    if int(k_token_indices.min()) < 0 or int(k_token_indices.max()) >= n_groups:
+        return None
+    groups = group_ids[k_token_indices]
+    transitions = np.flatnonzero(groups[1:] != groups[:-1]) + 1
+    if int(transitions.size) == 0:
+        return None
+    pad_total = 0
+    pads: list[tuple[int, int]] = []
+    for t_raw in transitions.tolist():
+        t = int(t_raw)
+        rem = (t + pad_total) % k_block
+        if rem != 0:
+            delta = k_block - rem
+            pad_total += delta
+            pads.append((t, delta))
+    if pad_total == 0:
+        return None
+    offsets = np.zeros(n_k, dtype=np.int64)
+    for t, delta in pads:
+        offsets[t] += delta
+    dst_np = np.arange(n_k, dtype=np.int64) + np.cumsum(offsets)
+    return tuple(int(v) for v in dst_np.tolist()), n_k + pad_total
+
+
 def _compute_group_aligned_k_map(
     k_token_indices: Sequence[int],
     group_ids: Sequence[int],
@@ -949,22 +1056,11 @@ def _compute_group_aligned_k_map(
 
     if k_block <= 1 or len(k_token_indices) <= 1:
         return None
-    n_groups = len(group_ids)
-    dst_indices: list[int] = []
-    dst = 0
-    prev_group: int | None = None
-    for tok_idx in k_token_indices:
-        if tok_idx < 0 or tok_idx >= n_groups:
-            return None
-        group = int(group_ids[tok_idx])
-        if prev_group is not None and group != prev_group and (dst % k_block) != 0:
-            dst = ((dst + k_block - 1) // k_block) * k_block
-        dst_indices.append(dst)
-        dst += 1
-        prev_group = group
-    if dst == len(k_token_indices):
-        return None
-    return tuple(dst_indices), dst
+    return _compute_group_aligned_k_map_np(
+        np.asarray(k_token_indices, dtype=np.int64),
+        np.asarray(group_ids, dtype=np.int64),
+        k_block=int(k_block),
+    )
 
 
 def _remap_slices_for_k_alignment(
@@ -1068,21 +1164,21 @@ def _build_stage_execution_spec(
         and int(k_block) > 1
         and int(mask_meta.k_token_indices.numel()) >= logical_k_len
     ):
-        k_abs_cpu = (
+        k_abs_np = (
             mask_meta.k_token_indices[:logical_k_len]
             .detach()
             .to(device="cpu", dtype=torch.int64)
-            .tolist()
+            .numpy()
         )
-        group_ids_cpu = (
+        group_ids_np = (
             group_ids_tensor.detach()
             .to(device="cpu", dtype=torch.int64)
             .reshape(-1)
-            .tolist()
+            .numpy()
         )
-        align = _compute_group_aligned_k_map(
-            k_abs_cpu,
-            group_ids_cpu,
+        align = _compute_group_aligned_k_map_np(
+            k_abs_np,
+            group_ids_np,
             k_block=int(k_block),
         )
 
@@ -2260,12 +2356,9 @@ def _sanitize_nested_stage_input_grad(
     if grad is None:
         return None
     # Nested autograd.grad can hand back view-backed stage input grads tied to
-    # raw compiled flex backward storage. Clone away from that base lineage and
-    # synchronize before first downstream use.
-    cloned = grad.detach().clone()
-    if cloned.is_cuda:
-        torch.cuda.current_stream(device=cloned.device).synchronize()
-    return cloned
+    # raw compiled flex backward storage. Clone away from that base lineage on
+    # the active stream without blocking the host on a CPU-GPU synchronize.
+    return grad.detach().clone()
 
 
 def _zero_stage_grads_like(
@@ -2341,8 +2434,9 @@ def _run_context_parallel_backward(
         grad_lse_flat=grad_accum_lse,
     )
     if stage_out_grads and stage_out_grads[0].is_cuda:
-        # Nested FLASH flex backward consumes these external grad_outputs on an
-        # internal stream; complete the merge-backward producers before the handoff.
+        # Nested FLASH flex backward consumes these external grad_outputs across
+        # compiled/autograd boundaries; complete the merge-backward producers
+        # once per layer before launching stage backward kernels.
         torch.cuda.current_stream(stage_out_grads[0].device).synchronize()
     grad_by_stage_index: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     for record, stage_out_grad, stage_lse_grad in zip(
