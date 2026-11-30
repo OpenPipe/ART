@@ -30,6 +30,7 @@ from art.megatron.vision import (
     ImageInput,
     Qwen35VisionSidecar,
     VisionSidecar,
+    _load_glm5next_image_processor,
     compute_mrope_position_ids,
     encode_image_aware_token_rows,
     get_vision_sidecar_factory,
@@ -729,6 +730,504 @@ def test_qwen35_vision_sidecar_loads_safetensors_bf16_and_deduplicates(
     )
     assert torch.allclose(embeds[red_sha], embeds_chunked[red_sha], atol=1e-2)
     assert torch.allclose(embeds[blue_sha], embeds_chunked[blue_sha], atol=1e-2)
+
+
+class _StubGlm5NextVisionModel(nn.Module):
+    """Lightweight CPU stand-in for HF ``Glm5NextVisionModel``."""
+
+    def __init__(self, vision_config: Any) -> None:
+        super().__init__()
+        self.config = vision_config
+        self.spatial_merge_size = int(getattr(vision_config, "spatial_merge_size", 2))
+        self.proj = nn.Linear(3, 16, bias=False)
+        self.register_buffer(
+            "inv_freq",
+            torch.linspace(0.01, 1.0, 8, dtype=torch.float32),
+            persistent=False,
+        )
+        self.forward_image_counts: list[int] = []
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        *,
+        grid_thw: torch.Tensor,
+        return_dict: bool = True,
+    ) -> Any:
+        del return_dict
+        self.forward_image_counts.append(int(grid_thw.shape[0]))
+        merge_sq = self.spatial_merge_size * self.spatial_merge_size
+        merged = pixel_values.reshape(-1, merge_sq, pixel_values.shape[-1]).mean(dim=1)
+        return SimpleNamespace(pooler_output=self.proj(merged))
+
+
+class _StubGlm5NextImageProcessor:
+    """Deterministic RGB-based processor stub returning configurable ``image_grid_thw``."""
+
+    def __init__(self, grid_thw: tuple[int, int, int] = (1, 4, 4)) -> None:
+        self.grid_thw = grid_thw
+        self.call_count = 0
+
+    def __call__(
+        self, *, images: list[Any], return_tensors: str = "pt"
+    ) -> dict[str, torch.Tensor]:
+        assert return_tensors == "pt"
+        self.call_count += 1
+        patches_per_image = self.grid_thw[0] * self.grid_thw[1] * self.grid_thw[2]
+        rows: list[torch.Tensor] = []
+        grids: list[list[int]] = []
+        for pil_img in images:
+            r, g, b = pil_img.getpixel((0, 0))
+            rgb = torch.tensor([r, g, b], dtype=torch.float32) / 255.0
+            rows.append(rgb.unsqueeze(0).expand(patches_per_image, -1).clone())
+            grids.append(list(self.grid_thw))
+        return {
+            "pixel_values": torch.cat(rows, dim=0),
+            "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+        }
+
+
+def test_glm5next_vision_sidecar_from_hf_pretrained_sets_sdpa_and_resolves_token_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("safetensors")
+    import sys
+    from types import ModuleType
+
+    from safetensors.torch import save_file
+    import transformers
+    import transformers.models  # noqa: F401
+
+    torch.manual_seed(11)
+    ref_model = _StubGlm5NextVisionModel(SimpleNamespace(spatial_merge_size=2))
+    tensors = {
+        f"model.visual.{k}": v.to(dtype=torch.bfloat16).contiguous()
+        for k, v in ref_model.state_dict().items()
+    }
+    tensors["model.language_model.embed_tokens.weight"] = torch.zeros(
+        (8, 16), dtype=torch.bfloat16
+    )
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    fast_loaded_paths: list[str] = []
+    fake_proc = _StubGlm5NextImageProcessor(grid_thw=(1, 4, 4))
+
+    class _FakeFastGlm5NextProcessor:
+        @classmethod
+        def from_pretrained(cls, model_name_or_path: str, **kwargs: Any) -> Any:
+            del kwargs
+            fast_loaded_paths.append(model_name_or_path)
+            return fake_proc
+
+    glm5_pkg = ModuleType("transformers.models.glm5_next")
+    fast_mod: Any = ModuleType(
+        "transformers.models.glm5_next.image_processing_glm5_next"
+    )
+    fast_mod.Glm5NextImageProcessor = _FakeFastGlm5NextProcessor
+
+    # Trigger any lazy-module replacement in transformers before patching sys.modules["transformers"].
+    _ = getattr(transformers, "Glm5NextVisionModel", None)
+    monkeypatch.setattr(
+        sys.modules["transformers"],
+        "Glm5NextVisionModel",
+        _StubGlm5NextVisionModel,
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "transformers.models.glm5_next", glm5_pkg)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.glm5_next.image_processing_glm5_next",
+        fast_mod,
+    )
+
+    # 1) GLM-5.3-Flash config: _attn_implementation=None -> "sdpa",
+    #    image_start_token_id=154830, image_end_token_id=154831, image_token_id=154854.
+    vis_cfg = SimpleNamespace(spatial_merge_size=2, _attn_implementation=None)
+    hf_cfg = SimpleNamespace(
+        model_type="glm5_next",
+        vision_config=vis_cfg,
+        image_token_id=154854,
+        image_start_token_id=154830,
+        image_end_token_id=154831,
+    )
+    sidecar = load_vision_sidecar(
+        str(tmp_path),
+        hf_config=hf_cfg,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    assert isinstance(sidecar, Glm5NextVisionSidecar)
+    assert sidecar.uses_mrope is False
+    assert vis_cfg._attn_implementation == "sdpa"
+    assert cast(Any, sidecar.vision_model).config._attn_implementation == "sdpa"
+    assert sidecar.image_token_id == 154854
+    assert sidecar.vision_start_token_id == 154830
+    assert sidecar.vision_end_token_id == 154831
+    assert sidecar.image_processor is fake_proc
+    assert fast_loaded_paths == [str(tmp_path)]
+    assert not sidecar.vision_model.training
+    assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert cast(torch.Tensor, sidecar.vision_model.inv_freq).dtype == torch.float32
+
+    # 2) Explicit _attn_implementation is preserved; image_*_token_id wins over vision_*_token_id.
+    vis_cfg_fa2 = SimpleNamespace(
+        spatial_merge_size=2, _attn_implementation="flash_attention_2"
+    )
+    hf_cfg_both = SimpleNamespace(
+        model_type="glm5_next",
+        vision_config=vis_cfg_fa2,
+        image_token_id=154854,
+        image_start_token_id=154830,
+        image_end_token_id=154831,
+        vision_start_token_id=999990,
+        vision_end_token_id=999991,
+    )
+    sidecar_fa2 = Glm5NextVisionSidecar.from_hf_pretrained(
+        str(tmp_path), hf_config=hf_cfg_both, device="cpu", dtype=torch.bfloat16
+    )
+    assert vis_cfg_fa2._attn_implementation == "flash_attention_2"
+    assert sidecar_fa2.vision_start_token_id == 154830
+    assert sidecar_fa2.vision_end_token_id == 154831
+
+    # 3) Missing/empty _attn_implementation defaults to "sdpa", and vision_*_token_id works as fallback.
+    vis_cfg_empty = SimpleNamespace(spatial_merge_size=2, _attn_implementation="")
+    hf_cfg_fallback = SimpleNamespace(
+        model_type="glm5_next",
+        vision_config=vis_cfg_empty,
+        image_token_id=154854,
+        vision_start_token_id=12345,
+        vision_end_token_id=12346,
+    )
+    sidecar_fb = Glm5NextVisionSidecar.from_hf_pretrained(
+        str(tmp_path), hf_config=hf_cfg_fallback, device="cpu", dtype=torch.bfloat16
+    )
+    assert vis_cfg_empty._attn_implementation == "sdpa"
+    assert sidecar_fb.vision_start_token_id == 12345
+    assert sidecar_fb.vision_end_token_id == 12346
+
+
+def test_load_glm5next_image_processor_prefers_fast_and_falls_back_to_pil(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    import transformers.models  # noqa: F401
+
+    fast_calls: list[str] = []
+    pil_calls: list[str] = []
+    fast_sentinel = object()
+    pil_sentinel = object()
+
+    class _FastProcessor:
+        @classmethod
+        def from_pretrained(cls, model_name_or_path: str, **kwargs: Any) -> Any:
+            del kwargs
+            fast_calls.append(model_name_or_path)
+            return fast_sentinel
+
+    class _PilProcessor:
+        @classmethod
+        def from_pretrained(cls, model_name_or_path: str, **kwargs: Any) -> Any:
+            del kwargs
+            pil_calls.append(model_name_or_path)
+            return pil_sentinel
+
+    glm5_pkg = ModuleType("transformers.models.glm5_next")
+    fast_mod: Any = ModuleType(
+        "transformers.models.glm5_next.image_processing_glm5_next"
+    )
+    fast_mod.Glm5NextImageProcessor = _FastProcessor
+    pil_mod: Any = ModuleType(
+        "transformers.models.glm5_next.image_processing_pil_glm5_next"
+    )
+    pil_mod.Glm5NextImageProcessorPil = _PilProcessor
+
+    monkeypatch.setitem(sys.modules, "transformers.models.glm5_next", glm5_pkg)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.glm5_next.image_processing_glm5_next",
+        fast_mod,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.glm5_next.image_processing_pil_glm5_next",
+        pil_mod,
+    )
+
+    # 1) Fast torchvision processor available -> preferred over PIL.
+    loaded_fast = _load_glm5next_image_processor("/fake/glm53")
+    assert loaded_fast is fast_sentinel
+    assert fast_calls == ["/fake/glm53"]
+    assert pil_calls == []
+
+    # 2) Fast module unavailable (e.g. torchvision not installed -> ModuleNotFoundError) -> PIL fallback.
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.glm5_next.image_processing_glm5_next",
+        cast(Any, None),
+    )
+    loaded_pil_missing_mod = _load_glm5next_image_processor("/fake/glm53-no-tv")
+    assert loaded_pil_missing_mod is pil_sentinel
+    assert pil_calls == ["/fake/glm53-no-tv"]
+
+    # 3) Fast processor raises ImportError inside from_pretrained -> PIL fallback.
+    class _FailingFastProcessor:
+        @classmethod
+        def from_pretrained(cls, model_name_or_path: str, **kwargs: Any) -> Any:
+            del model_name_or_path, kwargs
+            raise ImportError("torchvision is required for Glm5NextImageProcessor")
+
+    failing_fast_mod: Any = ModuleType(
+        "transformers.models.glm5_next.image_processing_glm5_next"
+    )
+    failing_fast_mod.Glm5NextImageProcessor = _FailingFastProcessor
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.glm5_next.image_processing_glm5_next",
+        failing_fast_mod,
+    )
+    loaded_pil_import_err = _load_glm5next_image_processor("/fake/glm53-err")
+    assert loaded_pil_import_err is pil_sentinel
+    assert pil_calls == ["/fake/glm53-no-tv", "/fake/glm53-err"]
+
+
+def test_glm5next_vision_sidecar_encode_images_dedup_conflict_and_grid_parity() -> None:
+    torch.manual_seed(17)
+    vision_model = _StubGlm5NextVisionModel(SimpleNamespace(spatial_merge_size=2)).to(
+        dtype=torch.bfloat16
+    )
+    processor = _StubGlm5NextImageProcessor(grid_thw=(1, 4, 4))
+    sidecar = Glm5NextVisionSidecar(
+        vision_model=vision_model,
+        image_processor=processor,
+        spatial_merge_size=2,
+        image_token_id=154854,
+        vision_start_token_id=154830,
+        vision_end_token_id=154831,
+    )
+
+    assert sidecar.encode_images([], device=torch.device("cpu")) == {}
+    assert vision_model.forward_image_counts == []
+
+    red_bytes, red_sha = _make_solid_png((255, 0, 0), size=(64, 64))
+    blue_bytes, blue_sha = _make_solid_png((0, 0, 255), size=(64, 64))
+    red_img_a = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=4,
+        offset=1,
+        grid_thw=(1, 4, 4),
+    )
+    red_img_b = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=4,
+        offset=25,
+        grid_thw=(1, 4, 4),
+    )
+    blue_img = ImageInput(
+        image_bytes=blue_bytes,
+        sha256=blue_sha,
+        num_tokens=4,
+        offset=1,
+        grid_thw=(1, 4, 4),
+    )
+
+    # 1) Identical sha256 entries (including at different sequence offsets) deduplicate cleanly.
+    embeds = sidecar.encode_images(
+        [red_img_a] * 8 + [red_img_b] * 8 + [blue_img] * 16,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    assert sum(vision_model.forward_image_counts) == 2
+    assert set(embeds) == {red_sha, blue_sha}
+    assert embeds[red_sha].shape == (4, 16)
+    assert embeds[blue_sha].shape == (4, 16)
+    assert embeds[red_sha].dtype == torch.bfloat16
+    assert not torch.equal(embeds[red_sha], embeds[blue_sha])
+
+    embeds_chunked = sidecar.encode_images(
+        [red_img_a, blue_img],
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        max_chunk_images=1,
+    )
+    assert torch.allclose(embeds[red_sha], embeds_chunked[red_sha], atol=1e-2)
+    assert torch.allclose(embeds[blue_sha], embeds_chunked[blue_sha], atol=1e-2)
+
+    # 2) Duplicate sha256 with conflicting num_tokens raises ValueError before ViT forward.
+    vision_model.forward_image_counts.clear()
+    red_bad_tokens = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=9,
+        offset=10,
+        grid_thw=(1, 4, 4),
+    )
+    with pytest.raises(ValueError, match="Conflicting ImageInput metadata"):
+        sidecar.encode_images(
+            [red_img_a, red_bad_tokens],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+    assert vision_model.forward_image_counts == []
+
+    # 3) Duplicate sha256 with conflicting grid_thw (even with matching num_tokens) raises ValueError.
+    img_4x8 = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=8,
+        offset=1,
+        grid_thw=(1, 4, 8),
+    )
+    img_8x4 = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=8,
+        offset=20,
+        grid_thw=(1, 8, 4),
+    )
+    with pytest.raises(ValueError, match="Conflicting ImageInput metadata"):
+        sidecar.encode_images(
+            [img_4x8, img_8x4],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+    assert vision_model.forward_image_counts == []
+
+    # 4) Processor image_grid_thw mismatch against ImageInput.grid_thw raises ValueError before ViT forward.
+    processor.grid_thw = (1, 8, 8)
+    with pytest.raises(
+        ValueError,
+        match=r"Image processor grid_thw \(1, 8, 8\) does not match ImageInput\.grid_thw \(1, 4, 4\)",
+    ):
+        sidecar.encode_images(
+            [red_img_a],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+    assert vision_model.forward_image_counts == []
+
+
+def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
+    pytest.importorskip("transformers.models.glm5_next")
+    pytest.importorskip("safetensors")
+    from safetensors.torch import save_file
+    from transformers.models.glm5_next.configuration_glm5_next import (
+        Glm5NextConfig,
+        Glm5NextVisionConfig,
+    )
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
+
+    vis_cfg = Glm5NextVisionConfig(
+        depth=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        out_hidden_size=32,
+        projection_intermediate_size=64,
+        patch_size=14,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+    )
+    hf_cfg = Glm5NextConfig(vision_config=vis_cfg)
+
+    torch.manual_seed(13)
+    ref_vit = Glm5NextVisionModel(vis_cfg)
+    tensors = {
+        f"model.visual.{k}": v.to(dtype=torch.bfloat16).contiguous()
+        for k, v in ref_vit.state_dict().items()
+    }
+    tensors["model.language_model.embed_tokens.weight"] = torch.zeros(
+        (8, 32), dtype=torch.bfloat16
+    )
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "processor_config.json").write_text(
+        '{"image_processor": {"image_processor_type": "Glm5NextImageProcessor", '
+        '"patch_size": 14, "temporal_patch_size": 2, "merge_size": 2, '
+        '"patch_expand_factor": 1, "min_image_tokens": 16, "max_image_tokens": 8000, '
+        '"do_rescale": true, '
+        '"image_mean": [0.48145466, 0.4578275, 0.40821073], '
+        '"image_std": [0.26862954, 0.26130258, 0.27577711]}}',
+        encoding="utf-8",
+    )
+
+    sidecar = load_vision_sidecar(
+        str(tmp_path),
+        hf_config=hf_cfg,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    assert isinstance(sidecar, Glm5NextVisionSidecar)
+    assert sidecar.uses_mrope is False
+    assert hf_cfg.vision_config._attn_implementation == "sdpa"
+    assert cast(Any, sidecar.vision_model).config._attn_implementation == "sdpa"
+    assert sidecar.image_token_id == 154854
+    assert sidecar.vision_start_token_id == 154830
+    assert sidecar.vision_end_token_id == 154831
+    try:
+        import torchvision  # noqa: F401
+    except ImportError:
+        assert type(sidecar.image_processor).__name__ == "Glm5NextImageProcessorPil"
+    else:
+        assert type(sidecar.image_processor).__name__ == "Glm5NextImageProcessor"
+    assert not sidecar.vision_model.training
+    assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert (
+        cast(Any, sidecar.vision_model).rotary_pos_emb.inv_freq.dtype == torch.float32
+    )
+
+    red_bytes, red_sha = _make_solid_png((255, 0, 0), size=(64, 64))
+    blue_bytes, blue_sha = _make_solid_png((0, 0, 255), size=(64, 64))
+    red_img = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=16,
+        offset=1,
+        grid_thw=(1, 8, 8),
+    )
+    blue_img = ImageInput(
+        image_bytes=blue_bytes,
+        sha256=blue_sha,
+        num_tokens=16,
+        offset=1,
+        grid_thw=(1, 8, 8),
+    )
+    encoded_image_counts: list[int] = []
+    orig_forward = sidecar.vision_model.forward
+
+    def _counting_forward(pixel_values, *, grid_thw, **kwargs):
+        encoded_image_counts.append(int(grid_thw.shape[0]))
+        return orig_forward(pixel_values, grid_thw=grid_thw, **kwargs)
+
+    sidecar.vision_model.forward = _counting_forward  # type: ignore[method-assign]
+    embeds = sidecar.encode_images(
+        [red_img] * 4 + [blue_img] * 4,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    assert sum(encoded_image_counts) == 2
+    assert embeds[red_sha].shape == (16, 32)
+    assert embeds[blue_sha].shape == (16, 32)
+    assert not torch.equal(embeds[red_sha], embeds[blue_sha])
+
+    wrong_grid_img = ImageInput(
+        image_bytes=red_bytes,
+        sha256=red_sha,
+        num_tokens=4,
+        offset=1,
+        grid_thw=(1, 4, 4),
+    )
+    with pytest.raises(ValueError, match="Image processor grid_thw"):
+        sidecar.encode_images(
+            [wrong_grid_img],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
 
 
 # ---------------------------------------------------------------------------
