@@ -31,16 +31,16 @@ def test_pending_cold_peak_does_not_become_forward_retention(pending_rank):
     gradient = 8 * 6330 * 40 * 2048 * 2
     assert cost.checkpoint_input_gradient == gradient
     # Exact previous cold estimate, including outputs and its one safety factor.
-    assert cost.retained == 23102959299
+    assert cost.retained == 23106524355
     # Unprofiled: the first execution's transients beside the workspace.
     assert cost.required == int(
-        (plan.output_bytes + 2 * gradient + 12705630112 + COLD) * 1.1
+        (plan.output_bytes + 2 * gradient + 12708871072 + COLD) * 1.1
     )
     assert r._memory_check(plan).estimated_required_bytes == cost.required
     profile(r, plan)
     warm = r._plan_cost(plan)
     assert warm.retained == int((plan.output_bytes + gradient) * 1.1)
-    assert warm.required == int((plan.output_bytes + 2 * gradient + 12705630112) * 1.1)
+    assert warm.required == int((plan.output_bytes + 2 * gradient + 12708871072) * 1.1)
 
 
 @pytest.mark.parametrize("rows", [1, 67, 1024])

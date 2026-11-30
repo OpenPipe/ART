@@ -102,9 +102,9 @@ class Shape:
         """
         hk, hv, dk, dv = self.key_heads, self.value_heads, self.key_dim, self.value_dim
         conv = 2 * hk * dk + hv * dv
-        # FLA q/k/v, FP32 cumulative g, BF16 beta and A; convolution input;
+        # FLA q/k/v, FP32 cumulative g and beta, BF16 A; convolution input;
         # external q/k L2 reciprocal norms. All counts follow executed buckets.
-        per_bucket_row = (2 * hv * dk + hv * dv + hv + hv * 64 + conv) * 2 + hv * 4 * 3
+        per_bucket_row = (2 * hv * dk + hv * dv + hv * 64 + conv) * 2 + hv * 4 * 4
         # Recurrent norm input/rstd and the ordinary trainable output LoRA's
         # input plus rank temporary; these use final packed rows, not replay.
         per_output_row = hv * dv * 2 + hv * 4

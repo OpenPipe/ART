@@ -180,18 +180,22 @@ def test_qwen35_handler_fp32_residual_defaults() -> None:
         mtp_loss_scaling_factor=0.1,
         moe_shared_expert_overlap=True,
         fp32_residual_connection=False,
+        apply_rotary_pos_emb_in_fp32=False,
     )
     moe_handler.configure_provider_for_runtime(moe_provider)
     assert moe_provider.fp32_residual_connection is True
     assert moe_provider.moe_shared_expert_overlap is False
+    assert moe_provider.apply_rotary_pos_emb_in_fp32 is True
 
     dense_provider = SimpleNamespace(
         mtp_num_layers=1,
         mtp_loss_scaling_factor=0.1,
         fp32_residual_connection=False,
+        apply_rotary_pos_emb_in_fp32=False,
     )
     dense_handler.configure_provider_for_runtime(dense_provider)
     assert dense_provider.fp32_residual_connection is False
+    assert dense_provider.apply_rotary_pos_emb_in_fp32 is True
 
 
 def test_provider_env_override_controls_fp32_residual_connection() -> None:
@@ -330,7 +334,7 @@ def test_empty_cp_rank_gdn_and_norm_preserve_params_dtype() -> None:
 
     assert qkv.dtype == torch.bfloat16
     assert gate.dtype == torch.bfloat16
-    assert beta.dtype == torch.bfloat16
+    assert beta.dtype == torch.float32
     assert recurrent_g.dtype == torch.float32
     assert qkv.shape == (1, 0, 128)
     assert gate.shape == (1, 0, 4, 16)
@@ -460,3 +464,72 @@ def test_patched_te_wrappers_delegate_untouched_for_bf16_and_full_fp32(
     out, bias = ln_lin(torch.randn(2, 1, 16, dtype=torch.bfloat16))
     assert out is sentinel and bias is None
     assert not intercepted
+
+
+def test_project_gdn_inputs_uses_fp32_decay_and_beta() -> None:
+    pytest.importorskip("triton")
+    from art.megatron.gdn.operator import _project_gdn_inputs
+
+    torch.manual_seed(0)
+    seq_len, batch_size, hidden_size = 5, 2, 16
+    qk_dim, v_dim, value_heads, value_head_dim = 8, 16, 4, 4
+    qkv_width = qk_dim * 2 + v_dim
+    proj_width = qkv_width + v_dim + 2 * value_heads
+
+    # Realistic Qwen3.6-35B-A3B BF16 A_log/dt_bias values where BF16 exp() drifts.
+    a_log = torch.nn.Parameter(
+        torch.tensor([-3.3125, -3.7656, -3.4688, 3.5312], dtype=torch.bfloat16)
+    )
+    dt_bias = torch.nn.Parameter(
+        torch.tensor([-4.0312, -2.8438, -2.7656, 0.8242], dtype=torch.bfloat16)
+    )
+    proj_weight = torch.nn.Parameter(
+        torch.randn(proj_width, hidden_size, dtype=torch.bfloat16) * 0.5
+    )
+    hidden = torch.randn(
+        seq_len, batch_size, hidden_size, dtype=torch.bfloat16, requires_grad=True
+    )
+
+    gdn = SimpleNamespace(
+        sp_size=1,
+        tp_size=1,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        num_value_heads=value_heads,
+        value_head_dim=value_head_dim,
+        A_log=a_log,
+        dt_bias=dt_bias,
+        in_proj=lambda x: (F.linear(x, proj_weight), None),
+    )
+
+    qkv, gate, beta, recurrent_g = _project_gdn_inputs(
+        gdn, hidden, sequence_parallel_input=False
+    )
+
+    with torch.no_grad():
+        raw = F.linear(hidden, proj_weight).transpose(0, 1)
+        _, _, raw_beta, raw_alpha = torch.split(
+            raw, [qkv_width, v_dim, value_heads, value_heads], dim=-1
+        )
+        expected_beta = raw_beta.float().sigmoid()
+        bf16_beta = raw_beta.sigmoid().float()
+        expected_g = -a_log.float().exp() * F.softplus(
+            raw_alpha.float() + dt_bias.float()
+        )
+        bf16_exp_g = -a_log.exp() * F.softplus(raw_alpha.float() + dt_bias)
+
+    assert qkv.dtype == torch.bfloat16
+    assert gate.dtype == torch.bfloat16
+    assert beta.dtype == torch.float32
+    assert recurrent_g.dtype == torch.float32
+    torch.testing.assert_close(beta, expected_beta, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(recurrent_g, expected_g, rtol=0.0, atol=0.0)
+    assert not torch.equal(beta, bf16_beta)
+    assert not torch.equal(recurrent_g, bf16_exp_g)
+
+    loss = qkv.float().sum() + gate.float().sum() + beta.sum() + recurrent_g.sum()
+    loss.backward()
+    for param in (a_log, dt_bias, proj_weight, hidden):
+        assert param.grad is not None
+        assert param.grad.dtype == torch.bfloat16
+        assert torch.isfinite(param.grad).all()

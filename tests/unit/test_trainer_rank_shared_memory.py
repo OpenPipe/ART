@@ -124,9 +124,9 @@ def test_shared_return_in_actual_constructor_and_plan(layer, gate, no_grad):
     else:
         assert g.plan_floor(rank, plan) == (
             8296857600,
-            50640 * (checkpoint_coefficient + 128) + 3157761952,
+            50640 * (checkpoint_coefficient + 128) + 3161002912,
         )
-        assert rank._plan_cost(plan).required == (32759649577 if gate else 32531485993)
+        assert rank._plan_cost(plan).required == (32763214633 if gate else 32535051049)
     selected = rank._select_next_micro_batch(requests, 0)
     assert (
         selected.check.estimated_required_bytes
@@ -145,9 +145,9 @@ def test_original_norm_installation_preserves_shared_return(layer, gated):
     assert rank._moe_checkpoint_grad_bytes_per_token == checkpoint_coefficient
     assert g.plan_floor(rank, plan) == (
         8296857600,
-        50640 * (checkpoint_coefficient + 128) + 3157761952,
+        50640 * (checkpoint_coefficient + 128) + 3161002912,
     )
-    expected = 32759649577 if gated else 32531485993
+    expected = 32763214633 if gated else 32535051049
     assert rank._memory_check(plan).estimated_required_bytes == expected
     assert rank._plan_cost(plan).required == expected
 
