@@ -551,6 +551,11 @@ def _get_kernels(device: torch.device) -> tuple[Any, Any, Any]:
 def forward(
     q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if int(q.shape[0]) == 0 or int(q.shape[1]) == 0:
+        return (
+            q.new_empty(q.shape),
+            torch.empty(q.shape[:3], device=q.device, dtype=torch.float32),
+        )
     heads = int(q.shape[2])
     kernel_heads = (heads + _HEAD_BLOCK - 1) // _HEAD_BLOCK * _HEAD_BLOCK
     if kernel_heads != heads:
@@ -584,6 +589,8 @@ def backward(
     grad_output: torch.Tensor,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if int(q.shape[0]) == 0 or int(q.shape[1]) == 0:
+        return torch.zeros_like(q), torch.zeros_like(kv)
     heads = int(q.shape[2])
     kernel_heads = (heads + _HEAD_BLOCK - 1) // _HEAD_BLOCK * _HEAD_BLOCK
     if kernel_heads != heads:
