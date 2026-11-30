@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Sequence
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict
 import torch
@@ -376,7 +376,10 @@ def _exchange_batched_tensors(
             (rank, meta.key): local_tensors[meta.key].contiguous() for meta in metadata
         }
 
+    dist = cast(Any, torch.distributed)
     received: dict[tuple[int, str], torch.Tensor] = {}
+    p2p_ops: list[Any] = []
+    pending_receives: list[tuple[int, list[Any], torch.Tensor]] = []
     for (owner_rank, dtype_name), group_metadata in _metadata_by_owner_dtype(
         metadata
     ).items():
@@ -391,21 +394,28 @@ def _exchange_batched_tensors(
                     )
                 )
             else:
-                torch.distributed.send(flat, dst=0)  # type: ignore[possibly-missing-attribute]
+                p2p_ops.append(dist.P2POp(dist.isend, flat, peer=0))
         elif rank == 0:
             flat = torch.empty(
                 sum(meta.numel for meta in group_metadata),
                 dtype=_dtype_from_name(dtype_name),
                 device=device,
             )
-            torch.distributed.recv(flat, src=owner_rank)  # type: ignore[possibly-missing-attribute]
-            received.update(
-                _views_from_flat(
-                    owner_rank=owner_rank,
-                    metadata=group_metadata,
-                    flat=flat,
-                )
+            p2p_ops.append(dist.P2POp(dist.irecv, flat, peer=owner_rank))
+            pending_receives.append((owner_rank, group_metadata, flat))
+
+    if p2p_ops:
+        for req in dist.batch_isend_irecv(p2p_ops):
+            req.wait()
+
+    for owner_rank, group_metadata, flat in pending_receives:
+        received.update(
+            _views_from_flat(
+                owner_rank=owner_rank,
+                metadata=group_metadata,
+                flat=flat,
             )
+        )
     return received
 
 
