@@ -138,6 +138,11 @@ def _coalesced_broadcast_tensors(
         batch: list[Any] = []
         batch_elems = 0
 
+        def _bcast_view(t: Any) -> Any:
+            if t.dtype is getattr(torch_mod, "float8_e4m3fn", None):
+                return t.view(torch_mod.uint8)
+            return t
+
         def _flush(
             cur: list[Any],
             device: Any = cur_device,
@@ -146,14 +151,18 @@ def _coalesced_broadcast_tensors(
             if len(cur) == 1:
                 only = cur[0]
                 if _is_contiguous(only):
-                    dist_mod.broadcast(only, src=src_global_rank, group=group)
+                    dist_mod.broadcast(
+                        _bcast_view(only), src=src_global_rank, group=group
+                    )
                     return
                 flat_only = torch_mod.empty(
                     int(only.numel()), dtype=dtype, device=device
                 )
                 if my_global_rank == src_global_rank:
                     flat_only.copy_(only.reshape(-1), non_blocking=True)
-                dist_mod.broadcast(flat_only, src=src_global_rank, group=group)
+                dist_mod.broadcast(
+                    _bcast_view(flat_only), src=src_global_rank, group=group
+                )
                 if my_global_rank != src_global_rank:
                     only.copy_(flat_only.reshape(only.shape), non_blocking=True)
                 return
@@ -165,7 +174,7 @@ def _coalesced_broadcast_tensors(
                     n = int(t.numel())
                     flat[offset : offset + n].copy_(t.reshape(-1), non_blocking=True)
                     offset += n
-            dist_mod.broadcast(flat, src=src_global_rank, group=group)
+            dist_mod.broadcast(_bcast_view(flat), src=src_global_rank, group=group)
             if my_global_rank != src_global_rank:
                 offset = 0
                 for t in cur:
@@ -216,6 +225,14 @@ def partition_load_tasks(
                 if pid not in edp_seen:
                     edp_seen.add(pid)
                     edp_bcast_params.append(pw.data)
+                # Frozen FP8 expert modules pair each `weight{e}` buffer with a
+                # `scale_inv{e}` buffer loaded in the same task; broadcast both.
+                scale_buf = getattr(pw, "_art_paired_scale_inv", None)
+                if scale_buf is not None:
+                    sid = id(scale_buf)
+                    if sid not in edp_seen:
+                        edp_seen.add(sid)
+                        edp_bcast_params.append(scale_buf.data)
         else:
             if dp_cp_rank == 0:
                 local_tasks.append(task)

@@ -266,6 +266,8 @@ jobs:
             tests/unit/test_gdn_empty_shards.py \
             tests/unit/test_gdn_cp_radix_correctness.py \
             tests/unit/test_gdn_planner_depth_epochs.py \
+            tests/unit/test_glm53_prototype.py \
+            tests/unit/test_glm53_support.py \
             tests/unit/test_moe_router_compile_invariance.py \
             tests/unit/test_prefix_tree_chunk_alignment.py \
             tests/unit/test_fp32_residual.py \

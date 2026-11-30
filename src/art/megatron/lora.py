@@ -1567,13 +1567,14 @@ def _parallel_lora(
         grad_sync_domain=grad_sync_domain,
         grad_sync_op=GRAD_SYNC_OP_SUM if row_layout else GRAD_SYNC_OP_NONE,
     )
+    weight_dtype = getattr(linear, "compute_dtype", None) or weight.dtype
     return lora_cls(
         adapter_model_prefix=adapter_model_prefix,
         in_features=getattr(linear, "in_features", None) or linear.input_size,
         out_features=out_features,
         rank=rank,
         alpha=alpha,
-        dtype=weight.dtype,
+        dtype=weight_dtype,
         device=weight.device,
         num_local_experts=num_local_experts,
         **({"lora_layout": lora_layout} if lora_layout is not None else {}),
@@ -2686,11 +2687,10 @@ def apply_lora_adapters(
     target_modules = _configured_lora_target_modules(provider, spec)
     rank = _configured_lora_rank(provider, handler)
     layout = lora_layout or LoraLayout()
-    if layout != LoraLayout() and not handler.key.startswith("qwen3_5_"):
+    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key == "glm53"
+    if layout != LoraLayout() and not supports_lora_layout:
         raise ValueError(f"LoRA layout {layout} is unsupported by {handler.key}")
-    layout_kwargs = (
-        {"lora_layout": layout} if handler.key.startswith("qwen3_5_") else {}
-    )
+    layout_kwargs = {"lora_layout": layout} if supports_lora_layout else {}
     handler.apply_lora_adapters(
         model,
         provider,

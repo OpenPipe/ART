@@ -17,6 +17,7 @@ _GEMMA4_DENSE_HANDLER_KEY = "gemma4_dense"
 _GEMMA4_MOE_HANDLER_KEY = "gemma4_moe"
 _DSV4_HANDLER_KEY = "dsv4"
 _GLM52_HANDLER_KEY = "glm52"
+_GLM53_HANDLER_KEY = "glm53"
 _GPT_OSS_MOE_HANDLER_KEY = "gpt_oss_moe"
 _NEMOTRON_H_HANDLER_KEY = "nemotron_h_moe"
 _VALIDATED_NATIVE_VLLM_LORA_STATUS: NativeVllmLoraStatus = "validated"
@@ -77,6 +78,24 @@ _DSV4_TARGET_MODULES = (
     "experts",
 )
 _GLM52_TARGET_MODULES = (
+    "q_a_proj",
+    "q_b_proj",
+    "kv_a_proj_with_mqa",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "experts",
+)
+_GLM53_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "b_proj",
+    "f_a_proj",
+    "f_b_proj",
+    "g_a_proj",
+    "g_b_proj",
     "q_a_proj",
     "q_b_proj",
     "kv_a_proj_with_mqa",
@@ -261,6 +280,19 @@ GLM52_SPEC = ModelSupportSpec(
     ),
 )
 
+GLM53_SPEC = ModelSupportSpec(
+    key="glm53",
+    handler_key=_GLM53_HANDLER_KEY,
+    is_moe=True,
+    model_names=("zai-org/GLM-5.3-Flash",),
+    default_target_modules=_GLM53_TARGET_MODULES,
+    native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(
+        transformers="5.20.2",
+        megatron_bridge="e1a207ac757e5d0ed94d8ffbe1cbd28e81d8c084",
+    ),
+)
+
 GPT_OSS_MOE_SPEC = ModelSupportSpec(
     key="gpt_oss_moe",
     handler_key=_GPT_OSS_MOE_HANDLER_KEY,
@@ -302,6 +334,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     GEMMA4_DENSE_SPEC,
     DSV4_SPEC,
     GLM52_SPEC,
+    GLM53_SPEC,
     GPT_OSS_MOE_SPEC,
     NEMOTRON_H_SPEC,
 )
@@ -363,6 +396,10 @@ _HANDLER_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.glm52",
         "GLM52_HANDLER",
     ),
+    _GLM53_HANDLER_KEY: (
+        "art.megatron.model_support.handlers.glm53",
+        "GLM53_HANDLER",
+    ),
     _GPT_OSS_MOE_HANDLER_KEY: (
         "art.megatron.model_support.handlers.gpt_oss",
         "GPT_OSS_MOE_HANDLER",
@@ -393,6 +430,10 @@ _BRIDGE_REGISTRATION_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.dsv4",
         "ensure_dsv4_bridge_registered",
     ),
+    "glm53": (
+        "art.megatron.model_support.handlers.glm53",
+        "ensure_glm53_bridge_registered",
+    ),
 }
 _HANDLERS_BY_KEY: dict[str, ModelSupportHandler] = {}
 _REGISTERED_BRIDGE_KEYS: set[str] = set()
@@ -407,6 +448,7 @@ GEMMA4_MOE_MODELS = frozenset(GEMMA4_MOE_SPEC.model_names)
 GEMMA4_DENSE_MODELS = frozenset(GEMMA4_DENSE_SPEC.model_names)
 DSV4_MODELS = frozenset(DSV4_SPEC.model_names)
 GLM52_MODELS = frozenset(GLM52_SPEC.model_names)
+GLM53_MODELS = frozenset(GLM53_SPEC.model_names)
 GPT_OSS_MOE_MODELS = frozenset(GPT_OSS_MOE_SPEC.model_names)
 NEMOTRON_H_MODELS = frozenset(NEMOTRON_H_SPEC.model_names)
 
