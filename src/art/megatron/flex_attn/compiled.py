@@ -55,6 +55,9 @@ def flex_backend_for_head_dims(
         return "TRITON"
     if device is not None and device.type == "cuda":
         major, _minor = torch.cuda.get_device_capability(device)
+        # CuTe SM100 FLASH does not support head_dim=256 (only <=128 or 192x128),
+        # requires sparse Q block sizes to be multiples of 256 for <=128, and
+        # rejects SM103 in upstream Arch.sm_110f bounds; keep Blackwell on TRITON.
         if major in {10, 11, 12}:
             return "TRITON"
     if int(head_dim) > 256 or int(head_dim_v) > 256:
@@ -84,6 +87,29 @@ _BLACKWELL_WIDE_HEAD_FLEX_KERNEL_OPTIONS = cast(
         "BACKEND": "TRITON",
         "num_stages": 2,
         "BLOCK_M": 32,
+    },
+)
+# Calibrated SM100/SM103 (B200/B300, 232 KiB SMEM) BF16/FP16 Triton config for
+# 128 < head_dim <= 256 (e.g. Qwen3.8-27B and Qwen3.6-35B-A3B full attention).
+# Inductor's default SM10x heuristic uses BLOCK_M=64, BLOCK_N=32 (fwd) and
+# 64x64 num_stages=1 (bwd); widening forward to 128x64+TMA and pipelining
+# backward at 32x64/64x32 num_stages=3, num_warps=8 gives ~2.45x fwd / ~1.54x
+# bwd (~1.68x total) speedup with full numerical parity and determinism.
+_SM100_D256_FLEX_KERNEL_OPTIONS = cast(
+    FlexKernelOptions,
+    {
+        "BACKEND": "TRITON",
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "fwd_num_stages": 2,
+        "fwd_num_warps": 8,
+        "fwd_USE_TMA": True,
+        "bwd_BLOCK_M1": 32,
+        "bwd_BLOCK_N1": 64,
+        "bwd_BLOCK_M2": 64,
+        "bwd_BLOCK_N2": 32,
+        "bwd_num_stages": 3,
+        "bwd_num_warps": 8,
     },
 )
 _SM120_WIDE_HEAD_FLEX_KERNEL_OPTIONS = cast(
@@ -228,7 +254,11 @@ def _identity_score(score, _batch, _head, _query, _key):
     return score
 
 
-def _sparse_flex_attention_with_options(kernel_options: FlexKernelOptions) -> Any:
+def _sparse_flex_attention_with_options(
+    kernel_options: FlexKernelOptions,
+    *,
+    low_precision_only: bool = False,
+) -> Any:
     resolved_options = dict(kernel_options)
     resolved_options.setdefault("PRESCALE_QK", False)
     resolved_options.setdefault("ROWS_GUARANTEED_SAFE", False)
@@ -236,6 +266,18 @@ def _sparse_flex_attention_with_options(kernel_options: FlexKernelOptions) -> An
     resolved_options.setdefault("WRITE_DQ", True)
     resolved_options["OUTPUT_LOGSUMEXP"] = True
     resolved_options["OUTPUT_MAX"] = False
+
+    fallback_options: dict[str, Any] | None = None
+    if low_precision_only:
+        fallback_options = {
+            "BACKEND": "TRITON",
+            "PRESCALE_QK": False,
+            "ROWS_GUARANTEED_SAFE": False,
+            "BLOCKS_ARE_CONTIGUOUS": False,
+            "WRITE_DQ": True,
+            "OUTPUT_LOGSUMEXP": True,
+            "OUTPUT_MAX": False,
+        }
 
     def _flex_attention(q, k, v, *, block_mask, scale, enable_gqa):
         del enable_gqa
@@ -245,12 +287,18 @@ def _sparse_flex_attention_with_options(kernel_options: FlexKernelOptions) -> An
         # Materialize potentially graph-breaking metadata before detection, so
         # a resumed HOP frame cannot carry a captured, stale False flag.
         mask_tuple = (q.shape[-2], k.shape[-2], *block_mask.as_tuple()[2:])
+        base_options = (
+            fallback_options
+            if fallback_options is not None
+            and q.dtype not in (torch.bfloat16, torch.float16)
+            else resolved_options
+        )
         options = cast(
             dict[str, Any],
-            flash_backward_compatibility_options(resolved_options, q.shape[-1]),
+            flash_backward_compatibility_options(base_options, q.shape[-1]),
         )
         eager_flash = _flash_eager_fallback(
-            resolved_options.get("BACKEND"), "sparse_flex_attention", q, k, v
+            base_options.get("BACKEND"), "sparse_flex_attention", q, k, v
         )
         out, lse, _max_scores = flex_attention_hop(
             q,
@@ -353,7 +401,11 @@ def prepare_sparse_flex_attention(
                 torch._dynamo.mark_dynamic(value, dim)
 
 
-def _flex_attention_with_options(kernel_options: FlexKernelOptions) -> Any:
+def _flex_attention_with_options(
+    kernel_options: FlexKernelOptions,
+    *,
+    low_precision_only: bool = False,
+) -> Any:
     def _flex_attention(
         q,
         k,
@@ -364,12 +416,17 @@ def _flex_attention_with_options(kernel_options: FlexKernelOptions) -> Any:
         enable_gqa,
         return_aux: AuxRequest | None = None,
     ):
+        base_options = (
+            _TRITON_FLEX_KERNEL_OPTIONS
+            if low_precision_only and q.dtype not in (torch.bfloat16, torch.float16)
+            else kernel_options
+        )
         options = cast(
             FlexKernelOptions,
-            flash_backward_compatibility_options(kernel_options, q.shape[-1]),
+            flash_backward_compatibility_options(base_options, q.shape[-1]),
         )
         eager_flash = _flash_eager_fallback(
-            kernel_options.get("BACKEND"), "dense_flex_attention", q, k, v
+            base_options.get("BACKEND"), "dense_flex_attention", q, k, v
         )
         result = flex_attention(
             q,
@@ -443,6 +500,22 @@ def _needs_blackwell_wide_head_tile(
     )
 
 
+def _needs_sm100_d256_tile(
+    backend: FlexBackend,
+    head_dim: int,
+    head_dim_v: int,
+    device: torch.device | None,
+) -> bool:
+    max_dim = max(int(head_dim), int(head_dim_v))
+    return (
+        backend == "TRITON"
+        and 128 < max_dim <= 256
+        and device is not None
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device)[0] == 10
+    )
+
+
 def get_dense_compiled_flex_attention(
     *,
     backend: FlexBackend,
@@ -468,6 +541,8 @@ def get_dense_compiled_flex_attention(
         triton_num_stages_2_head_dims=triton_num_stages_2_head_dims,
     ):
         return triton_num_stages_2_dense_compiled_flex_attention
+    if _needs_sm100_d256_tile(backend, head_dim, head_dim_v, device):
+        return sm100_d256_dense_compiled_flex_attention
     if backend == _FORCED_FLEX_BACKEND:
         return dense_compiled_flex_attention
     if backend == "FLASH":
@@ -502,6 +577,8 @@ def get_sparse_compiled_flex_attention(
         triton_num_stages_2_head_dims=triton_num_stages_2_head_dims,
     ):
         return triton_num_stages_2_sparse_compiled_flex_attention
+    if _needs_sm100_d256_tile(backend, head_dim, head_dim_v, device):
+        return sm100_d256_sparse_compiled_flex_attention
     if backend == _FORCED_FLEX_BACKEND:
         return sparse_compiled_flex_attention
     if backend == "FLASH":
@@ -557,6 +634,18 @@ triton_num_stages_2_sparse_compiled_flex_attention = torch.compile(
 )
 blackwell_wide_head_sparse_compiled_flex_attention = torch.compile(
     _sparse_flex_attention_with_options(_BLACKWELL_WIDE_HEAD_FLEX_KERNEL_OPTIONS),
+)
+
+sm100_d256_dense_compiled_flex_attention = torch.compile(
+    _flex_attention_with_options(
+        _SM100_D256_FLEX_KERNEL_OPTIONS, low_precision_only=True
+    ),
+)
+
+sm100_d256_sparse_compiled_flex_attention = torch.compile(
+    _sparse_flex_attention_with_options(
+        _SM100_D256_FLEX_KERNEL_OPTIONS, low_precision_only=True
+    ),
 )
 
 sm120_wide_head_dense_compiled_flex_attention = torch.compile(

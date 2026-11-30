@@ -96,8 +96,9 @@ def expert_lora(
 ) -> torch.Tensor:
     """Per-adapter math for per-expert or compact shared-outer A/B factors.
 
-    H200 reuses the ordinary native kernels with the adapter's own row geometry.
-    Other devices and FP32 use the Torch reference below.
+    Hopper (SM90) and datacenter Blackwell (SM100/SM103) reuse the ordinary
+    native kernels with the adapter's own row geometry. Other devices and FP32
+    use the Torch reference below.
 
     Shared A projects all of an adapter's rows together before expert B. Shared
     B projects all intermediate rows together after expert A. This avoids both
@@ -123,7 +124,7 @@ def expert_lora(
         x.shape[0] > 0
         and x.is_cuda
         and x.dtype in {torch.bfloat16, torch.float16}
-        and torch.cuda.get_device_capability(x.device)[0] == 9
+        and torch.cuda.get_device_capability(x.device)[0] in {9, 10}
     ):
         if a.shape[0] == b.shape[0] == experts:
             from .kernels.cute_grouped_lora_quack import quack_grouped_lora

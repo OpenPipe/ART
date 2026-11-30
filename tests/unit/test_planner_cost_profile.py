@@ -33,6 +33,8 @@ from art.trainer_rank._prefix_tree_planner import (
 
 H200_MEMORY_BYTES = 143 * 1024**3
 H100_MEMORY_BYTES = 80 * 1024**3
+B200_MEMORY_BYTES = 180 * 1024**3
+B300_MEMORY_BYTES = 268 * 1024**3
 
 
 def _selection(
@@ -305,9 +307,87 @@ def test_geometry_is_read_from_the_megatron_config() -> None:
 
 
 def test_device_class_memory_buckets() -> None:
+    assert DeviceClass.for_device((10, 3), B300_MEMORY_BYTES).memory_class == "hbm-288g"
+    assert DeviceClass.for_device((10, 0), B200_MEMORY_BYTES).memory_class == "hbm-192g"
     assert DeviceClass.for_device((9, 0), H200_MEMORY_BYTES).memory_class == "hbm-141g"
     assert DeviceClass.for_device((9, 0), H100_MEMORY_BYTES).memory_class == "hbm-80g"
     assert DeviceClass.for_device((9, 0), None).memory_class is None
+
+
+def test_b200_and_b300_hardware_classes_transfer_calibrated_tables() -> None:
+    from art.trainer_rank._planner_cost import (
+        B200_CLASS,
+        B300_CLASS,
+        DENSE_GDN_H5120_TABLE,
+        GDN_MOE_H2048_GEOMETRY,
+        GDN_MOE_H2048_TABLE,
+        QWEN35_27B_GEOMETRY,
+    )
+
+    assert B200_CLASS == DeviceClass(capability=(10, 0), memory_class="hbm-192g")
+    assert B300_CLASS == DeviceClass(capability=(10, 3), memory_class="hbm-288g")
+
+    for cap, mem, suffix in (
+        ((10, 0), B200_MEMORY_BYTES, "b200"),
+        ((10, 3), B300_MEMORY_BYTES, "b300"),
+        ((10, 0), None, "b200"),
+        ((10, 3), None, "b300"),
+    ):
+        sel_27b = _selection(
+            device_capability=cap,
+            device_memory_bytes=mem,
+            geometry=QWEN35_27B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4),
+        )
+        assert sel_27b.version == COEFFICIENT_VERSION
+        assert sel_27b.table_id == f"{DENSE_GDN_H5120_TABLE.table_id}:{suffix}"
+        assert sel_27b.coefficients is DENSE_GDN_H5120_TABLE.coefficients_milli_us
+
+        sel_35b = _selection(
+            device_capability=cap,
+            device_memory_bytes=mem,
+            geometry=GDN_MOE_H2048_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4, ep=4),
+        )
+        assert sel_35b.version == COEFFICIENT_VERSION
+        assert sel_35b.table_id == f"{GDN_MOE_H2048_TABLE.table_id}:{suffix}"
+        assert sel_35b.coefficients is GDN_MOE_H2048_TABLE.coefficients_milli_us
+
+    # Mismatched memory bucket, wrong dtype, SM120, withheld pair, or unmeasured shape
+    # must still fail closed to the version-1 fallback.
+    assert (
+        _selection(
+            device_capability=(10, 0), device_memory_bytes=H100_MEMORY_BYTES
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3), device_memory_bytes=B200_MEMORY_BYTES
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(device_capability=(12, 0), device_memory_bytes=96 * 1024**3).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3),
+            device_memory_bytes=B300_MEMORY_BYTES,
+            param_dtype="torch.float16",
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3),
+            device_memory_bytes=B300_MEMORY_BYTES,
+            geometry=QWEN3_4B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4),
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
 
 
 def _tree():
