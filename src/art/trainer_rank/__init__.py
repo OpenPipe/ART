@@ -19,6 +19,7 @@ ForwardInput = _impl.ForwardInput
 ForwardInputs = _impl.ForwardInputs
 ForwardOutput = _impl.ForwardOutput
 ForwardOutputs = _impl.ForwardOutputs
+ImageInput = _impl.ImageInput
 MicroBatch = _impl.MicroBatch
 MicroBatchStats = _impl.MicroBatchStats
 TopK = _impl.TopK
@@ -36,6 +37,7 @@ PushedCheckpoint = _impl.PushedCheckpoint
 
 if TYPE_CHECKING:
     from art.megatron.train import TrainingRuntime
+    from art.megatron.vision import VisionSidecar
 
 ModuleT = TypeVar("ModuleT", bound=torch.nn.Module)
 
@@ -83,6 +85,19 @@ class TrainerRank(_impl.TrainerRank):
     def hidden_size(self) -> int:
         """Width of the returned hidden states."""
         return self._hidden_size
+
+    @property
+    def vision_sidecar(self) -> VisionSidecar | None:
+        """Currently attached frozen vision encoder sidecar, or ``None``."""
+        return super().vision_sidecar
+
+    def load_vision_sidecar(self) -> VisionSidecar | None:
+        """Load and cache the frozen vision sidecar for the runtime checkpoint."""
+        return super().load_vision_sidecar()
+
+    def set_vision_sidecar(self, sidecar: VisionSidecar | None) -> None:
+        """Attach or replace the frozen vision sidecar directly."""
+        super().set_vision_sidecar(sidecar)
 
     def zero_grad(self) -> None:
         super().zero_grad()
@@ -429,6 +444,7 @@ __all__ = [
     "bounded_forward_peaks",
     "ForwardInput",
     "ForwardOutput",
+    "ImageInput",
     "MicroBatch",
     "MicroBatchStats",
     "MaterializedCheckpoint",

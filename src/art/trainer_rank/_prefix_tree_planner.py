@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, overload
 import torch
 
 if TYPE_CHECKING:
+    from art.megatron.vision import ImageInput
+
     from ._planner_cost import ReRanker
 
 Fingerprint: TypeAlias = str
@@ -45,6 +47,7 @@ GDN_CP_PREFIX_TREE_CHUNK_SIZE = 64
 _U64 = struct.Struct("<Q")
 _I64 = struct.Struct("<q")
 _TOKEN_ROW_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_token_row.v2\0"
+_MULTIMODAL_ROW_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_multimodal_row.v1\0"
 _TOKEN_ROWS_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_token_rows.v2\0"
 
 
@@ -60,30 +63,50 @@ def _fingerprint(payload: object) -> Fingerprint:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def canonical_token_row_fingerprint(tokens: Iterable[int]) -> Fingerprint:
+def canonical_token_row_fingerprint(
+    tokens: Iterable[int],
+    *,
+    images: Sequence[ImageInput] = (),
+) -> Fingerprint:
     """Hash one token row with an explicit, cross-process int64 encoding.
 
     Tensor rows take a vectorized path that produces byte-identical digests:
     little-endian int64 element bytes followed by the element count.
+    When ``images`` is non-empty, folds each image span's
+    ``(offset, num_tokens, grid_thw, sha256)`` into a domain-separated digest.
     """
 
     digest = hashlib.sha256()
-    digest.update(_TOKEN_ROW_FINGERPRINT_DOMAIN)
+    digest.update(
+        _MULTIMODAL_ROW_FINGERPRINT_DOMAIN if images else _TOKEN_ROW_FINGERPRINT_DOMAIN
+    )
     if isinstance(tokens, torch.Tensor):
         row = tokens.detach().reshape(-1).cpu().to(dtype=torch.long).contiguous()
         digest.update(row.numpy().astype("<i8", copy=False).tobytes())
         digest.update(_U64.pack(int(row.numel())))
-        return digest.hexdigest()
-    count = 0
-    for token in tokens:
-        value = int(token)
-        if value < -(1 << 63) or value >= 1 << 63:
-            raise ValueError(f"token ID is outside signed int64: {value}")
-        digest.update(_I64.pack(value))
-        count += 1
-    # Length suffixing distinguishes the domain even if the encoding changes
-    # to a variable-width representation in a future schema.
-    digest.update(_U64.pack(count))
+    else:
+        count = 0
+        for token in tokens:
+            value = int(token)
+            if value < -(1 << 63) or value >= 1 << 63:
+                raise ValueError(f"token ID is outside signed int64: {value}")
+            digest.update(_I64.pack(value))
+            count += 1
+        # Length suffixing distinguishes the domain even if the encoding changes
+        # to a variable-width representation in a future schema.
+        digest.update(_U64.pack(count))
+    if images:
+        ordered = sorted(images, key=lambda img: (img.offset, img.num_tokens))
+        digest.update(_U64.pack(len(ordered)))
+        for img in ordered:
+            digest.update(_U64.pack(img.offset))
+            digest.update(_U64.pack(img.num_tokens))
+            digest.update(_U64.pack(img.grid_thw[0]))
+            digest.update(_U64.pack(img.grid_thw[1]))
+            digest.update(_U64.pack(img.grid_thw[2]))
+            sha_bytes = img.sha256.encode("utf-8")
+            digest.update(_U64.pack(len(sha_bytes)))
+            digest.update(sha_bytes)
     return digest.hexdigest()
 
 
@@ -313,6 +336,7 @@ def build_canonical_prefix_tree(
     sequences: Iterable[Sequence[int] | torch.Tensor],
     *,
     chunk_size: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
 ) -> CanonicalPrefixTree:
     """Build a full radix tree iteratively, with no depth limit.
 
@@ -330,17 +354,28 @@ def build_canonical_prefix_tree(
     Token equality is the only thing the tree needs from the token values, so
     each shared-segment scan is one vectorized comparison over the active
     rows' candidate span rather than a per-position Python loop; the result is
-    identical to the scalar algorithm.
+    identical to the scalar algorithm. When ``images`` is provided and non-empty,
+    image positions are mapped to image-hash-aware virtual keys so distinct
+    images of identical dimensions never share prefix-tree nodes.
     """
 
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
 
-    rows = tuple(_token_row(sequence) for sequence in sequences)
-    if not rows:
+    raw_rows = tuple(_token_row(sequence) for sequence in sequences)
+    if not raw_rows:
         raise ValueError("a canonical prefix tree requires at least one sequence")
-    if any(int(row.numel()) == 0 for row in rows):
+    if any(int(row.numel()) == 0 for row in raw_rows):
         raise ValueError("prefix-tree sequences must not be empty")
+
+    if images is not None and any(images):
+        from art.megatron.vision import encode_image_aware_token_rows
+
+        images_by_seq = tuple(tuple(seq_images) for seq_images in images)
+        rows = encode_image_aware_token_rows(raw_rows, images_by_seq)
+    else:
+        images_by_seq = tuple(() for _ in raw_rows)
+        rows = raw_rows
 
     lengths = tuple(int(row.numel()) for row in rows)
     segments: list[CanonicalSegment] = []
@@ -432,7 +467,10 @@ def build_canonical_prefix_tree(
     return _finalize_canonical_prefix_tree(
         sequence_lengths=lengths,
         segments=tuple(segments),
-        row_fingerprints=tuple(canonical_token_row_fingerprint(row) for row in rows),
+        row_fingerprints=tuple(
+            canonical_token_row_fingerprint(row, images=seq_images)
+            for row, seq_images in zip(raw_rows, images_by_seq, strict=True)
+        ),
     )
 
 

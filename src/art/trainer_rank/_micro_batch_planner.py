@@ -429,10 +429,18 @@ def _split_chunk_lower_cost(
     head_workspace_bytes = 0
     group_rows: list[tuple[int, bool]] = []
     for (_slot, grad_enabled), group_indices in groups:
-        estimated = _impl.estimate_prefix_tree_packed_tokens(
-            (rows[index] for index in group_indices),
-            max_depth=len(group_indices),
-        )
+        group_images = tuple(requests[index].images for index in group_indices)
+        if any(group_images):
+            estimated = _impl.estimate_prefix_tree_packed_tokens(
+                (rows[index] for index in group_indices),
+                max_depth=len(group_indices),
+                images=group_images,
+            )
+        else:
+            estimated = _impl.estimate_prefix_tree_packed_tokens(
+                (rows[index] for index in group_indices),
+                max_depth=len(group_indices),
+            )
         assert estimated is not None  # rows are CPU copies
         physical_rows = self._physical_tokens(estimated)
         packed_tokens += physical_rows
@@ -568,10 +576,18 @@ def _split_request_order(
     for (_slot, grad_enabled), group_indices in self._group_active_request_indices(
         requests, checkpoint=checkpoint, ensure_slots=False
     ):
-        tree, _layout = self._select_group_layout(
-            tuple(rows[index] for index in group_indices),
-            grad_enabled=grad_enabled,
-        )
+        group_images = tuple(requests[index].images for index in group_indices)
+        if any(group_images):
+            tree, _layout = self._select_group_layout(
+                tuple(rows[index] for index in group_indices),
+                grad_enabled=grad_enabled,
+                images=group_images,
+            )
+        else:
+            tree, _layout = self._select_group_layout(
+                tuple(rows[index] for index in group_indices),
+                grad_enabled=grad_enabled,
+            )
         for sequence_indices in tree.sequence_indices_by_terminal:
             for position in sequence_indices:
                 ordered.append(group_indices[position])
@@ -1117,6 +1133,7 @@ def _layout_cache_key(
     *,
     memory_minimal: bool = False,
     grad_enabled: bool = True,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> "_LayoutKey":
     facts = self._planner_topology_facts(grad_enabled=grad_enabled)
     hasher = hashlib.sha256()
@@ -1125,6 +1142,20 @@ def _layout_cache_key(
         hasher.update(str(row.dtype).encode("ascii"))
         hasher.update(_impl._U64_STRUCT.pack(int(row.numel())))
         hasher.update(row.numpy())
+    if images is not None and any(images):
+        hasher.update(b"\0images.v1\0")
+        for seq_images in images:
+            ordered = sorted(seq_images, key=lambda img: (img.offset, img.num_tokens))
+            hasher.update(_impl._U64_STRUCT.pack(len(ordered)))
+            for img in ordered:
+                hasher.update(_impl._U64_STRUCT.pack(img.offset))
+                hasher.update(_impl._U64_STRUCT.pack(img.num_tokens))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[0]))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[1]))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[2]))
+                sha_bytes = img.sha256.encode("utf-8")
+                hasher.update(_impl._U64_STRUCT.pack(len(sha_bytes)))
+                hasher.update(sha_bytes)
     return (
         hasher.hexdigest(),
         facts,
@@ -1147,6 +1178,8 @@ def _compute_group_layout(
     self: TrainerRank,
     input_ids: Sequence[torch.Tensor],
     key: "_LayoutKey",
+    *,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> tuple[CanonicalPrefixTree, PrefixTreeLayout]:
     """Plan one group and memoize the result.
 
@@ -1170,7 +1203,11 @@ def _compute_group_layout(
         if tree is not None:
             self._tree_cache.move_to_end(tree_cache_key)
     if tree is None:
-        tree = build_canonical_prefix_tree(input_ids, chunk_size=tree_chunk_size)
+        tree = build_canonical_prefix_tree(
+            input_ids,
+            chunk_size=tree_chunk_size,
+            images=images,
+        )
         with self._layout_cache_lock:
             self._tree_cache[tree_cache_key] = tree
             while len(self._tree_cache) > _impl._LAYOUT_SELECTION_CACHE_LIMIT:
@@ -1254,6 +1291,7 @@ def _select_group_layout(
     *,
     memory_minimal: bool = False,
     grad_enabled: bool = True,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> tuple[CanonicalPrefixTree, PrefixTreeLayout]:
     """Select one group's prefix-sharing layout, cached by content identity.
 
@@ -1268,12 +1306,25 @@ def _select_group_layout(
     """
 
     started = _impl.time.perf_counter()
-    key = self._layout_cache_key(
-        input_ids, memory_minimal=memory_minimal, grad_enabled=grad_enabled
-    )
-    cached = self._cached_group_layout(key)
-    if cached is None:
-        cached = self._compute_group_layout(input_ids, key)
+    if images is not None and any(images):
+        key = self._layout_cache_key(
+            input_ids,
+            memory_minimal=memory_minimal,
+            grad_enabled=grad_enabled,
+            images=images,
+        )
+        cached = self._cached_group_layout(key)
+        if cached is None:
+            cached = self._compute_group_layout(input_ids, key, images=images)
+    else:
+        key = self._layout_cache_key(
+            input_ids,
+            memory_minimal=memory_minimal,
+            grad_enabled=grad_enabled,
+        )
+        cached = self._cached_group_layout(key)
+        if cached is None:
+            cached = self._compute_group_layout(input_ids, key)
     self._planning_seconds_accum += _impl.time.perf_counter() - started
     return cached
 
@@ -1340,6 +1391,7 @@ def _submit_speculative_wave_planning(
         pending: list[
             tuple[
                 tuple[torch.Tensor, ...],
+                tuple[tuple[Any, ...], ...] | None,
                 _LayoutKey,
             ]
         ] = []
@@ -1352,9 +1404,17 @@ def _submit_speculative_wave_planning(
                 .clone()
                 for index in group_indices
             )
-            key = self._layout_cache_key(snapshots, grad_enabled=grad_enabled)
+            group_images_raw = tuple(requests[index].images for index in group_indices)
+            group_images = group_images_raw if any(group_images_raw) else None
+            key = (
+                self._layout_cache_key(
+                    snapshots, grad_enabled=grad_enabled, images=group_images
+                )
+                if group_images is not None
+                else self._layout_cache_key(snapshots, grad_enabled=grad_enabled)
+            )
             if self._cached_group_layout(key) is None:
-                pending.append((snapshots, key))
+                pending.append((snapshots, group_images, key))
     except Exception:
         # Prediction is best-effort; the real wave surfaces any genuine
         # input problem on the main thread.
@@ -1366,9 +1426,12 @@ def _submit_speculative_wave_planning(
 
     def warm() -> None:
         worker_started = _impl.time.perf_counter()
-        for snapshots, key in pending:
+        for snapshots, group_images, key in pending:
             if self._cached_group_layout(key) is None:
-                self._compute_group_layout(snapshots, key)
+                if group_images is not None:
+                    self._compute_group_layout(snapshots, key, images=group_images)
+                else:
+                    self._compute_group_layout(snapshots, key)
         with self._layout_cache_lock:
             self._speculative_planning_seconds += (
                 _impl.time.perf_counter() - worker_started
@@ -1406,16 +1469,40 @@ def _plan_flat_forward(
                 self._forward_item(requests[index]) for index in group_indices
             )
             group_input_ids = tuple(item.input_ids for item in items)
-            tree, layout = self._select_group_layout(
-                group_input_ids,
-                memory_minimal=memory_minimal,
-                grad_enabled=grad_enabled,
-            )
+            group_images = tuple(item.images for item in items)
+            has_group_images = any(group_images)
+            if has_group_images:
+                tree, layout = self._select_group_layout(
+                    group_input_ids,
+                    memory_minimal=memory_minimal,
+                    grad_enabled=grad_enabled,
+                    images=group_images,
+                )
+            else:
+                tree, layout = self._select_group_layout(
+                    group_input_ids,
+                    memory_minimal=memory_minimal,
+                    grad_enabled=grad_enabled,
+                )
             selected_max_depth = max(selected_max_depth, layout.maximum_depth)
             started = _impl.time.perf_counter()
-            packed = _impl.materialize_prefix_tree_layout(
-                group_input_ids, tree, layout, verify_shared_tokens=False
-            )
+            if has_group_images:
+                packed = _impl.materialize_prefix_tree_layout(
+                    group_input_ids,
+                    tree,
+                    layout,
+                    verify_shared_tokens=False,
+                    images=group_images,
+                    uses_mrope=self._model_uses_mrope(),
+                    spatial_merge_size=self._vision_spatial_merge_size(),
+                )
+            else:
+                packed = _impl.materialize_prefix_tree_layout(
+                    group_input_ids,
+                    tree,
+                    layout,
+                    verify_shared_tokens=False,
+                )
             self._planning_seconds_accum += _impl.time.perf_counter() - started
             plans.append(
                 _impl._ForwardGroupPlan(
@@ -1769,6 +1856,15 @@ def _fill_planner_snapshot(
                             for row in rows
                         ),
                         chunk_size=observation_tree_chunk_size,
+                        images=(
+                            group_images
+                            if any(
+                                group_images := tuple(
+                                    item.images for item in group.items
+                                )
+                            )
+                            else None
+                        ),
                     ).fingerprint
                     != group.layout.tree_fingerprint
                 ):

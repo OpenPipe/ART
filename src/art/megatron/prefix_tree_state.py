@@ -77,6 +77,8 @@ def create_prefix_tree_state(
     group_ids_cpu = _metadata_cpu(group_ids)
     parent_ids_cpu = _metadata_cpu(parent_ids)
     input_pos_cpu = None if input_pos is None else _metadata_cpu(input_pos)
+    if input_pos_cpu is not None and input_pos_cpu.ndim == 3:
+        input_pos_cpu = input_pos_cpu[0]
     block_size = _prefix_tree_block_size(
         device,
         attention_head_dim=attention_head_dim,
