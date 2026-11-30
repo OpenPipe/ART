@@ -105,6 +105,41 @@ def test_transition_launch_fits_device(
     assert compiled.metadata.shared <= shared_limit
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sm90_wide_split_transition_fits_shared_memory(packed, reverse):
+    """Verify SM90 long-shard wide split (BC=64, st=1, splits=16) compiles within SMEM."""
+    shared_limit = 232448
+    source = ASTSource(
+        kernels._summary_transition_split_kernel,
+        signature={
+            "K_ptr": "*bf16",
+            "W_ptr": "*bf16",
+            "G_ptr": "*fp32",
+            "Out_ptr": "*fp32",
+            "Cu": "*i64",
+            "T": "i32",
+        },
+        constexprs={
+            "H": 48,
+            "K": 128,
+            "BK": 128,
+            "BC": 64,
+            "BT": 64,
+            "NUM_SPLITS": 16,
+            "IS_VARLEN": packed,
+            "REVERSE": reverse,
+        },
+        attrs={(i,): [["tt.divisibility", 16]] for i in range(5)},
+    )
+    compiled = triton.compile(
+        source,
+        target=GPUTarget("cuda", 90, 32),
+        options={"num_warps": 4, "num_stages": 1},
+    )
+    assert compiled.metadata.shared <= shared_limit
+
+
 def _interpret_kernel(monkeypatch):
     # Nested JIT helpers must use the interpreter too, without setting global
     # TRITON_INTERPRET (the resource checks above need the real compiler).

@@ -34,6 +34,10 @@ def pre_process_bwd_summary_multi(
         dtype=torch.float32,
     )
     block_size = 32 if key_dim <= 64 else 64
+    if block_size == 64 and q.is_cuda:
+        sm_count = int(torch.cuda.get_device_properties(q.device).multi_processor_count)
+        if triton.cdiv(value_dim, 32) * head_count * sequence_count <= sm_count:
+            block_size = 32
     grid = (
         triton.cdiv(value_dim, block_size),
         head_count,
@@ -106,6 +110,7 @@ def _select_transition_num_splits(
     heads: int,
     key_dim: int,
     sequences: int,
+    split_cap: int = 8,
 ) -> int:
     """Choose associative chunk-split factor to saturate SMs on long CP rank shards."""
     avg_tokens = tokens // max(sequences, 1)
@@ -117,7 +122,7 @@ def _select_transition_num_splits(
     per_split_bytes = sequences * heads * key_dim * key_dim * 4
     if per_split_bytes <= 0 or per_split_bytes * 2 > max_temp_bytes:
         return 1
-    max_splits = min(8, avg_chunks // 32, max_temp_bytes // per_split_bytes)
+    max_splits = min(split_cap, avg_chunks // 32, max_temp_bytes // per_split_bytes)
     splits = 1
     while splits * 2 <= max_splits:
         splits *= 2
@@ -163,24 +168,32 @@ def fill_summary_transition(
     sequences = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
     key_block = max(16, triton.next_power_of_2(key_dim))
     properties = torch.cuda.get_device_properties(k.device)
+    major = int(properties.major)
+    shared_limit = int(properties.shared_memory_per_block_optin)
     token_block, col_block, num_stages = _select_transition_tile_and_stages(
         key_block=key_block,
-        major=int(properties.major),
-        shared_limit=int(properties.shared_memory_per_block_optin),
+        major=major,
+        shared_limit=shared_limit,
     )
+    use_wide_hopper_split = major == 9 and key_block == 128 and shared_limit >= 106_496
     num_splits = _select_transition_num_splits(
         tokens=int(tokens),
         heads=int(heads),
         key_dim=int(key_dim),
         sequences=int(sequences),
+        split_cap=16 if use_wide_hopper_split else 8,
     )
     if num_splits > 1:
+        split_col_block = 64 if use_wide_hopper_split else col_block
+        split_num_stages = 1 if use_wide_hopper_split else num_stages
         partials = k.new_empty(
             (sequences, num_splits, heads, key_dim, key_dim),
             dtype=torch.float32,
         )
         split_kernel = cast(Any, _summary_transition_split_kernel)
-        split_kernel[(triton.cdiv(key_dim, col_block), heads, sequences * num_splits)](
+        split_kernel[
+            (triton.cdiv(key_dim, split_col_block), heads, sequences * num_splits)
+        ](
             k,
             w,
             g,
@@ -190,13 +203,13 @@ def fill_summary_transition(
             heads,
             key_dim,
             BK=key_block,
-            BC=col_block,
+            BC=split_col_block,
             BT=token_block,
             NUM_SPLITS=num_splits,
             IS_VARLEN=cu_seqlens is not None,
             REVERSE=reverse,
             num_warps=4,
-            num_stages=num_stages,
+            num_stages=split_num_stages,
         )
         reduced = _compose_transition_splits(partials, reverse=reverse)
         if summary.ndim == 3:

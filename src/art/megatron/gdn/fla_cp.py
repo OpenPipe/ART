@@ -9,6 +9,9 @@ import torch.distributed as dist
 from .fla_autotune import ensure_blackwell_fwd_h_configs
 from .fla_tilelang import ensure_tilelang_varlen_bwd
 
+_MAX_ALL_GATHER_SUMMARY_BYTES = 256 * 1024 * 1024
+_MAX_RECOMPUTE_LOCAL_INITIAL_BYTES = 16 * 1024 * 1024
+
 
 def chunk_gated_delta_rule_native_cp(
     q: Tensor,
@@ -24,6 +27,8 @@ def chunk_gated_delta_rule_native_cp(
     cu_seqlens_cpu: Tensor | None = None,
     lengths_by_rank_cpu: Tensor | None = None,
     scale: float | None = None,
+    precomputed_local_initial: Tensor | None = None,
+    capture_local_initial: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run FLA gated-delta recurrence on one CP-sharded logical chain.
 
@@ -118,6 +123,8 @@ def chunk_gated_delta_rule_native_cp(
         group,
         bool(output_final_state),
         float(scale),
+        precomputed_local_initial,
+        capture_local_initial,
     )
 
 
@@ -143,6 +150,8 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
         group: Any,
         output_final_state: bool,
         scale: float,
+        precomputed_local_initial: Tensor | None = None,
+        capture_local_initial: list[Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         ensure_blackwell_fwd_h_configs()
         ensure_tilelang_varlen_bwd()
@@ -174,12 +183,21 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             chunk_indices=chunk_indices,
             use_exp2=False,
         )
-        summary = _fwd_summary(k=k, w=w, u=u, g=g_cumsum, cu_seqlens=cu_seqlens)
-        prefix_summary = _prefix_summary_exclusive(summary, group)
-        local_initial = _scan_fwd_initial_state(
-            prefix_summary,
-            initial_state,
-        ).contiguous()
+        if (
+            precomputed_local_initial is not None
+            and tuple(precomputed_local_initial.shape) == tuple(initial_state.shape)
+            and precomputed_local_initial.device == initial_state.device
+        ):
+            local_initial = precomputed_local_initial.float().contiguous()
+        else:
+            summary = _fwd_summary(k=k, w=w, u=u, g=g_cumsum, cu_seqlens=cu_seqlens)
+            local_initial = _compute_fwd_local_initial(summary, initial_state, group)
+            if (
+                capture_local_initial is not None
+                and int(local_initial.numel()) * int(local_initial.element_size())
+                <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
+            ):
+                capture_local_initial.append(local_initial.detach())
         h, v_new, local_final_state = chunk_gated_delta_rule_fwd_h(
             k=k,
             w=w,
@@ -219,7 +237,7 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
     def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
         ensure_tilelang_varlen_bwd()
         from fla.ops.common.chunk_o import chunk_bwd_dv_local
-        from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_bwd
+        from fla.ops.gated_delta_rule import chunk as fla_chunk
         from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
 
         q, k, v, g, beta, a, local_initial = ctx.saved_tensors
@@ -230,8 +248,15 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
         do = cast(Tensor, do)
         recompute_w_u_fwd = cast(Any, recompute_w_u_fwd)
         chunk_bwd_dv_local = cast(Any, chunk_bwd_dv_local)
-        chunk_gated_delta_rule_bwd = cast(Any, chunk_gated_delta_rule_bwd)
-        w, _ = recompute_w_u_fwd(
+        chunk_gated_delta_rule_fwd_h = cast(Any, fla_chunk.chunk_gated_delta_rule_fwd_h)
+        chunk_gated_delta_rule_bwd_dhu = cast(
+            Any, fla_chunk.chunk_gated_delta_rule_bwd_dhu
+        )
+        chunk_bwd_dqkwg = cast(Any, fla_chunk.chunk_bwd_dqkwg)
+        prepare_wy_repr_bwd = cast(Any, fla_chunk.prepare_wy_repr_bwd)
+        chunk_local_cumsum = cast(Any, fla_chunk.chunk_local_cumsum)
+
+        w, u = recompute_w_u_fwd(
             k=k,
             v=v,
             beta=beta,
@@ -239,6 +264,7 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             g=g,
             cu_seqlens=ctx.cu_seqlens,
             chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
         )
         dv_local = chunk_bwd_dv_local(
             q=q,
@@ -248,12 +274,17 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             scale=ctx.scale,
             cu_seqlens=ctx.cu_seqlens,
             chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
         )
-        external_dht = _external_final_state_grad(
-            dht,
-            local_initial,
-            group=ctx.group,
-            enabled=ctx.output_final_state,
+        external_dht = (
+            _external_final_state_grad(
+                dht,
+                local_initial,
+                group=ctx.group,
+                enabled=True,
+            )
+            if ctx.output_final_state
+            else None
         )
         bwd_summary = _bwd_summary(
             q=q,
@@ -265,36 +296,90 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             scale=ctx.scale,
             cu_seqlens=ctx.cu_seqlens,
         )
-        suffix_summary, full_bwd_summary = _suffix_summary_exclusive_and_full(
-            bwd_summary, ctx.group
-        )
-        local_dht = _scan_bwd_local_final_grad(
-            suffix_summary,
+        need_dh0 = bool(ctx.needs_input_grad[5])
+        local_dht, dh0 = _compute_bwd_local_dht_and_dh0(
+            bwd_summary,
             external_dht,
+            reference=local_initial,
+            group=ctx.group,
+            need_dh0=need_dh0,
         )
-        dq, dk, dv, db, dg, _dh0, _dA_log, _ddt_bias = chunk_gated_delta_rule_bwd(
-            q=q,
+        # Keep all CP ranks on the same USE_DHT=True FLA backward kernel so the
+        # last rank never compiles or autotunes a slower USE_DHT=False variant.
+        if local_dht is None:
+            local_dht = local_initial.new_zeros(
+                local_initial.shape, dtype=torch.float32
+            )
+        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=k,
-            v=v,
+            w=w,
+            u=u,
             g=g,
-            beta=beta,
-            A=a,
-            scale=ctx.scale,
             initial_state=local_initial,
-            do=do,
-            dht=local_dht,
+            output_final_state=False,
             cu_seqlens=ctx.cu_seqlens,
             chunk_indices=ctx.chunk_indices,
             use_exp2=False,
         )
-        dh0 = _scan_bwd_initial_state_grad(full_bwd_summary, external_dht)
+        dh, _dh0, dv_out = chunk_gated_delta_rule_bwd_dhu(
+            q=q,
+            k=k,
+            w=w,
+            g=g,
+            h0=local_initial,
+            dht=local_dht,
+            do=do,
+            dv=dv_local,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dq, dk, dw, dg = chunk_bwd_dqkwg(
+            q=q,
+            k=k,
+            v=v_new,
+            w=w,
+            g=g,
+            h=h,
+            dv=dv_out,
+            do=do,
+            dh=dh,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dk2, dv, db, dg2 = prepare_wy_repr_bwd(
+            k=k,
+            v=v,
+            beta=beta,
+            g=g,
+            A=a,
+            dw=dw,
+            du=dv_out,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dk.add_(dk2)
+        dg.add_(dg2)
+        dg = chunk_local_cumsum(
+            dg,
+            chunk_size=64,
+            reverse=True,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+        )
         return (
             dq.to(q),
             dk.to(k),
             dv.to(v),
             dg.to(g),
             db.to(beta),
-            dh0.to(local_initial),
+            None if dh0 is None else dh0.to(local_initial),
+            None,
+            None,
             None,
             None,
             None,
@@ -424,10 +509,176 @@ def _bwd_summary(
     return summary
 
 
-def _prefix_summary_exclusive(summary: Tensor, group: Any) -> Tensor | None:
-    inclusive = _prefix_summary_inclusive(summary, group)
+def _can_all_gather_summaries(summary: Tensor, world_size: int) -> bool:
+    return (
+        world_size > 1
+        and int(summary.numel()) * int(summary.element_size()) * world_size
+        <= _MAX_ALL_GATHER_SUMMARY_BYTES
+    )
+
+
+def _all_gather_summaries(summary: Tensor, group: Any) -> Tensor:
+    world_size = dist.get_world_size(group)  # ty: ignore[possibly-missing-attribute]
+    flat = summary.reshape(-1).contiguous()
+    gathered_flat = torch.empty(
+        (world_size * int(flat.numel()),),
+        device=summary.device,
+        dtype=summary.dtype,
+    )
+    dist.all_gather_into_tensor(  # ty: ignore[possibly-missing-attribute]
+        gathered_flat,
+        flat,
+        group=group,
+    )
+    return gathered_flat.view(world_size, *summary.shape)
+
+
+def _apply_prefix_summaries_to_state(
+    gathered: Tensor,
+    initial_state: Tensor,
+    *,
+    rank: int,
+) -> Tensor:
+    if rank == 0:
+        return initial_state.float().contiguous()
+    multi = gathered.ndim == 5
+    state = (initial_state if multi else initial_state[0]).double()
+    value_dim = int(state.shape[-1])
+    for peer in range(rank):
+        peer_summary = gathered[peer].double()
+        he = peer_summary[..., :value_dim]
+        transition = peer_summary[..., value_dim:]
+        state = torch.matmul(transition, state) + he
+    result = state.float()
+    return (result if multi else result.unsqueeze(0)).contiguous()
+
+
+def _compute_fwd_local_initial(
+    summary: Tensor,
+    initial_state: Tensor,
+    group: Any,
+) -> Tensor:
     rank = dist.get_rank(group)  # ty: ignore[possibly-missing-attribute]
     world_size = dist.get_world_size(group)  # ty: ignore[possibly-missing-attribute]
+    if world_size <= 1:
+        return initial_state.float().contiguous()
+    if _can_all_gather_summaries(summary, world_size):
+        gathered = _all_gather_summaries(summary, group)
+        return _apply_prefix_summaries_to_state(gathered, initial_state, rank=rank)
+    prefix_summary = _prefix_summary_exclusive(summary, group)
+    return _scan_fwd_initial_state(prefix_summary, initial_state).contiguous()
+
+
+def _apply_suffix_summaries_to_grad(
+    gathered: Tensor,
+    external_dht: Tensor | None,
+    *,
+    rank: int,
+    world_size: int,
+    need_dh0: bool,
+) -> tuple[Tensor | None, Tensor | None]:
+    multi = gathered.ndim == 5
+    key_dim = int(gathered.shape[-2])
+    value_dim = int(gathered.shape[-1]) - key_dim
+    state: Tensor | None = (
+        None
+        if external_dht is None
+        else (external_dht if multi else external_dht[0]).double()
+    )
+    for peer in range(world_size - 1, rank, -1):
+        peer_summary = gathered[peer].double()
+        he = peer_summary[..., :value_dim]
+        if state is None:
+            state = he
+        else:
+            transition = peer_summary[..., value_dim:]
+            state = torch.matmul(transition, state) + he
+    if state is None:
+        local_dht: Tensor | None = None
+    else:
+        local_dht_f = state.float()
+        local_dht = (local_dht_f if multi else local_dht_f.unsqueeze(0)).contiguous()
+    if not need_dh0:
+        return local_dht, None
+    for peer in range(rank, -1, -1):
+        peer_summary = gathered[peer].double()
+        he = peer_summary[..., :value_dim]
+        if state is None:
+            state = he
+        else:
+            transition = peer_summary[..., value_dim:]
+            state = torch.matmul(transition, state) + he
+    assert state is not None
+    dh0_f = state.float()
+    dh0 = (dh0_f if multi else dh0_f.unsqueeze(0)).contiguous()
+    return local_dht, dh0
+
+
+def _compute_bwd_local_dht_and_dh0(
+    bwd_summary: Tensor,
+    external_dht: Tensor | None,
+    *,
+    reference: Tensor,
+    group: Any,
+    need_dh0: bool,
+) -> tuple[Tensor | None, Tensor | None]:
+    rank = dist.get_rank(group)  # ty: ignore[possibly-missing-attribute]
+    world_size = dist.get_world_size(group)  # ty: ignore[possibly-missing-attribute]
+    if world_size <= 1:
+        local_dht = None if external_dht is None else external_dht.float().contiguous()
+        if not need_dh0:
+            return local_dht, None
+        ref_dht = (
+            external_dht
+            if external_dht is not None
+            else reference.new_zeros(reference.shape, dtype=torch.float32)
+        )
+        return local_dht, _scan_bwd_initial_state_grad(bwd_summary, ref_dht)
+    if _can_all_gather_summaries(bwd_summary, world_size):
+        gathered = _all_gather_summaries(bwd_summary, group)
+        return _apply_suffix_summaries_to_grad(
+            gathered,
+            external_dht,
+            rank=rank,
+            world_size=world_size,
+            need_dh0=need_dh0,
+        )
+    suffix_summary, full_bwd_summary = _suffix_summary_exclusive_and_full(
+        bwd_summary, group
+    )
+    if external_dht is None and suffix_summary is None:
+        local_dht = None
+    else:
+        ref_dht = (
+            external_dht
+            if external_dht is not None
+            else reference.new_zeros(reference.shape, dtype=torch.float32)
+        )
+        local_dht = _scan_bwd_local_final_grad(suffix_summary, ref_dht)
+    if not need_dh0:
+        return local_dht, None
+    ref_dht = (
+        external_dht
+        if external_dht is not None
+        else reference.new_zeros(reference.shape, dtype=torch.float32)
+    )
+    return local_dht, _scan_bwd_initial_state_grad(full_bwd_summary, ref_dht)
+
+
+def _prefix_summary_exclusive(summary: Tensor, group: Any) -> Tensor | None:
+    rank = dist.get_rank(group)  # ty: ignore[possibly-missing-attribute]
+    world_size = dist.get_world_size(group)  # ty: ignore[possibly-missing-attribute]
+    if world_size <= 1:
+        return None
+    if _can_all_gather_summaries(summary, world_size):
+        gathered = _all_gather_summaries(summary, group)
+        if rank == 0:
+            return None
+        aggregate = gathered[0]
+        for peer in range(1, rank):
+            aggregate = _compose_summary(gathered[peer], aggregate)
+        return aggregate.contiguous()
+    inclusive = _prefix_summary_inclusive(summary, group)
     return _exchange_summary(
         inclusive,
         group=group,
@@ -457,9 +708,20 @@ def _prefix_summary_inclusive(summary: Tensor, group: Any) -> Tensor:
 def _suffix_summary_exclusive_and_full(
     summary: Tensor, group: Any
 ) -> tuple[Tensor | None, Tensor]:
-    inclusive = _suffix_summary_inclusive(summary, group)
     rank = dist.get_rank(group)  # ty: ignore[possibly-missing-attribute]
     world_size = dist.get_world_size(group)  # ty: ignore[possibly-missing-attribute]
+    if world_size <= 1:
+        return None, summary.contiguous()
+    if _can_all_gather_summaries(summary, world_size):
+        gathered = _all_gather_summaries(summary, group)
+        aggregate = gathered[world_size - 1]
+        exclusive: Tensor | None = None
+        for peer in range(world_size - 2, -1, -1):
+            if peer == rank:
+                exclusive = aggregate.contiguous()
+            aggregate = _compose_summary(gathered[peer], aggregate)
+        return exclusive, aggregate.contiguous()
+    inclusive = _suffix_summary_inclusive(summary, group)
     exclusive = _exchange_summary(
         inclusive,
         group=group,

@@ -459,6 +459,22 @@ def _build_sparse_block_mask(
         q_end = min(int(spec.q_len), int(slice_.q_range.end))
         k_start = max(0, int(slice_.k_range.start))
         k_end = min(int(spec.k_len), int(slice_.k_range.end))
+        if q_end <= q_start or k_end <= k_start:
+            continue
+        if (
+            sliding_window is None
+            and slice_.mask_kind == AttnMaskKind.FULL
+            and (q_start % q_block) == 0
+            and (q_end % q_block) == 0
+            and (k_start % k_block) == 0
+            and (k_end % k_block) == 0
+        ):
+            q_slice = slice(q_start // q_block, q_end // q_block)
+            k_slice = slice(k_start // k_block, k_end // k_block)
+            touch_counts[q_slice, k_slice] += 1
+            partial_blocks[q_slice, k_slice] = True
+            full_blocks[q_slice, k_slice] = True
+            continue
         q_block_indices = np.arange(
             q_start // q_block,
             (q_end + q_block - 1) // q_block,

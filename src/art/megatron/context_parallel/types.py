@@ -179,6 +179,7 @@ class RankRuntimePlan:
     stage_plans: tuple[StagePlan, ...]
     remote_dkv_reduce_plan: DkvReducePlan
     backward_stage_indices: tuple[int, ...] = ()
+    planning_key: str | None = None
 
 
 class DispatchedPackedTensors(ContextParallelLossInputs):
