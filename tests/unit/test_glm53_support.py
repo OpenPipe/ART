@@ -292,3 +292,55 @@ def test_release_transient_moe_dispatcher_state() -> None:
     assert comm.untouched == "keep"
     # No-op on dense MLPs without token_dispatcher
     _release_transient_moe_dispatcher_state(SimpleNamespace())
+
+
+def test_tilelang_nope_mla_empty_cp_shard_short_circuits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty query shards (`q.shape[1] == 0` under CP or `q.shape[0] == 0`) must return
+    empty output/LSE and zero grads without launching a zero-grid TileLang CUDA kernel."""
+    import importlib
+    import sys
+    from types import ModuleType
+
+    # Stub tilelang so this regression runs unconditionally on CPU CI without CUDA/TileLang.
+    fake_tl = ModuleType("tilelang")
+    fake_tl_lang = ModuleType("tilelang.language")
+    fake_tl_contrib = ModuleType("tilelang.contrib")
+    fake_tl_nvcc = ModuleType("tilelang.contrib.nvcc")
+    fake_tl_nvcc.compile_cuda = lambda *a, **kw: None  # type: ignore[attr-defined]
+    for name, mod in (
+        ("tilelang", fake_tl),
+        ("tilelang.language", fake_tl_lang),
+        ("tilelang.contrib", fake_tl_contrib),
+        ("tilelang.contrib.nvcc", fake_tl_nvcc),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(
+        sys.modules, "art.megatron.glm53.tilelang_nope_mla", raising=False
+    )
+
+    tl_mla = importlib.import_module("art.megatron.glm53.tilelang_nope_mla")
+    monkeypatch.setattr(
+        tl_mla,
+        "_get_kernels",
+        lambda _dev: (_ for _ in ()).throw(
+            AssertionError("must not invoke TileLang kernel on empty query shard")
+        ),
+    )
+
+    for b, sq in ((1, 0), (0, 4)):
+        q = torch.empty((b, sq, 64, 512), dtype=torch.bfloat16, requires_grad=True)
+        kv = torch.randn((b, 64, 512), dtype=torch.bfloat16, requires_grad=True)
+        indices = torch.zeros((b, sq, 64), dtype=torch.int32)
+
+        out, lse = tl_mla.forward(q, kv, indices, scale=1.0)
+        assert out.shape == (b, sq, 64, 512) and out.dtype is torch.bfloat16
+        assert lse.shape == (b, sq, 64) and lse.dtype is torch.float32
+
+        out_ag = tl_mla.nope_sparse_mla(q, kv, indices, scale=1.0)
+        assert out_ag.shape == (b, sq, 64, 512)
+        out_ag.sum().backward()
+        assert q.grad is not None and q.grad.shape == q.shape
+        assert kv.grad is not None and kv.grad.shape == kv.shape
+        assert torch.count_nonzero(kv.grad) == 0
