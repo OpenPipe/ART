@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, overload
 
 from megatron.core.packed_seq_params import PackedSeqParams
 from pydantic import BaseModel, ConfigDict, Field
@@ -40,11 +41,119 @@ class AttnSlice:
     family_index: int | None = None
 
 
+class LazyAttnSlices(Sequence[AttnSlice]):
+    """Lazy, cached view of row or stage attention slices.
+
+    Keeps truthiness, mask-kind queries, and bounds validation ``O(1)`` so deep
+    prefix trees never materialize ``O(S * D)`` slice tuples on hot planning
+    paths while remaining a drop-in ``Sequence[AttnSlice]`` for callers that
+    inspect individual slices.
+    """
+
+    __slots__ = (
+        "_materializer",
+        "_cached",
+        "_non_empty",
+        "_length",
+        "_mask_kinds",
+        "_row_index",
+        "_min_q_start",
+        "_max_q_end",
+        "_min_k_start",
+        "_max_k_end",
+    )
+
+    def __init__(
+        self,
+        materializer: Callable[[], tuple[AttnSlice, ...]],
+        *,
+        non_empty: bool,
+        length: int | None = None,
+        mask_kinds: tuple[str, ...] = (),
+        row_index: int | None = 0,
+        min_q_start: int = 0,
+        max_q_end: int = 0,
+        min_k_start: int = 0,
+        max_k_end: int = 0,
+    ) -> None:
+        self._materializer = materializer
+        self._cached: tuple[AttnSlice, ...] | None = None
+        self._non_empty = bool(non_empty)
+        self._length = length
+        self._mask_kinds = mask_kinds
+        self._row_index = row_index
+        self._min_q_start = int(min_q_start)
+        self._max_q_end = int(max_q_end)
+        self._min_k_start = int(min_k_start)
+        self._max_k_end = int(max_k_end)
+
+    @property
+    def mask_kinds(self) -> tuple[str, ...]:
+        return self._mask_kinds
+
+    @property
+    def bounds_metadata(self) -> tuple[int | None, int, int, int, int]:
+        return (
+            self._row_index,
+            self._min_q_start,
+            self._max_q_end,
+            self._min_k_start,
+            self._max_k_end,
+        )
+
+    def _materialize(self) -> tuple[AttnSlice, ...]:
+        cached = self._cached
+        if cached is None:
+            cached = self._materializer()
+            self._cached = cached
+            self._length = len(cached)
+            self._non_empty = bool(cached)
+        return cached
+
+    def __bool__(self) -> bool:
+        return self._non_empty
+
+    def __len__(self) -> int:
+        if self._length is not None:
+            return self._length
+        return len(self._materialize())
+
+    @overload
+    def __getitem__(self, index: int) -> AttnSlice: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[AttnSlice, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> AttnSlice | tuple[AttnSlice, ...]:
+        return self._materialize()[index]
+
+    def __iter__(self) -> Iterator[AttnSlice]:
+        return iter(self._materialize())
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if isinstance(other, LazyAttnSlices):
+            return self._materialize() == other._materialize()
+        if isinstance(other, tuple):
+            return self._materialize() == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._materialize())
+
+    def __repr__(self) -> str:
+        if self._cached is not None:
+            return repr(self._cached)
+        return f"LazyAttnSlices(non_empty={self._non_empty}, length={self._length})"
+
+
 @dataclass(frozen=True)
 class PackedRowAttentionSpec:
     row_index: int
     valid_tokens: int
-    slices: tuple[AttnSlice, ...]
+    slices: Sequence[AttnSlice]
+    tree_row: Any | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -154,7 +263,7 @@ class StagePlan:
     stage_index: int
     source_rank: int
     is_local_stage: bool
-    slices: tuple[AttnSlice, ...]
+    slices: Sequence[AttnSlice]
     owner_local_q_ranges: tuple[TokenRange, ...]
     owner_local_k_ranges: tuple[TokenRange, ...]
     q_len: int
@@ -247,7 +356,7 @@ class StageExecutionSpec:
     k_len: int
     compile_key: str
     mask_metadata: "ExactMaskMetadata | None" = None
-    slices: tuple[AttnSlice, ...] | None = None
+    slices: Sequence[AttnSlice] | None = None
     k_align_dst_indices: tuple[int, ...] | None = None
 
 
@@ -293,7 +402,7 @@ class FlexMaskSpec:
     q_len: int
     k_len: int
     block_size: int | tuple[int, int]
-    slices: tuple[AttnSlice, ...]
+    slices: Sequence[AttnSlice]
     exact_mask: "ExactMaskMetadata"
 
 

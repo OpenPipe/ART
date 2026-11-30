@@ -28,6 +28,7 @@ from .types import (
     DkvReducePlan,
     ExactMaskMetadata,
     KvFetchPlan,
+    LazyAttnSlices,
     PackedBatchAttentionSpec,
     PackedRowAttentionSpec,
     ParallelTopology,
@@ -493,9 +494,13 @@ def context_parallel_memory_workload(
         qs = [s.q_len for s in stages]
         ks = [s.k_len for s in stages]
         pairs = [q * k for q, k in zip(qs, ks, strict=True)]
-        masks.append(
-            sorted({s.mask_kind.value for stage in stages for s in stage.slices})
-        )
+        stage_mask_kinds: set[str] = set()
+        for stage in stages:
+            if isinstance(stage.slices, LazyAttnSlices):
+                stage_mask_kinds.update(stage.slices.mask_kinds)
+            else:
+                stage_mask_kinds.update(s.mask_kind.value for s in stage.slices)
+        masks.append(sorted(stage_mask_kinds))
         gdn_rows = bucket_rows = bucket_count = segments = states = 0
         max_bucket = exchange_send = exchange_recv = 0
         if decision is not None:
@@ -770,11 +775,119 @@ def _causal_piece_pair_count_from_bounds(
     return int(partial + full)
 
 
+def _segment_chunk_intersections(
+    segments: tuple[Any, ...],
+    chunk_ranges: tuple[TokenRange, ...],
+) -> list[list[tuple[int, TokenRange]]]:
+    num_segs = len(segments)
+    num_chunks = len(chunk_ranges)
+    seg_chunks: list[list[tuple[int, TokenRange]]] = [[] for _ in range(num_segs)]
+    if num_segs == 0 or num_chunks == 0:
+        return seg_chunks
+    c_ptr = 0
+    for g, seg in enumerate(segments):
+        s_start = int(seg.start)
+        s_end = int(seg.end)
+        while c_ptr < num_chunks and int(chunk_ranges[c_ptr].end) <= s_start:
+            c_ptr += 1
+        c = c_ptr
+        while c < num_chunks and int(chunk_ranges[c].start) < s_end:
+            c_start = int(chunk_ranges[c].start)
+            c_end = int(chunk_ranges[c].end)
+            lo = s_start if s_start > c_start else c_start
+            hi = s_end if s_end < c_end else c_end
+            if hi > lo:
+                seg_chunks[g].append((c, TokenRange(start=lo, end=hi)))
+            if c_end <= s_end:
+                c += 1
+            else:
+                break
+    return seg_chunks
+
+
+def _tree_parent_indices(segments: tuple[Any, ...]) -> list[int]:
+    index_by_group: dict[int, int] = {}
+    parent_indices = [-1] * len(segments)
+    for idx, seg in enumerate(segments):
+        index_by_group[seg.group_id] = idx
+        if seg.ancestors:
+            parent_indices[idx] = index_by_group[seg.parent_id]
+    return parent_indices
+
+
+def _build_chunk_pair_program_from_tree(
+    tree_row: Any,
+    *,
+    chunk_ranges: tuple[TokenRange, ...],
+) -> tuple[torch.Tensor, list[float]]:
+    chunk_count = len(chunk_ranges)
+    if chunk_count == 0:
+        return torch.zeros((0, 0), dtype=torch.int64), []
+    segments = tree_row.segments
+    num_segs = len(segments)
+    if num_segs == 0:
+        return torch.zeros((chunk_count, chunk_count), dtype=torch.int64), [
+            0.0
+        ] * chunk_count
+
+    seg_chunks = _segment_chunk_intersections(segments, chunk_ranges)
+    parent_indices = _tree_parent_indices(segments)
+    own_chunk_len = np.zeros((num_segs, chunk_count), dtype=np.int64)
+    for g, parts in enumerate(seg_chunks):
+        for c, piece in parts:
+            own_chunk_len[g, c] = piece.size()
+
+    strict_desc_len = np.zeros((num_segs, chunk_count), dtype=np.int64)
+    for g in range(num_segs - 1, -1, -1):
+        p = parent_indices[g]
+        if p >= 0:
+            strict_desc_len[p] += own_chunk_len[g] + strict_desc_len[g]
+
+    if int(tree_row.valid_tokens) < (1 << 26):
+        pair_np = np.rint(
+            strict_desc_len.T.astype(np.float64) @ own_chunk_len.astype(np.float64)
+        ).astype(np.int64)
+    else:
+        pair_np = strict_desc_len.T @ own_chunk_len
+
+    for parts in seg_chunks:
+        part_count = len(parts)
+        if part_count == 0:
+            continue
+        if part_count == 1:
+            c0, piece0 = parts[0]
+            length0 = piece0.size()
+            pair_np[c0, c0] += length0 * (length0 + 1) // 2
+            continue
+        cs = [c for c, _ in parts]
+        ls = [piece.size() for _, piece in parts]
+        if part_count <= 16:
+            for i in range(part_count):
+                c_q = cs[i]
+                q_len_c = ls[i]
+                pair_np[c_q, c_q] += q_len_c * (q_len_c + 1) // 2
+                for j in range(i):
+                    pair_np[c_q, cs[j]] += q_len_c * ls[j]
+        else:
+            cs_arr = np.asarray(cs, dtype=np.int64)
+            ls_arr = np.asarray(ls, dtype=np.int64)
+            pair_np[cs_arr, cs_arr] += ls_arr * (ls_arr + 1) // 2
+            pair_np[np.ix_(cs_arr, cs_arr)] += np.tril(np.outer(ls_arr, ls_arr), k=-1)
+
+    q_weights = pair_np.sum(axis=1, dtype=np.int64).astype(np.float64).tolist()
+    return torch.from_numpy(pair_np), q_weights
+
+
 def _build_chunk_pair_program(
     row_spec: PackedRowAttentionSpec,
     *,
     chunk_ranges: tuple[TokenRange, ...],
 ) -> tuple[torch.Tensor, list[float]]:
+    if row_spec.tree_row is not None:
+        return _build_chunk_pair_program_from_tree(
+            row_spec.tree_row,
+            chunk_ranges=chunk_ranges,
+        )
     chunk_count = len(chunk_ranges)
     if chunk_count == 0:
         return torch.zeros((0, 0), dtype=torch.int64), []
@@ -2535,6 +2648,500 @@ def _build_stage_from_pieces(
     )
 
 
+def _stage_token_indices_from_ranges(
+    ranges: tuple[TokenRange, ...],
+    *,
+    padded_len: int,
+) -> torch.Tensor:
+    indices = torch.full((padded_len,), -1, dtype=torch.int64)
+    offset = 0
+    for range_ in ranges:
+        size = int(range_.size())
+        if size <= 0:
+            continue
+        indices[offset : offset + size] = torch.arange(
+            int(range_.start), int(range_.end), dtype=torch.int64
+        )
+        offset += size
+    return indices
+
+
+def _materialize_stage_slices_from_tree(
+    *,
+    tree_row: Any,
+    seg_chunks: list[list[tuple[int, TokenRange]]],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    target_rank: int,
+    is_local_stage: bool,
+    wave_index: int | None,
+    global_q_ranges: tuple[TokenRange, ...],
+    global_k_ranges: tuple[TokenRange, ...],
+) -> tuple[AttnSlice, ...]:
+    segments = tree_row.segments
+    idx_by_group = {seg.group_id: idx for idx, seg in enumerate(segments)}
+    pieces: list[StagePiece] = []
+    target_wave = -1 if is_local_stage else int(cast(int, wave_index))
+    for g, seg in enumerate(segments):
+        q_parts = [
+            (c, piece)
+            for c, piece in seg_chunks[g]
+            if int(owners[c]) == int(target_rank)
+        ]
+        if not q_parts:
+            continue
+        for anc_gid in seg.ancestors:
+            anc_idx = idx_by_group[anc_gid]
+            for k_c, k_piece in seg_chunks[anc_idx]:
+                k_owner = int(owners[k_c])
+                if is_local_stage:
+                    if k_owner != int(target_rank):
+                        continue
+                elif (
+                    k_owner == int(target_rank)
+                    or int(wave_assignment[k_c]) != target_wave
+                ):
+                    continue
+                for _q_c, q_piece in q_parts:
+                    pieces.append(
+                        (q_piece, k_piece, AttnMaskKind.FULL, seg.family_index)
+                    )
+        for k_c, k_piece in seg_chunks[g]:
+            k_owner = int(owners[k_c])
+            if is_local_stage:
+                if k_owner != int(target_rank):
+                    continue
+            elif (
+                k_owner == int(target_rank) or int(wave_assignment[k_c]) != target_wave
+            ):
+                continue
+            for _q_c, q_piece in q_parts:
+                piece_mask_kind = _resolve_stage_mask_kind(
+                    mask_kind=AttnMaskKind.CAUSAL,
+                    q_piece=q_piece,
+                    k_piece=k_piece,
+                )
+                if piece_mask_kind is not None:
+                    pieces.append((q_piece, k_piece, piece_mask_kind, seg.family_index))
+    q_remap_cache: dict[tuple[int, int], TokenRange] = {}
+    k_remap_cache: dict[tuple[int, int], TokenRange] = {}
+    localized_slices: list[AttnSlice] = []
+    last_slice_key: StageSliceKey | None = None
+    for q_piece, k_piece, piece_mask_kind, family_index in sorted(
+        pieces,
+        key=lambda piece: (
+            int(piece[0].start),
+            int(piece[0].end),
+            int(piece[1].start),
+            int(piece[1].end),
+            piece[2].value,
+            -1 if piece[3] is None else int(piece[3]),
+        ),
+    ):
+        q_key = _range_key(q_piece)
+        k_key = _range_key(k_piece)
+        localized_q = q_remap_cache.get(q_key)
+        if localized_q is None:
+            localized_q = _remap_subrange(q_piece, global_q_ranges)
+            q_remap_cache[q_key] = localized_q
+        localized_k = k_remap_cache.get(k_key)
+        if localized_k is None:
+            localized_k = _remap_subrange(k_piece, global_k_ranges)
+            k_remap_cache[k_key] = localized_k
+        slice_key = (
+            0,
+            int(localized_q.start),
+            int(localized_q.end),
+            int(localized_k.start),
+            int(localized_k.end),
+            piece_mask_kind.value,
+            -1 if family_index is None else int(family_index),
+        )
+        if slice_key != last_slice_key:
+            localized_slices.append(
+                AttnSlice(
+                    q_range=localized_q,
+                    k_range=localized_k,
+                    mask_kind=piece_mask_kind,
+                    row_index=0,
+                    family_index=family_index,
+                )
+            )
+            last_slice_key = slice_key
+    return tuple(localized_slices)
+
+
+def _build_stage_from_ranges_lazy(
+    *,
+    stage_index: int,
+    source_rank: int,
+    source_ranks: tuple[int, ...],
+    is_local_stage: bool,
+    wave_index: int | None,
+    global_q_ranges: tuple[TokenRange, ...],
+    global_k_ranges: tuple[TokenRange, ...],
+    host_local_ranges: tuple[TokenRange, ...],
+    local_k_ranges: tuple[TokenRange, ...],
+    kv_fetch_plan: KvFetchPlan | None,
+    dkv_reduce_plan: DkvReducePlan | None,
+    remote_buffer_range: TokenRange | None,
+    block_size: int,
+    has_slices: bool,
+    mask_kinds: tuple[str, ...],
+    tree_row: Any,
+    seg_chunks: list[list[tuple[int, TokenRange]]],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    target_rank: int,
+) -> StagePlan:
+    logical_q_len = _ranges_size(global_q_ranges)
+    logical_k_len = _ranges_size(global_k_ranges)
+    q_len = (
+        0
+        if logical_q_len <= 0
+        else ((logical_q_len + int(block_size) - 1) // int(block_size))
+        * int(block_size)
+    )
+    k_len = (
+        0
+        if logical_k_len <= 0
+        else ((logical_k_len + int(block_size) - 1) // int(block_size))
+        * int(block_size)
+    )
+    owner_local_q_ranges: tuple[TokenRange, ...] = (
+        tuple(_remap_subrange(range_, host_local_ranges) for range_ in global_q_ranges)
+        if global_q_ranges
+        else tuple()
+    )
+    mask_metadata: ExactMaskMetadata | None = None
+    if has_slices:
+        q_token_indices = _stage_token_indices_from_ranges(
+            global_q_ranges,
+            padded_len=q_len,
+        )
+        k_token_indices = _stage_token_indices_from_ranges(
+            global_k_ranges,
+            padded_len=k_len,
+        )
+        mask_metadata = ExactMaskMetadata(
+            q_token_indices=q_token_indices,
+            k_token_indices=k_token_indices,
+            cache_key=_exact_mask_metadata_cache_key(
+                q_token_indices=q_token_indices,
+                k_token_indices=k_token_indices,
+            ),
+        )
+        stage_slices: tuple[AttnSlice, ...] | LazyAttnSlices = LazyAttnSlices(
+            lambda: _materialize_stage_slices_from_tree(
+                tree_row=tree_row,
+                seg_chunks=seg_chunks,
+                owners=owners,
+                wave_assignment=wave_assignment,
+                target_rank=target_rank,
+                is_local_stage=is_local_stage,
+                wave_index=wave_index,
+                global_q_ranges=global_q_ranges,
+                global_k_ranges=global_k_ranges,
+            ),
+            non_empty=True,
+            mask_kinds=mask_kinds,
+            row_index=0,
+            min_q_start=0,
+            max_q_end=logical_q_len,
+            min_k_start=0,
+            max_k_end=logical_k_len,
+        )
+    else:
+        stage_slices = tuple()
+    return StagePlan(
+        stage_index=stage_index,
+        source_rank=source_rank,
+        source_ranks=source_ranks,
+        is_local_stage=is_local_stage,
+        wave_index=wave_index,
+        slices=stage_slices,
+        global_q_ranges=global_q_ranges,
+        global_k_ranges=global_k_ranges,
+        owner_local_q_ranges=owner_local_q_ranges,
+        owner_local_k_ranges=local_k_ranges,
+        mask_metadata=mask_metadata,
+        remote_buffer_range=remote_buffer_range,
+        q_len=q_len,
+        k_len=k_len,
+        kv_fetch_plan=kv_fetch_plan,
+        dkv_reduce_plan=dkv_reduce_plan,
+    )
+
+
+def _build_rank_runtime_plan_from_tree(
+    *,
+    tree_row: Any,
+    chunk_ranges: tuple[TokenRange, ...],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    token_layout_index: TokenLayoutIndex,
+    cp_size: int,
+    original_seq_len: int,
+    target_rank: int,
+    block_size: int,
+) -> RankRuntimePlan:
+    host_local_ranges = _chunk_ranges_for_owner(
+        chunk_ranges=chunk_ranges,
+        owners=owners,
+        owner_rank=target_rank,
+    )
+    local_row_ranges = (
+        tuple(host_local_ranges)
+        if host_local_ranges
+        else cast(tuple[TokenRange | None, ...], (None,))
+    )
+    local_token_count = _ranges_size(host_local_ranges)
+    wave_count = max(wave_assignment, default=0) + 1 if wave_assignment else 0
+    segments = tree_row.segments
+    num_segs = len(segments)
+    num_chunks = len(chunk_ranges)
+    seg_chunks = _segment_chunk_intersections(segments, chunk_ranges)
+
+    recv_request_ranges: list[list[list[TokenRange]]] = [
+        [[] for _ in range(cp_size)] for _ in range(wave_count)
+    ]
+    send_request_ranges: list[list[list[TokenRange]]] = [
+        [[] for _ in range(cp_size)] for _ in range(wave_count)
+    ]
+    remote_q_ranges_raw: list[list[TokenRange]] = [[] for _ in range(wave_count)]
+    local_has_full = False
+
+    if num_segs > 0 and num_chunks > 0:
+        parent_indices = _tree_parent_indices(segments)
+        seg_has_rank = np.zeros((num_segs, cp_size), dtype=bool)
+        max_chunk_on_rank = np.full((num_segs, cp_size), -1, dtype=np.int64)
+        seg_count_on_target = [0] * num_segs
+        own_remote_wave = np.zeros((num_segs, wave_count), dtype=bool)
+        min_remote_chunk_in_wave = np.full(
+            (num_segs, wave_count), num_chunks, dtype=np.int64
+        )
+        for g, parts in enumerate(seg_chunks):
+            for c, _piece in parts:
+                r = int(owners[c])
+                seg_has_rank[g, r] = True
+                if c > max_chunk_on_rank[g, r]:
+                    max_chunk_on_rank[g, r] = c
+                if r == target_rank:
+                    seg_count_on_target[g] += 1
+                else:
+                    w = int(wave_assignment[c])
+                    own_remote_wave[g, w] = True
+                    if c < min_remote_chunk_in_wave[g, w]:
+                        min_remote_chunk_in_wave[g, w] = c
+
+        has_strict_desc_on_rank = np.zeros((num_segs, cp_size), dtype=bool)
+        for g in range(num_segs - 1, -1, -1):
+            p = parent_indices[g]
+            if p >= 0:
+                has_strict_desc_on_rank[p] |= (
+                    seg_has_rank[g] | has_strict_desc_on_rank[g]
+                )
+
+        has_strict_anc_remote_wave = np.zeros((num_segs, wave_count), dtype=bool)
+        has_strict_anc_on_target = [False] * num_segs
+        for g in range(num_segs):
+            p = parent_indices[g]
+            if p >= 0:
+                has_strict_anc_remote_wave[g] = (
+                    has_strict_anc_remote_wave[p] | own_remote_wave[p]
+                )
+                has_strict_anc_on_target[g] = has_strict_anc_on_target[p] or (
+                    seg_count_on_target[p] > 0
+                )
+            if not local_has_full and (
+                (seg_count_on_target[g] > 0 and has_strict_anc_on_target[g])
+                or seg_count_on_target[g] >= 2
+            ):
+                local_has_full = True
+
+        for g, parts in enumerate(seg_chunks):
+            desc_row = has_strict_desc_on_rank[g]
+            max_row = max_chunk_on_rank[g]
+            anc_wave_row = has_strict_anc_remote_wave[g]
+            min_wave_row = min_remote_chunk_in_wave[g]
+            desc_target = bool(desc_row[target_rank])
+            max_target = int(max_row[target_rank])
+            for c, piece in parts:
+                owner = int(owners[c])
+                w = int(wave_assignment[c])
+                if owner == target_rank:
+                    for w_rem in range(wave_count):
+                        if bool(anc_wave_row[w_rem]) or c > int(min_wave_row[w_rem]):
+                            remote_q_ranges_raw[w_rem].append(piece)
+                    for peer in range(cp_size):
+                        if peer == target_rank:
+                            continue
+                        if bool(desc_row[peer]) or c < int(max_row[peer]):
+                            send_request_ranges[w][peer].append(piece)
+                else:
+                    if desc_target or c < max_target:
+                        recv_request_ranges[w][owner].append(piece)
+
+    stage_plans: list[StagePlan] = []
+    local_has_slices = bool(host_local_ranges) and num_segs > 0
+    local_global_q_ranges = host_local_ranges if local_has_slices else tuple()
+    local_global_k_ranges = host_local_ranges if local_has_slices else tuple()
+    local_mask_kinds = (
+        tuple()
+        if not local_has_slices
+        else (
+            (AttnMaskKind.CAUSAL.value, AttnMaskKind.FULL.value)
+            if local_has_full
+            else (AttnMaskKind.CAUSAL.value,)
+        )
+    )
+    local_stage = _build_stage_from_ranges_lazy(
+        stage_index=0,
+        source_rank=target_rank,
+        source_ranks=(target_rank,),
+        is_local_stage=True,
+        wave_index=None,
+        global_q_ranges=local_global_q_ranges,
+        global_k_ranges=local_global_k_ranges,
+        host_local_ranges=host_local_ranges,
+        local_k_ranges=tuple(
+            _remap_subrange(range_, host_local_ranges)
+            for range_ in local_global_k_ranges
+        ),
+        kv_fetch_plan=None,
+        dkv_reduce_plan=None,
+        remote_buffer_range=None,
+        block_size=block_size,
+        has_slices=local_has_slices,
+        mask_kinds=local_mask_kinds,
+        tree_row=tree_row,
+        seg_chunks=seg_chunks,
+        owners=owners,
+        wave_assignment=wave_assignment,
+        target_rank=target_rank,
+    )
+    stage_plans.append(local_stage)
+
+    remote_cursor = 0
+    aggregate_send_ranges_by_peer: list[list[TokenRange]] = [[] for _ in range(cp_size)]
+    aggregate_recv_splits = [0 for _ in range(cp_size)]
+    backward_stage_indices: list[int] = []
+
+    for wave_index in range(wave_count):
+        request_ranges_by_source = tuple(
+            (
+                _merge_ranges(recv_request_ranges[wave_index][source_rank])
+                if source_rank != target_rank
+                else tuple()
+            )
+            for source_rank in range(cp_size)
+        )
+        send_global_ranges_by_peer = tuple(
+            (
+                _merge_ranges(send_request_ranges[wave_index][peer_rank])
+                if peer_rank != target_rank
+                else tuple()
+            )
+            for peer_rank in range(cp_size)
+        )
+        send_ranges_by_peer = tuple(
+            (
+                tuple(
+                    _remap_subrange(range_, host_local_ranges) for range_ in peer_ranges
+                )
+                if peer_rank != target_rank
+                else tuple()
+            )
+            for peer_rank, peer_ranges in enumerate(send_global_ranges_by_peer)
+        )
+        recv_splits = tuple(
+            (
+                _ranges_size(request_ranges_by_source[source_rank])
+                if source_rank != target_rank
+                else 0
+            )
+            for source_rank in range(cp_size)
+        )
+        send_splits = tuple(
+            _ranges_size(peer_ranges) for peer_ranges in send_ranges_by_peer
+        )
+        for peer_rank, peer_ranges in enumerate(send_ranges_by_peer):
+            if peer_rank == target_rank:
+                continue
+            aggregate_send_ranges_by_peer[peer_rank].extend(peer_ranges)
+            aggregate_recv_splits[peer_rank] += int(recv_splits[peer_rank])
+        global_q_ranges = _merge_ranges(remote_q_ranges_raw[wave_index])
+        global_k_ranges = _flatten_ranges_by_peer(request_ranges_by_source)
+        local_k_ranges = _stage_local_buffer_ranges(global_k_ranges)
+        stage_k_len = _ranges_size(global_k_ranges)
+        remote_buffer_range = None
+        if stage_k_len > 0:
+            remote_buffer_range = TokenRange(
+                start=remote_cursor,
+                end=remote_cursor + stage_k_len,
+            )
+            remote_cursor += stage_k_len
+        source_ranks = tuple(
+            source_rank
+            for source_rank in range(cp_size)
+            if source_rank != target_rank and recv_splits[source_rank] > 0
+        )
+        remote_has_slices = bool(global_q_ranges) and bool(global_k_ranges)
+        stage_plan = _build_stage_from_ranges_lazy(
+            stage_index=wave_index + 1,
+            source_rank=-1 if len(source_ranks) != 1 else source_ranks[0],
+            source_ranks=source_ranks,
+            is_local_stage=False,
+            wave_index=wave_index,
+            global_q_ranges=global_q_ranges,
+            global_k_ranges=global_k_ranges,
+            host_local_ranges=host_local_ranges,
+            local_k_ranges=local_k_ranges,
+            kv_fetch_plan=KvFetchPlan(
+                send_splits=send_splits,
+                recv_splits=recv_splits,
+                send_ranges_by_peer=send_ranges_by_peer,
+            ),
+            dkv_reduce_plan=DkvReducePlan(
+                send_splits=recv_splits,
+                recv_splits=send_splits,
+                recv_ranges_by_peer=send_ranges_by_peer,
+            ),
+            remote_buffer_range=remote_buffer_range,
+            block_size=block_size,
+            has_slices=remote_has_slices,
+            mask_kinds=(AttnMaskKind.FULL.value,) if remote_has_slices else tuple(),
+            tree_row=tree_row,
+            seg_chunks=seg_chunks,
+            owners=owners,
+            wave_assignment=wave_assignment,
+            target_rank=target_rank,
+        )
+        stage_plans.append(stage_plan)
+        backward_stage_indices.append(int(stage_plan.stage_index))
+
+    aggregate_send_ranges = tuple(
+        tuple(peer_ranges) for peer_ranges in aggregate_send_ranges_by_peer
+    )
+    aggregate_send_splits = tuple(
+        _ranges_size(peer_ranges) for peer_ranges in aggregate_send_ranges
+    )
+    return RankRuntimePlan(
+        rank=target_rank,
+        original_seq_len=original_seq_len,
+        token_layout_index=token_layout_index,
+        local_valid_lengths=(local_token_count,),
+        local_row_ranges=local_row_ranges,
+        stage_plans=tuple(stage_plans),
+        backward_stage_indices=tuple(backward_stage_indices + [0]),
+        remote_dkv_reduce_plan=DkvReducePlan(
+            send_splits=tuple(aggregate_recv_splits),
+            recv_splits=aggregate_send_splits,
+            recv_ranges_by_peer=aggregate_send_ranges,
+        ),
+    )
+
+
 def _build_rank_runtime_plan(
     *,
     row_spec: PackedRowAttentionSpec,
@@ -2547,6 +3154,18 @@ def _build_rank_runtime_plan(
     target_rank: int,
     block_size: int,
 ) -> RankRuntimePlan:
+    if row_spec.tree_row is not None:
+        return _build_rank_runtime_plan_from_tree(
+            tree_row=row_spec.tree_row,
+            chunk_ranges=chunk_ranges,
+            owners=owners,
+            wave_assignment=wave_assignment,
+            token_layout_index=token_layout_index,
+            cp_size=cp_size,
+            original_seq_len=original_seq_len,
+            target_rank=target_rank,
+            block_size=block_size,
+        )
     host_local_ranges = _chunk_ranges_for_owner(
         chunk_ranges=chunk_ranges,
         owners=owners,
@@ -3159,6 +3778,21 @@ def _build_runtime_token_layout_index(
 
 
 def _row_signature(row_spec: PackedRowAttentionSpec) -> str:
+    if row_spec.tree_row is not None:
+        payload: dict[str, Any] = {
+            "valid_tokens": row_spec.valid_tokens,
+            "tree_segments": [
+                (
+                    int(seg.group_id),
+                    int(seg.parent_id),
+                    int(seg.start),
+                    int(seg.end),
+                    int(seg.family_index),
+                )
+                for seg in row_spec.tree_row.segments
+            ],
+        }
+        return json.dumps(payload, sort_keys=True)
     payload = {
         "valid_tokens": row_spec.valid_tokens,
         "slices": [_attn_slice_payload(slice_) for slice_ in row_spec.slices],

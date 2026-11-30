@@ -307,7 +307,16 @@ def _contiguous_positions_slice(
 
 
 def _tensor_positions_tuple(tensor: Tensor) -> tuple[int, ...]:
-    return tuple(int(value) for value in tensor.detach().cpu().tolist())
+    cpu_tensor = tensor.detach().cpu()
+    if cpu_tensor.dtype in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        return tuple(cpu_tensor.tolist())
+    return tuple(int(value) for value in cpu_tensor.tolist())
 
 
 def _is_full_identity_transfer(

@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import heapq
 from itertools import combinations
 import json
 import struct
@@ -378,13 +379,14 @@ def build_canonical_prefix_tree(
         rows = raw_rows
 
     lengths = tuple(int(row.numel()) for row in rows)
+    row_views = tuple(memoryview(row.numpy()) for row in rows)
     segments: list[CanonicalSegment] = []
     tasks: list[tuple[tuple[int, ...], int, int | None]] = [
         (tuple(range(len(rows))), 0, None)
     ]
     while tasks:
         indices, start, parent_index = tasks.pop()
-        active = tuple(index for index in indices if lengths[index] > start)
+        active = tuple([index for index in indices if lengths[index] > start])
         if not active:
             continue
         depth = 1 if parent_index is None else segments[parent_index].depth + 1
@@ -402,17 +404,52 @@ def build_canonical_prefix_tree(
             )
             continue
 
-        shared_end = min(lengths[index] for index in active)
+        shared_end = lengths[active[0]]
+        for index in active[1:]:
+            row_len = lengths[index]
+            if row_len < shared_end:
+                shared_end = row_len
         cursor = start
         if shared_end > start:
-            span = torch.stack([rows[index][start:shared_end] for index in active])
-            mismatch = (span[1:] != span[0]).any(dim=0)
-            first_mismatch = torch.nonzero(mismatch)
-            cursor = start + (
-                int(first_mismatch[0, 0])
-                if first_mismatch.numel()
-                else shared_end - start
-            )
+            ref = row_views[active[0]]
+            first_token = ref[start]
+            all_match_first = True
+            for index in active[1:]:
+                if row_views[index][start] != first_token:
+                    all_match_first = False
+                    break
+            if all_match_first:
+                limit = shared_end
+                for index in active[1:]:
+                    row_view = row_views[index]
+                    if (
+                        limit - start <= 256
+                        and row_view[start + 1 : limit] == ref[start + 1 : limit]
+                    ):
+                        continue
+                    lo = start + 1
+                    hi = limit
+                    step = 1
+                    while lo < hi:
+                        probe = lo + step
+                        if probe > hi:
+                            probe = hi
+                        if row_view[lo:probe] == ref[lo:probe]:
+                            lo = probe
+                            step <<= 1
+                        else:
+                            hi = probe
+                            break
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if row_view[lo : mid + 1] == ref[lo : mid + 1]:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    limit = lo
+                    if limit == start + 1:
+                        break
+                cursor = limit
         all_terminate = cursor > start and all(
             lengths[index] == cursor for index in active
         )
@@ -453,7 +490,7 @@ def build_canonical_prefix_tree(
                     sibling_order.append(("leaves", 0))
                 leaves.append(sequence_index)
             else:
-                token = int(rows[sequence_index][branch_pos])
+                token = int(row_views[sequence_index][branch_pos])
                 if token not in groups:
                     groups[token] = []
                     sibling_order.append(("group", token))
@@ -464,6 +501,7 @@ def build_canonical_prefix_tree(
             else:
                 tasks.append((tuple(groups[value]), start, parent_index))
 
+    del row_views
     return _finalize_canonical_prefix_tree(
         sequence_lengths=lengths,
         segments=tuple(segments),
@@ -642,28 +680,130 @@ def effective_span_decisions(
     return frozenset(selected)
 
 
+def _iter_effective_span_transitions(
+    tree: CanonicalPrefixTree,
+    *,
+    include_decisions: bool = True,
+) -> Iterator[tuple[int, DecisionSet | None]]:
+    """Yield every exact transition threshold (and optionally decision set).
+
+    For any integer threshold ``t``, ``effective_span_decisions(tree, t)`` is
+    constant until ``t`` exceeds the minimum effective span among currently
+    selected decision nodes. Advancing ``t`` directly to ``min_span + 1`` and
+    incrementally re-evaluating only affected subtrees visits every distinct
+    effective-span layout exactly once, avoiding ``O(D^2)`` redundant
+    ancestor-pair breakpoints on deep variable-turn trees.
+    """
+
+    decisions = tree.decision_indices
+    if not decisions:
+        yield (1, frozenset() if include_decisions else None)
+        return
+
+    d_count = len(decisions)
+    pos_by_seg = {seg_idx: pos for pos, seg_idx in enumerate(decisions)}
+    nearest_dec = [-1] * len(tree.segments)
+    dec_parent = [-1] * d_count
+    dec_children: list[list[int]] = [[] for _ in range(d_count)]
+    dec_ends = [0] * d_count
+    for segment in tree.segments:
+        parent_pos = (
+            -1 if segment.parent_index is None else nearest_dec[segment.parent_index]
+        )
+        pos = pos_by_seg.get(segment.index)
+        if pos is not None:
+            dec_parent[pos] = parent_pos
+            if parent_pos >= 0:
+                dec_children[parent_pos].append(pos)
+            dec_ends[pos] = segment.end
+            nearest_dec[segment.index] = pos
+        else:
+            nearest_dec[segment.index] = parent_pos
+
+    selected = [False] * d_count
+    nearest_end = [0] * d_count
+    cur_span = [-1] * d_count
+    active_set: set[int] = set()
+    heap: list[tuple[int, int]] = []
+
+    for i in range(d_count):
+        parent_pos = dec_parent[i]
+        start = 0 if parent_pos < 0 else nearest_end[parent_pos]
+        end = dec_ends[i]
+        span = end - start
+        if span >= 1:
+            selected[i] = True
+            nearest_end[i] = end
+            cur_span[i] = span
+            heapq.heappush(heap, (span, i))
+            if include_decisions:
+                active_set.add(decisions[i])
+        else:
+            nearest_end[i] = start
+
+    yield (1, frozenset(active_set) if include_decisions else None)
+
+    while heap:
+        while heap and (not selected[heap[0][1]] or cur_span[heap[0][1]] != heap[0][0]):
+            heapq.heappop(heap)
+        if not heap:
+            break
+        min_span = heap[0][0]
+        threshold = min_span + 1
+        dirty: list[int] = []
+        in_dirty: set[int] = set()
+        while heap and heap[0][0] <= min_span:
+            span_val, node = heapq.heappop(heap)
+            if selected[node] and cur_span[node] == span_val and node not in in_dirty:
+                dirty.append(node)
+                in_dirty.add(node)
+        heapq.heapify(dirty)
+        while dirty:
+            node = heapq.heappop(dirty)
+            in_dirty.discard(node)
+            parent_pos = dec_parent[node]
+            start = 0 if parent_pos < 0 else nearest_end[parent_pos]
+            end = dec_ends[node]
+            span = end - start
+            old_sel = selected[node]
+            new_sel = span >= threshold
+            old_near = nearest_end[node]
+            new_near = end if new_sel else start
+            selected[node] = new_sel
+            nearest_end[node] = new_near
+            if new_sel:
+                cur_span[node] = span
+                heapq.heappush(heap, (span, node))
+                if include_decisions and not old_sel:
+                    active_set.add(decisions[node])
+            else:
+                cur_span[node] = -1
+                if include_decisions and old_sel:
+                    active_set.discard(decisions[node])
+            if new_near != old_near:
+                for child in dec_children[node]:
+                    if child not in in_dirty:
+                        in_dirty.add(child)
+                        heapq.heappush(dirty, child)
+        yield (threshold, frozenset(active_set) if include_decisions else None)
+
+
 def effective_span_breakpoints(tree: CanonicalPrefixTree) -> tuple[int, ...]:
     """Return every distinct transition threshold for effective-span policy.
 
-    A node's span can begin at any selected ancestor, so transitions include
-    every positive node-to-decision-ancestor distance plus one.  This finite
-    family covers all nonnegative integer thresholds without imposing a tree
-    depth bound or sweeping all token positions.
+    Advances directly across exact effective-span transition thresholds so
+    every layout reachable by ``effective_span_decisions(tree, t)`` for any
+    nonnegative integer ``t`` is covered without imposing a tree depth bound
+    or enumerating redundant ``O(D^2)`` ancestor-pair distances.
     """
 
-    transitions = {1}
-    decisions = set(tree.decision_indices)
-    for index in tree.decision_indices:
-        segment = tree.segments[index]
-        transitions.add(segment.end + 1)
-        ancestor = segment.parent_index
-        while ancestor is not None:
-            if ancestor in decisions:
-                span = segment.end - tree.segments[ancestor].end
-                if span > 0:
-                    transitions.add(span + 1)
-            ancestor = tree.segments[ancestor].parent_index
-    return tuple(sorted(transitions))
+    return tuple(
+        threshold
+        for threshold, _decisions in _iter_effective_span_transitions(
+            tree,
+            include_decisions=False,
+        )
+    )
 
 
 def _uniform_decisions(tree: CanonicalPrefixTree, depth: int) -> DecisionSet:
@@ -720,9 +860,13 @@ def prefix_tree_layout_candidates(
     for depth in range(2, maximum_depth + 1):
         add(_uniform_decisions(tree, depth), f"uniform_depth_{depth}")
 
-    for threshold in effective_span_breakpoints(tree):
+    for threshold, decisions in _iter_effective_span_transitions(
+        tree,
+        include_decisions=True,
+    ):
+        assert decisions is not None
         add(
-            effective_span_decisions(tree, threshold),
+            decisions,
             f"minimum_effective_span_{threshold}",
             threshold=threshold,
         )
