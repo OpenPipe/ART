@@ -776,6 +776,7 @@ def _scatter_to_tp_ranks(
     dist = cast(Any, torch.distributed)
     global_src = dist.get_global_rank(group=self.tp_group, group_rank=src_rank)
     need_host_sync = False
+    staged_host_send = False
     if self.tp_rank == src_rank:
         if not splits:
             raise RuntimeError("source TP rank must provide tensor splits")
@@ -784,6 +785,7 @@ def _scatter_to_tp_ranks(
                 f"source TP rank got {len(splits)} tensor splits for TP size "
                 f"{self.tp_size}"
             )
+        send_ops: list[Any] = []
         for peer_rank, shard in enumerate(splits):
             if peer_rank == src_rank:
                 if shard.data_ptr() != output.data_ptr():
@@ -802,17 +804,43 @@ def _scatter_to_tp_ranks(
                 send_buffer = torch.empty(output_shape, dtype=dtype, device=device)
                 send_buffer.copy_(shard, non_blocking=True)
                 if send_buffer.device.type == "cuda" and shard.device.type != "cuda":
-                    torch.cuda.current_stream(send_buffer.device).synchronize()
-            dist.send(
-                send_buffer,
-                dst=dist.get_global_rank(group=self.tp_group, group_rank=peer_rank),
-                group=self.tp_group,
+                    staged_host_send = True
+            peer_global = dist.get_global_rank(
+                group=self.tp_group, group_rank=peer_rank
             )
-            if send_buffer.device.type == "cuda" and shard.device.type != "cuda":
-                torch.cuda.synchronize(send_buffer.device)
+            send_ops.append(
+                dist.P2POp(
+                    dist.isend,
+                    send_buffer,
+                    peer=peer_global,
+                    group=self.tp_group,
+                )
+            )
+        if staged_host_send and device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
+        if send_ops:
+            for req in dist.batch_isend_irecv(send_ops):
+                req.wait()
+        if staged_host_send and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        del send_ops
     else:
-        dist.recv(output, src=global_src, group=self.tp_group)
-    if need_host_sync and output.device.type == "cuda":
+        for req in dist.batch_isend_irecv(
+            [
+                dist.P2POp(
+                    dist.irecv,
+                    output,
+                    peer=global_src,
+                    group=self.tp_group,
+                )
+            ]
+        ):
+            req.wait()
+    if (
+        need_host_sync
+        and output.device.type == "cuda"
+        and not (staged_host_send and output.device == device)
+    ):
         torch.cuda.synchronize(output.device)
     return output
 
