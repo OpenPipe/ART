@@ -616,6 +616,16 @@ class _CacheRecoveryState:
     cost: float = 0.0
     work: float = 0.0
     high: float = 0.0
+    # Episode wall-clock totals split by synchronization scope so SUM across
+    # parallel ranks measures wall-clock seconds instead of multiplying shared
+    # collective pauses by group size, while still summing disjoint DP-local
+    # episodes across DP replicas.
+    world_cost: float = 0.0
+    world_high: float = 0.0
+    local_cost: float = 0.0
+    local_high: float = 0.0
+    recorded_cost: float = 0.0
+    recorded_high: float = 0.0
     first_consumed: bool = False
     invalid: bool = False
     owner: object | None = None
@@ -2961,7 +2971,10 @@ class TrainerRank:
     ) -> None:
         # Every WORLD wave reaches this before the public iterator skips empty
         # outputs. Forward has already executed: never replan or retry here.
-        with self._cache_recovery_episode(error=error) as (owner, started):
+        with self._cache_recovery_episode(error=error, sync_across_dp=True) as (
+            owner,
+            started,
+        ):
             exchange_error: BaseException | None = None
             try:
                 failed, gradients = self._recovery_reduce(
@@ -4075,7 +4088,7 @@ class TrainerRank:
 
     @contextmanager
     def _cache_recovery_episode(
-        self, *, error: BaseException | None = None
+        self, *, error: BaseException | None = None, sync_across_dp: bool = False
     ) -> Iterator[tuple[object, float | None]]:
         state = None
         started = None
@@ -4124,6 +4137,14 @@ class TrainerRank:
                         else:
                             state.cost += elapsed
                             state.high = max(state.high, elapsed)
+                            if sync_across_dp:
+                                state.world_cost += elapsed
+                                state.world_high = max(state.world_high, elapsed)
+                            else:
+                                state.local_cost += elapsed
+                                state.local_high = max(state.local_high, elapsed)
+                            state.recorded_cost += elapsed
+                            state.recorded_high = max(state.recorded_high, elapsed)
                         _planner_evidence.record(
                             self,
                             "recovery",
@@ -4271,9 +4292,41 @@ class TrainerRank:
             backward.harvest()
         now = self._recovery_clock()
         elapsed = None if now is None or started is None else now - started
+        group_invalid = False
+        local_group_size = 1
+        world_group_size = 1
+        dist_mod = globals().get("dist")
+        if (
+            dist_mod is not None
+            and dist_mod.is_available()
+            and dist_mod.is_initialized()
+        ):
+            get_world_size = getattr(dist_mod, "get_world_size", None)
+            if callable(get_world_size):
+                try:
+                    local_group = self._forward_memory_group()
+                    local_group_size = int(
+                        get_world_size(local_group)
+                        if local_group is not None
+                        else get_world_size()
+                    )
+                    if sync_across_dp:
+                        world_group = getattr(self, "_forward_replica_group", None)
+                        world_group_size = int(
+                            get_world_size(world_group)
+                            if world_group is not None
+                            else get_world_size()
+                        )
+                    else:
+                        world_group_size = local_group_size
+                    if local_group_size < 1 or world_group_size < local_group_size:
+                        group_invalid = True
+                except Exception:
+                    group_invalid = True
         with state.lock:
             invalid = (
                 state.invalid
+                or group_invalid
                 or (backward is not None and backward.invalid)
                 or state.owner is not owner
                 or elapsed is None
@@ -4284,9 +4337,45 @@ class TrainerRank:
             # B survives forward rollback. O deliberately includes observer spans
             # also covered by recovery; reductions retain the original topology.
             work = state.work + (0.0 if backward is None else backward.work_ns / 1e9)
-            accounted_cost = projected + (
-                0.0 if backward is None else backward.cost_ns / 1e9
-            )
+            observer_cost = 0.0 if backward is None else backward.cost_ns / 1e9
+            accounted_cost = projected + observer_cost
+            # Normalize synchronized collective episodes by their participating
+            # group size before SUM so parallel ranks do not multiply the same
+            # wall-clock barrier pause by world_size (e.g. 8x on CP=8), while
+            # disjoint DP-local episodes still sum across DP replicas.
+            if local_group_size == 1 and world_group_size == 1:
+                cost_share = accounted_cost
+                high_share = state.high
+            else:
+                manual_cost = max(0.0, state.cost - state.recorded_cost)
+                elapsed_val = 0.0 if elapsed is None else elapsed
+                if sync_across_dp:
+                    cost_share = (
+                        state.world_cost / world_group_size
+                        + state.local_cost / local_group_size
+                        + manual_cost
+                        + (elapsed_val + observer_cost) / world_group_size
+                    )
+                    high_share = (
+                        max(
+                            state.world_high / world_group_size,
+                            state.local_high / local_group_size,
+                        )
+                        if state.high == state.recorded_high
+                        else state.high
+                    )
+                else:
+                    cost_share = (
+                        state.world_cost
+                        + state.local_cost
+                        + elapsed_val
+                        + observer_cost
+                    ) / local_group_size + manual_cost
+                    high_share = (
+                        max(state.world_high, state.local_high) / local_group_size
+                        if state.high == state.recorded_high
+                        else state.high
+                    )
             invalid |= any(
                 not math.isfinite(value) or value < 0
                 for value in (
@@ -4296,11 +4385,14 @@ class TrainerRank:
                     state.high,
                     projected + state.high,
                     accounted_cost + state.high,
+                    cost_share,
+                    high_share,
+                    cost_share + high_share,
                 )
             )
-            local_cost = [0.0, 0.0] if invalid else [accounted_cost, state.high]
-        # SUM costs deliberately overcharges parallel ranks; unlike MAX of
-        # lifetime costs, it cannot miss episodes with different slow ranks.
+            local_cost = [0.0, 0.0] if invalid else [cost_share, high_share]
+        # SUM of scope-normalized shares measures wall-clock seconds for shared
+        # episodes while still summing disjoint DP-local episodes across ranks.
         costs = self._recovery_reduce(
             local_cost, op="SUM", sync_across_dp=sync_across_dp
         )

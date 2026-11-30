@@ -839,6 +839,25 @@ def _search_next_micro_batch(
         )
         return reduced[0] == 1.0 and reduced[1] < 0.0 and reduced[2] == 1.0
 
+    def _recovery_target_check(width: int, check: _MemoryCheck) -> _MemoryCheck:
+        """Prefer reclaiming up to the full remaining wave when it fits after
+        reclaim so peers sitting just above a smaller probe width's demand
+        flush their idle native cache in the same synchronized pass."""
+        if width < remaining:
+            rem_est = estimate(remaining)
+            rem_check = (
+                rem_est[0]
+                if rem_est is not None
+                else self._memory_check(
+                    materialize(remaining),
+                    sync_across_dp=True,
+                    sync_planning_errors=True,
+                )
+            )
+            if not rem_check.fits and _can_reclaim_native_cache(rem_check):
+                return rem_check
+        return check
+
     def fits(width: int) -> tuple[bool, bool]:
         nonlocal exact_failed_width, width_recovery_attempted
         width = normalize(width)
@@ -884,10 +903,14 @@ def _search_next_micro_batch(
                 # caching allocator retains idle reserved blocks that are
                 # excluded from physical free memory. Reclaim once under the
                 # shared recovery budget before splitting the batch.
+                recovery_check = _recovery_target_check(width, check)
                 width_recovery_attempted = True
-                with self._cache_recovery_episode() as (owner, started):
+                with self._cache_recovery_episode(sync_across_dp=True) as (
+                    owner,
+                    started,
+                ):
                     recovered = self._try_cache_recovery(
-                        check,
+                        recovery_check,
                         sync_across_dp=True,
                         owner=owner,
                         started=started,
@@ -901,6 +924,9 @@ def _search_next_micro_batch(
                     else:
                         layout_modes[width] = prev_layout_mode
                     plans.pop(width, None)
+                    if width < remaining:
+                        layout_modes.pop(remaining, None)
+                        plans.pop(remaining, None)
                     continue
             break
         if width in plans:
@@ -971,6 +997,7 @@ def _search_next_micro_batch(
         return selected
 
     first_estimate = estimate(min_width)
+    first: _CandidateMicroBatch[ForwardInputsT] | None = None
     if first_estimate is None or not (first_estimate[0].fits and first_estimate[1]):
         first = candidate(min_width)
         if (
@@ -986,7 +1013,73 @@ def _search_next_micro_batch(
             layout_modes[min_width] = True
             plans.pop(min_width, None)
             first = candidate(min_width)
-        if not first.check.fits:
+        if (
+            not first.check.fits
+            and remaining > min_width
+            and not width_recovery_attempted
+            and self.device.type == "cuda"
+            and _impl.torch.cuda.is_available()
+        ):
+            # When idle native cache pushes even min_width below physical free
+            # on one rank while peers sit just above min_width's tiny demand,
+            # falling through to _recover_admission only flushes ranks below
+            # min_width and holds recovery ownership during retry, stranding
+            # wider widths on peers' un-flushed cache. Price the target wave
+            # width once so all ranks reclaim together before splitting.
+            cached_width = self._last_global_micro_batch_size or 0
+            target_width = normalize(
+                cached_width if cached_width > min_width else remaining
+            )
+            if target_width > min_width:
+                target_est = estimate(target_width)
+                target_check = (
+                    target_est[0]
+                    if target_est is not None
+                    else self._memory_check(
+                        materialize(target_width),
+                        sync_across_dp=True,
+                        sync_planning_errors=True,
+                    )
+                )
+                if not target_check.fits and _can_reclaim_native_cache(target_check):
+                    width_recovery_attempted = True
+                    with self._cache_recovery_episode(sync_across_dp=True) as (
+                        owner,
+                        started,
+                    ):
+                        recovered = self._try_cache_recovery(
+                            target_check,
+                            sync_across_dp=True,
+                            owner=owner,
+                            started=started,
+                        )
+                    if recovered:
+                        estimates.clear()
+                        checked_plans.clear()
+                        exact_failed_width = None
+                        for w in (min_width, target_width):
+                            layout_modes.pop(w, None)
+                            plans.pop(w, None)
+                        first_estimate = estimate(min_width)
+                        if first_estimate is None or not (
+                            first_estimate[0].fits and first_estimate[1]
+                        ):
+                            first = candidate(min_width)
+                            if (
+                                first_estimate is None
+                                and first.check.fits
+                                and first.cold_start
+                                and not layout_modes.get(min_width, False)
+                                and self._all_ranks_true(
+                                    first.plan.signature in self._memory_profiles
+                                )
+                            ):
+                                layout_modes[min_width] = True
+                                plans.pop(min_width, None)
+                                first = candidate(min_width)
+                        else:
+                            first = None
+        if first is not None and not first.check.fits:
             # The smallest wave cannot run unsplit: best effort is the
             # bounded split ladder. Each DP rank runs it on its own share,
             # then all ranks agree on the outcome (one collective, always)
@@ -1040,7 +1133,7 @@ def _search_next_micro_batch(
                 rejected_candidates=len(rejected_widths),
                 cold_start=True,
             )
-        if first.cold_start:
+        if first is not None and first.cold_start:
             return first
 
     best = min_width
@@ -2255,7 +2348,10 @@ def _recover_admission_impl(
         return result
     assert refused is not None
     original = refused.error(context)
-    with self._cache_recovery_episode() as (owner, started):
+    with self._cache_recovery_episode(sync_across_dp=sync_across_dp) as (
+        owner,
+        started,
+    ):
         if not isinstance(value, _impl._ForwardRefusal):
             # A formerly fitting width is not proof that the minimum cannot fit.
             value = search()

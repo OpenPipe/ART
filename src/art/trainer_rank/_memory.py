@@ -2865,9 +2865,18 @@ def _estimate_required_memory_bytes_from_values(
     if packed_tokens <= 0:
         return output_bytes
     profiled = self._memory_profiles.get(signature)
+    # Under context parallelism each rank holds only its CP shard of the packed
+    # sequence, so scale the generic activation floor by per-rank physical rows
+    # when available (matching _moe_workspace_bytes below). Using global
+    # packed_tokens over-predicts by CP (e.g. 40 GiB raw / 44 GiB safe on 27B
+    # CP=8 even when the calibrated empirical peak is ~33 GiB).
+    static_rows = sum(rows for rows, _ in group_rows)
+    static_tokens = (
+        static_rows if signature.topology[2] > 1 and static_rows > 0 else packed_tokens
+    )
     activation_factor = max(4, min(16, self._num_layers // 4 + 4))
     static_compute = (
-        packed_tokens * self._hidden_size * self._param_dtype_size * activation_factor
+        static_tokens * self._hidden_size * self._param_dtype_size * activation_factor
     )
     no_grad_stage = 0
     if (
