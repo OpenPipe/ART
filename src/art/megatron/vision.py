@@ -511,6 +511,147 @@ def _load_qwen2vl_image_processor(model_name_or_path: str) -> Any:
         return Qwen2VLImageProcessorPil.from_pretrained(model_name_or_path)
 
 
+def _load_glm5next_image_processor(model_name_or_path: str, **kwargs: Any) -> Any:
+    """Load fast torchvision ``Glm5NextImageProcessor`` (matching vLLM), falling back to PIL."""
+    try:
+        from transformers.models.glm5_next.image_processing_glm5_next import (
+            Glm5NextImageProcessor,
+        )
+
+        return Glm5NextImageProcessor.from_pretrained(model_name_or_path, **kwargs)
+    except ImportError:
+        from transformers.models.glm5_next.image_processing_pil_glm5_next import (
+            Glm5NextImageProcessorPil,
+        )
+
+        return Glm5NextImageProcessorPil.from_pretrained(model_name_or_path, **kwargs)
+
+
+def _resolve_config_token_id(hf_config: Any, *attr_names: str) -> int | None:
+    """Return the first non-``None`` token ID attribute found on ``hf_config``."""
+    for attr_name in attr_names:
+        value = getattr(hf_config, attr_name, None)
+        if value is not None:
+            return int(value)
+    return None
+
+
+def _deduplicate_image_inputs(
+    images: Sequence[ImageInput],
+) -> tuple[ImageInput, ...]:
+    """Deduplicate ``ImageInput`` entries by ``sha256``, rejecting metadata conflicts."""
+    unique_by_sha: dict[str, ImageInput] = {}
+    for img in images:
+        existing = unique_by_sha.get(img.sha256)
+        if existing is None:
+            unique_by_sha[img.sha256] = img
+        elif existing.num_tokens != img.num_tokens or existing.grid_thw != img.grid_thw:
+            raise ValueError(
+                f"Conflicting ImageInput metadata for sha256={img.sha256!r}: "
+                f"({existing.num_tokens}, {existing.grid_thw}) vs "
+                f"({img.num_tokens}, {img.grid_thw})"
+            )
+    return tuple(unique_by_sha.values())
+
+
+def _validate_processor_image_grid_thw(
+    chunk: Sequence[ImageInput],
+    image_grid_thw: torch.Tensor,
+) -> None:
+    """Assert that processor ``image_grid_thw`` matches every ``ImageInput.grid_thw``."""
+    if image_grid_thw.ndim != 2 or int(image_grid_thw.shape[1]) != 3:
+        raise ValueError(
+            "Image processor returned invalid image_grid_thw shape "
+            f"{tuple(image_grid_thw.shape)}; expected (num_images, 3)"
+        )
+    if int(image_grid_thw.shape[0]) != len(chunk):
+        raise ValueError(
+            f"Image processor returned {int(image_grid_thw.shape[0])} grids for "
+            f"{len(chunk)} images"
+        )
+    for idx, img in enumerate(chunk):
+        actual_thw = tuple(int(v) for v in image_grid_thw[idx].tolist())
+        if actual_thw != img.grid_thw:
+            raise ValueError(
+                f"Image processor grid_thw {actual_thw} does not match "
+                f"ImageInput.grid_thw {img.grid_thw} for sha256={img.sha256!r}"
+            )
+
+
+def _encode_grid_vision_images(
+    *,
+    vision_model: torch.nn.Module,
+    image_processor: Any,
+    spatial_merge_size: int,
+    images: Sequence[ImageInput],
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+    max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
+    max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+) -> dict[str, torch.Tensor]:
+    """Deduplicate, validate grids, and encode unique images with a grid-based ViT."""
+    if not images:
+        return {}
+
+    unique_images = _deduplicate_image_inputs(images)
+    target_device = torch.device(device)
+    model_param = next(vision_model.parameters(), None)
+    model_device = model_param.device if model_param is not None else target_device
+    model_dtype = model_param.dtype if model_param is not None else dtype
+
+    embeddings_by_sha: dict[str, torch.Tensor] = {}
+    merge_sq = spatial_merge_size * spatial_merge_size
+
+    with torch.no_grad():
+        for chunk in _chunk_unique_images(
+            unique_images,
+            max_chunk_images=max_chunk_images,
+            max_chunk_patches=max_chunk_patches,
+        ):
+            pil_images = [_decode_rgb_image(img.image_bytes) for img in chunk]
+            processed = image_processor(
+                images=pil_images,
+                return_tensors="pt",
+            )
+            raw_grid_thw = processed["image_grid_thw"]
+            _validate_processor_image_grid_thw(chunk, raw_grid_thw)
+            pixel_values = processed["pixel_values"].to(
+                device=model_device,
+                dtype=model_dtype,
+                non_blocking=True,
+            )
+            image_grid_thw = raw_grid_thw.to(
+                device=model_device,
+                dtype=torch.long,
+                non_blocking=True,
+            )
+
+            vision_out = vision_model(
+                pixel_values,
+                grid_thw=image_grid_thw,
+                return_dict=True,
+            )
+            merged = getattr(vision_out, "pooler_output", vision_out)
+            split_sizes = [
+                int(img.grid_thw[0] * img.grid_thw[1] * img.grid_thw[2]) // merge_sq
+                for img in chunk
+            ]
+            split_embeds = torch.split(merged, split_sizes, dim=0)
+            for img, embed in zip(chunk, split_embeds, strict=True):
+                if int(embed.shape[0]) != img.num_tokens:
+                    raise ValueError(
+                        f"Vision encoder produced {int(embed.shape[0])} tokens for "
+                        f"sha256={img.sha256!r}, expected {img.num_tokens}"
+                    )
+                embeddings_by_sha[img.sha256] = (
+                    embed.detach()
+                    .to(device=target_device, dtype=dtype, non_blocking=True)
+                    .contiguous()
+                )
+
+    return embeddings_by_sha
+
+
 class Qwen35VisionSidecar(VisionSidecar):
     """Frozen BF16 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``."""
 
@@ -600,93 +741,24 @@ class Qwen35VisionSidecar(VisionSidecar):
         max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
         max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
     ) -> dict[str, torch.Tensor]:
-        if not images:
-            return {}
-
-        unique_by_sha: dict[str, ImageInput] = {}
-        for img in images:
-            existing = unique_by_sha.get(img.sha256)
-            if existing is None:
-                unique_by_sha[img.sha256] = img
-            elif (
-                existing.num_tokens != img.num_tokens
-                or existing.grid_thw != img.grid_thw
-            ):
-                raise ValueError(
-                    f"Conflicting ImageInput metadata for sha256={img.sha256!r}: "
-                    f"({existing.num_tokens}, {existing.grid_thw}) vs "
-                    f"({img.num_tokens}, {img.grid_thw})"
-                )
-
-        target_device = torch.device(device)
-        model_param = next(self.vision_model.parameters(), None)
-        model_device = model_param.device if model_param is not None else target_device
-        model_dtype = model_param.dtype if model_param is not None else dtype
-
-        embeddings_by_sha: dict[str, torch.Tensor] = {}
-        merge_sq = self.spatial_merge_size * self.spatial_merge_size
-
-        with torch.no_grad():
-            for chunk in _chunk_unique_images(
-                tuple(unique_by_sha.values()),
-                max_chunk_images=max_chunk_images,
-                max_chunk_patches=max_chunk_patches,
-            ):
-                pil_images = [_decode_rgb_image(img.image_bytes) for img in chunk]
-                processed = self.image_processor(
-                    images=pil_images,
-                    return_tensors="pt",
-                )
-                pixel_values = processed["pixel_values"].to(
-                    device=model_device,
-                    dtype=model_dtype,
-                    non_blocking=True,
-                )
-                image_grid_thw = processed["image_grid_thw"].to(
-                    device=model_device,
-                    dtype=torch.long,
-                    non_blocking=True,
-                )
-                for idx, img in enumerate(chunk):
-                    actual_thw = tuple(int(v) for v in image_grid_thw[idx].tolist())
-                    if actual_thw != img.grid_thw:
-                        raise ValueError(
-                            f"Image processor grid_thw {actual_thw} does not match "
-                            f"ImageInput.grid_thw {img.grid_thw} for sha256={img.sha256!r}"
-                        )
-
-                vision_out = self.vision_model(
-                    pixel_values,
-                    grid_thw=image_grid_thw,
-                    return_dict=True,
-                )
-                merged = getattr(vision_out, "pooler_output", vision_out)
-                split_sizes = [
-                    int(row.prod().item()) // merge_sq for row in image_grid_thw
-                ]
-                split_embeds = torch.split(merged, split_sizes, dim=0)
-                for img, embed in zip(chunk, split_embeds, strict=True):
-                    if int(embed.shape[0]) != img.num_tokens:
-                        raise ValueError(
-                            f"Vision encoder produced {int(embed.shape[0])} tokens for "
-                            f"sha256={img.sha256!r}, expected {img.num_tokens}"
-                        )
-                    embeddings_by_sha[img.sha256] = (
-                        embed.detach()
-                        .to(device=target_device, dtype=dtype, non_blocking=True)
-                        .contiguous()
-                    )
-
-        return embeddings_by_sha
+        return _encode_grid_vision_images(
+            vision_model=self.vision_model,
+            image_processor=self.image_processor,
+            spatial_merge_size=self.spatial_merge_size,
+            images=images,
+            device=device,
+            dtype=dtype,
+            max_chunk_images=max_chunk_images,
+            max_chunk_patches=max_chunk_patches,
+        )
 
 
 class Glm5NextVisionSidecar(VisionSidecar):
-    """Registration hook for GLM-5.3-Flash (``model_type == 'glm5_next'``, NoPE).
+    """Frozen BF16 HF ``Glm5NextVisionModel`` sidecar for GLM-5.3-Flash (NoPE).
 
-    GLM-5.3-Flash uses NoPE (2D ``position_ids``, ``uses_mrope = False``). Once
-    its base trainer and HF ``Glm5NextVisionModel`` / ``Glm5NextImageProcessor``
-    land in the runtime, this hook loads ``model.visual.*`` cleanly without
-    changing ART's trainer pipeline.
+    GLM-5.3-Flash uses NoPE (2D ``position_ids``, ``uses_mrope = False``) with
+    ``Glm5NextImageProcessor`` (falling back to ``Glm5NextImageProcessorPil``
+    when ``torchvision`` is unavailable).
     """
 
     model_type = "glm5_next"
@@ -734,6 +806,9 @@ class Glm5NextVisionSidecar(VisionSidecar):
             raise ValueError(
                 f"HF config for {model_name_or_path!r} does not define vision_config"
             )
+        if getattr(vision_config, "_attn_implementation", None) in (None, ""):
+            vision_config._attn_implementation = "sdpa"
+
         target_device = torch.device(device)
         vision_model = cast(torch.nn.Module, vision_cls(vision_config))
         state_dict = _load_visual_state_dict(
@@ -748,16 +823,19 @@ class Glm5NextVisionSidecar(VisionSidecar):
         vision_model.to(device=target_device)
         vision_model.eval()
         vision_model.requires_grad_(False)
-        image_processor = transformers.AutoImageProcessor.from_pretrained(
-            model_name_or_path
-        )
+
+        image_processor = _load_glm5next_image_processor(model_name_or_path)
         return cls(
             vision_model=vision_model,
             image_processor=image_processor,
             spatial_merge_size=int(getattr(vision_config, "spatial_merge_size", 2)),
-            image_token_id=getattr(hf_config, "image_token_id", None),
-            vision_start_token_id=getattr(hf_config, "vision_start_token_id", None),
-            vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
+            image_token_id=_resolve_config_token_id(hf_config, "image_token_id"),
+            vision_start_token_id=_resolve_config_token_id(
+                hf_config, "image_start_token_id", "vision_start_token_id"
+            ),
+            vision_end_token_id=_resolve_config_token_id(
+                hf_config, "image_end_token_id", "vision_end_token_id"
+            ),
         )
 
     def encode_images(
@@ -769,60 +847,16 @@ class Glm5NextVisionSidecar(VisionSidecar):
         max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
         max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
     ) -> dict[str, torch.Tensor]:
-        if not images:
-            return {}
-        unique_by_sha: dict[str, ImageInput] = {}
-        for img in images:
-            unique_by_sha.setdefault(img.sha256, img)
-        target_device = torch.device(device)
-        model_param = next(self.vision_model.parameters(), None)
-        model_device = model_param.device if model_param is not None else target_device
-        model_dtype = model_param.dtype if model_param is not None else dtype
-        embeddings_by_sha: dict[str, torch.Tensor] = {}
-        merge_sq = self.spatial_merge_size * self.spatial_merge_size
-        with torch.no_grad():
-            for chunk in _chunk_unique_images(
-                tuple(unique_by_sha.values()),
-                max_chunk_images=max_chunk_images,
-                max_chunk_patches=max_chunk_patches,
-            ):
-                pil_images = [_decode_rgb_image(img.image_bytes) for img in chunk]
-                processed = self.image_processor(
-                    images=pil_images,
-                    return_tensors="pt",
-                )
-                pixel_values = processed["pixel_values"].to(
-                    device=model_device,
-                    dtype=model_dtype,
-                    non_blocking=True,
-                )
-                image_grid_thw = processed["image_grid_thw"].to(
-                    device=model_device,
-                    dtype=torch.long,
-                    non_blocking=True,
-                )
-                vision_out = self.vision_model(
-                    pixel_values,
-                    grid_thw=image_grid_thw,
-                    return_dict=True,
-                )
-                merged = getattr(vision_out, "pooler_output", vision_out)
-                split_sizes = [
-                    int(row.prod().item()) // merge_sq for row in image_grid_thw
-                ]
-                split_embeds = torch.split(merged, split_sizes, dim=0)
-                for img, embed in zip(chunk, split_embeds, strict=True):
-                    if int(embed.shape[0]) != img.num_tokens:
-                        raise ValueError(
-                            f"Vision encoder produced {int(embed.shape[0])} tokens for "
-                            f"sha256={img.sha256!r}, expected {img.num_tokens}"
-                        )
-                    embeddings_by_sha[img.sha256] = (
-                        embed.detach()
-                        .to(device=target_device, dtype=dtype, non_blocking=True)
-                        .contiguous()
-                    )
-        return embeddings_by_sha
+        return _encode_grid_vision_images(
+            vision_model=self.vision_model,
+            image_processor=self.image_processor,
+            spatial_merge_size=self.spatial_merge_size,
+            images=images,
+            device=device,
+            dtype=dtype,
+            max_chunk_images=max_chunk_images,
+            max_chunk_patches=max_chunk_patches,
+        )
 
 
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
