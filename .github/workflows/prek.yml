@@ -265,6 +265,7 @@ jobs:
             tests/unit/test_segmented_gdn.py \
             tests/unit/test_gdn_empty_shards.py \
             tests/unit/test_gdn_cp_radix_correctness.py \
+            tests/unit/test_gdn_hld_decomposition.py \
             tests/unit/test_gdn_planner_depth_epochs.py \
             tests/unit/test_glm53_prototype.py \
             tests/unit/test_glm53_support.py \

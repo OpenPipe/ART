@@ -10,6 +10,46 @@ import torch
 from art.megatron.context_parallel.layout_index import TokenLayoutIndex
 from art.megatron.prefix_tree import parse_prefix_tree
 
+if __package__:
+    from .hld_planner import (
+        GdnBucketSnapshotPlan,
+        GdnHldGlobalPlan,
+        GdnHldPathSpec,
+        GdnHldSnapshotSpec,
+        build_gdn_hld_global_execution_decision,
+        decompose_gdn_prefix_tree_hld,
+        materialize_gdn_hld_rank_buckets,
+        move_snapshot_plan_to_device,
+    )
+else:
+    import importlib.util as _importlib_util
+    from pathlib import Path as _Path
+    import sys as _sys
+
+    _hld_mod_name = "_art_gdn_hld_planner_standalone"
+    _hld_mod = _sys.modules.get(_hld_mod_name)
+    if _hld_mod is None:
+        _hld_spec = _importlib_util.spec_from_file_location(
+            _hld_mod_name,
+            _Path(__file__).with_name("hld_planner.py"),
+        )
+        if _hld_spec is None or _hld_spec.loader is None:
+            raise RuntimeError("Failed to load standalone hld_planner module")
+        _hld_mod = _importlib_util.module_from_spec(_hld_spec)
+        _sys.modules[_hld_mod_name] = _hld_mod
+        _hld_spec.loader.exec_module(_hld_mod)
+    setattr(_hld_mod, "_STANDALONE_GPT_MODULE", _sys.modules[__name__])
+    GdnBucketSnapshotPlan = _hld_mod.GdnBucketSnapshotPlan
+    GdnHldGlobalPlan = _hld_mod.GdnHldGlobalPlan
+    GdnHldPathSpec = _hld_mod.GdnHldPathSpec
+    GdnHldSnapshotSpec = _hld_mod.GdnHldSnapshotSpec
+    build_gdn_hld_global_execution_decision = (
+        _hld_mod.build_gdn_hld_global_execution_decision
+    )
+    decompose_gdn_prefix_tree_hld = _hld_mod.decompose_gdn_prefix_tree_hld
+    materialize_gdn_hld_rank_buckets = _hld_mod.materialize_gdn_hld_rank_buckets
+    move_snapshot_plan_to_device = _hld_mod.move_snapshot_plan_to_device
+
 GdnSegmentKind = Literal["prefix", "completion"]
 # FLA's public chunk_gated_delta_rule hard-codes 64-token WY chunks.
 FLA_CHUNK_SIZE = 64
@@ -129,6 +169,7 @@ class GdnSegmentBucketPlan:
     parent_indices_cpu: torch.Tensor | None = None
     needs_final_state: bool = True
     output_mask: torch.Tensor | None = None
+    snapshot_plan: GdnBucketSnapshotPlan | None = None
 
     @property
     def segment_count(self) -> int:
@@ -374,6 +415,12 @@ class GdnGlobalExecutionDecision(BaseModel):
     segments_by_rank_depth: tuple[tuple[tuple[GdnSegmentSpec, ...], ...], ...]
     chain_segments_by_depth: tuple[tuple[GdnSegmentSpec, ...], ...]
     cross_rank_token_count: int
+    hld_plan: GdnHldGlobalPlan | None = None
+
+
+GdnGlobalExecutionDecision.model_rebuild(
+    _types_namespace={"GdnSegmentSpec": GdnSegmentSpec}
+)
 
 
 @dataclass(frozen=True)
@@ -493,6 +540,19 @@ def build_gdn_global_execution_decision(
         cp_size=cp_size,
         attention_layout_index=attention_layout_index,
     )
+    depth_count = max(spec.tree_depths, default=0) + 1
+    if depth_count > 2:
+        hld_decision = build_gdn_hld_global_execution_decision(
+            spec,
+            cp_size=cp_size,
+            source_layout=source_layout,
+            attention_layout_index=attention_layout_index,
+            segment_attention_counts=segment_attention_counts,
+            planner_config=planner_config,
+            require_epoch_reduction=True,
+        )
+        if hld_decision is not None:
+            return hld_decision
     chain_segment_keys = _select_chain_segment_keys(
         spec,
         cp_size=cp_size,
@@ -501,7 +561,6 @@ def build_gdn_global_execution_decision(
         planner_config=planner_config,
     )
 
-    depth_count = max(spec.tree_depths, default=0) + 1
     rank_loads = [0] * cp_size
     owner_by_node = [-1] * len(spec.tree_segments)
     chained_nodes = [False] * len(spec.tree_segments)
@@ -678,76 +737,88 @@ def materialize_gdn_rank_execution_plan(
         cross_rank_token_count=decision.cross_rank_token_count,
     )
     local_token_ranges = gdn_ranges_by_rank_by_source[cp_rank]
-    local_range_positions = {
-        (start, end): position for start, end, position in local_token_ranges
-    }
-    local_range_ends = tuple(token_end for _, token_end, _ in local_token_ranges)
-    if cp_size == 1:
-        tree_segment_buckets_by_depth = _build_chunk_aligned_cp1_tree_buckets(
-            spec,
-            decision.tree_has_children,
+    if decision.hld_plan is not None:
+        (
+            tree_segment_buckets_by_depth,
+            tree_chain_buckets_by_depth,
+            tree_state_exchanges_by_depth,
+        ) = materialize_gdn_hld_rank_buckets(
+            decision.hld_plan,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
             device=device,
-            planner_config=planner_config,
         )
     else:
-        tree_segment_buckets_by_depth = tuple(
-            _build_tree_bucket_plans(
-                decision.segments_by_rank_depth[cp_rank][depth],
-                spec.tree_parent_indices,
+        local_range_positions = {
+            (start, end): position for start, end, position in local_token_ranges
+        }
+        local_range_ends = tuple(token_end for _, token_end, _ in local_token_ranges)
+        if cp_size == 1:
+            tree_segment_buckets_by_depth = _build_chunk_aligned_cp1_tree_buckets(
+                spec,
                 decision.tree_has_children,
-                local_token_ranges=local_token_ranges,
-                sequence_length=spec.sequence_length,
                 device=device,
-                local_range_positions=local_range_positions,
-                local_range_ends=local_range_ends,
+                planner_config=planner_config,
             )
-            for depth in range(depth_count)
-        )
-    token_ranges_by_rank = (
-        tuple(tuple(ranges) for ranges in gdn_ranges_by_rank_by_source)
-        if cp_size > 1
-        else None
-    )
-    rank_ranges_and_ends = (
-        tuple(
-            (
-                tuple((start, end) for start, end, _position in rank_ranges),
-                tuple(end for _start, end, _position in rank_ranges),
+        else:
+            tree_segment_buckets_by_depth = tuple(
+                _build_tree_bucket_plans(
+                    decision.segments_by_rank_depth[cp_rank][depth],
+                    spec.tree_parent_indices,
+                    decision.tree_has_children,
+                    local_token_ranges=local_token_ranges,
+                    sequence_length=spec.sequence_length,
+                    device=device,
+                    local_range_positions=local_range_positions,
+                    local_range_ends=local_range_ends,
+                )
+                for depth in range(depth_count)
             )
-            for rank_ranges in token_ranges_by_rank
+        token_ranges_by_rank = (
+            tuple(tuple(ranges) for ranges in gdn_ranges_by_rank_by_source)
+            if cp_size > 1
+            else None
         )
-        if token_ranges_by_rank is not None
-        else None
-    )
-    tree_chain_buckets_by_depth = (
-        tuple(
-            _build_tree_bucket_plans(
-                decision.chain_segments_by_depth[depth],
-                spec.tree_parent_indices,
-                decision.tree_has_children,
-                local_token_ranges=local_token_ranges,
-                sequence_length=spec.sequence_length,
-                device=device,
-                token_ranges_by_rank=token_ranges_by_rank,
-                split_by_final_state=False,
-                local_range_positions=local_range_positions,
-                local_range_ends=local_range_ends,
-                rank_ranges_and_ends=rank_ranges_and_ends,
+        rank_ranges_and_ends = (
+            tuple(
+                (
+                    tuple((start, end) for start, end, _position in rank_ranges),
+                    tuple(end for _start, end, _position in rank_ranges),
+                )
+                for rank_ranges in token_ranges_by_rank
             )
-            for depth in range(depth_count)
+            if token_ranges_by_rank is not None
+            else None
         )
-        if cp_size > 1
-        else tuple(() for _ in range(depth_count))
-    )
-    tree_state_exchanges_by_depth = _build_tree_state_exchanges_by_depth(
-        spec,
-        owner_by_node=decision.owner_by_node,
-        chained_nodes=decision.chained_nodes,
-        cp_rank=cp_rank,
-        cp_size=cp_size,
-        depth_count=depth_count,
-        device=device,
-    )
+        tree_chain_buckets_by_depth = (
+            tuple(
+                _build_tree_bucket_plans(
+                    decision.chain_segments_by_depth[depth],
+                    spec.tree_parent_indices,
+                    decision.tree_has_children,
+                    local_token_ranges=local_token_ranges,
+                    sequence_length=spec.sequence_length,
+                    device=device,
+                    token_ranges_by_rank=token_ranges_by_rank,
+                    split_by_final_state=False,
+                    local_range_positions=local_range_positions,
+                    local_range_ends=local_range_ends,
+                    rank_ranges_and_ends=rank_ranges_and_ends,
+                )
+                for depth in range(depth_count)
+            )
+            if cp_size > 1
+            else tuple(() for _ in range(depth_count))
+        )
+        tree_state_exchanges_by_depth = _build_tree_state_exchanges_by_depth(
+            spec,
+            owner_by_node=decision.owner_by_node,
+            chained_nodes=decision.chained_nodes,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            depth_count=depth_count,
+            device=device,
+        )
     if cp_size == 1:
         valid_lengths = torch.tensor(
             spec.valid_lengths, device=device, dtype=torch.long
@@ -850,6 +921,7 @@ def _move_bucket_plans(
                 if bucket.output_mask is not None
                 else None
             ),
+            snapshot_plan=move_snapshot_plan_to_device(bucket.snapshot_plan, device),
         )
         for bucket in buckets
     )
