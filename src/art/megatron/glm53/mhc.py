@@ -64,9 +64,7 @@ class Glm5NextHyperConnection(nn.Module):
 
         pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
         post = 2.0 * torch.sigmoid(post_w * post_scale + post_b)
-        comb_logits = (
-            comb_w.view(*leading, hc, hc) * comb_scale + comb_b.view(hc, hc)
-        )
+        comb_logits = comb_w.view(*leading, hc, hc) * comb_scale + comb_b.view(hc, hc)
         comb = torch.softmax(comb_logits, dim=-1) + self.hc_eps
         comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
         for _ in range(self.hc_sinkhorn_iters - 1):
@@ -93,9 +91,11 @@ class Glm5NextHyperConnection(nn.Module):
     @staticmethod
     def expand(hidden_states: Tensor, hc_mult: int) -> Tensor:
         """Expand `[..., D]` -> `[..., hc_mult, D]` by replication."""
-        return hidden_states.unsqueeze(-2).expand(
-            *hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1]
-        ).contiguous()
+        return (
+            hidden_states.unsqueeze(-2)
+            .expand(*hidden_states.shape[:-1], hc_mult, hidden_states.shape[-1])
+            .contiguous()
+        )
 
 
 class Glm5NextFinalNorm(nn.Module):
@@ -113,4 +113,4 @@ class Glm5NextFinalNorm(nn.Module):
         dtype = hidden_states.dtype
         x = hidden_states.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
-        return (x.to(dtype) * self.weight.to(dtype))
+        return x.to(dtype) * self.weight.to(dtype)

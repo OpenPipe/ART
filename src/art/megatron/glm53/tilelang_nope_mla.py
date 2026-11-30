@@ -181,9 +181,13 @@ def _build_forward(target: Any):
                         index = Indices[b_i, q_i, block * block_i + i]
                         valid[i] = (index >= 0) & (index < kv_tokens - 1)
                     for i, d in T.Parallel(block_i, _LATENT):
-                        kv_shared[i, d] = KV[b_i, Indices[b_i, q_i, block * block_i + i], d]
+                        kv_shared[i, d] = KV[
+                            b_i, Indices[b_i, q_i, block * block_i + i], d
+                        ]
                     for h, i in T.Parallel(heads, block_i):
-                        scores[h, i] = T.if_then_else(valid[i], 0, -T.infinity(T.float32))
+                        scores[h, i] = T.if_then_else(
+                            valid[i], 0, -T.infinity(T.float32)
+                        )
                     T.gemm(
                         q_shared,
                         kv_shared,
@@ -205,7 +209,10 @@ def _build_forward(target: Any):
                         output[h, d] *= alpha[h]
                     T.copy(scores, scores_shared)
                     T.gemm(
-                        scores_shared, kv_shared, output, policy=T.GemmWarpPolicy.FullRow
+                        scores_shared,
+                        kv_shared,
+                        output,
+                        policy=T.GemmWarpPolicy.FullRow,
                     )
 
                 for h, d in T.Parallel(heads, _LATENT):
@@ -244,7 +251,9 @@ def _build_delta(target: Any):
                 product = T.alloc_fragment([block, block], T.float32)
                 result = T.alloc_fragment([block], T.float32)
                 T.clear(product)
-                for d_i in T.Pipelined(T.ceildiv(_LATENT, block), num_stages=num_stages):
+                for d_i in T.Pipelined(
+                    T.ceildiv(_LATENT, block), num_stages=num_stages
+                ):
                     T.copy(
                         Output[
                             b_i,
@@ -549,7 +558,9 @@ def forward(
             (q, q.new_zeros((*q.shape[:2], kernel_heads - heads, q.shape[3]))), dim=2
         )
     q = q.contiguous()
-    kv = torch.cat((kv.contiguous(), kv.new_zeros((kv.shape[0], 1, kv.shape[2]))), dim=1)
+    kv = torch.cat(
+        (kv.contiguous(), kv.new_zeros((kv.shape[0], 1, kv.shape[2]))), dim=1
+    )
     indices = indices.contiguous()
     sm_major, _ = torch.cuda.get_device_capability(q.device)
     threads = 128 if sm_major == 10 and kernel_heads == 32 else 256
@@ -590,7 +601,9 @@ def backward(
     output = output.contiguous()
     grad_output = grad_output.contiguous()
     lse = lse.contiguous()
-    kv = torch.cat((kv.contiguous(), kv.new_zeros((kv.shape[0], 1, kv.shape[2]))), dim=1)
+    kv = torch.cat(
+        (kv.contiguous(), kv.new_zeros((kv.shape[0], 1, kv.shape[2]))), dim=1
+    )
     indices = indices.contiguous()
     _, delta_fn, bwd_fn = _get_kernels(q.device)
     with _preserve_env():

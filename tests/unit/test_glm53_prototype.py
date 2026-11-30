@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import pytest
-import torch
-import torch.nn.functional as F
 
-from art.megatron.glm53.fp8_experts import (
+torch = pytest.importorskip("torch")
+
+from art.megatron.glm53.fp8_experts import (  # noqa: E402
     dequant_block128_fp8_2d,
     dequant_block128_fp8_3d,
     quant_block128_fp8,
 )
-from art.megatron.glm53.kpool_indexer import (
+from art.megatron.glm53.kpool_indexer import (  # noqa: E402
     Glm5NextKpoolIndexer,
     aligned_kpool_topk_width,
 )
-from art.megatron.glm53.mhc import Glm5NextFinalNorm, Glm5NextHyperConnection
+from art.megatron.glm53.mhc import (  # noqa: E402
+    Glm5NextFinalNorm,
+    Glm5NextHyperConnection,
+)
 
 
 def test_mhc_doubly_stochastic_and_unweighted_mean_collapse() -> None:
@@ -29,8 +32,12 @@ def test_mhc_doubly_stochastic_and_unweighted_mean_collapse() -> None:
     assert post.shape == (2, 16, 4)
     assert comb.shape == (2, 16, 4, 4)
     # Sinkhorn doubly-stochastic check (rows and cols sum to ~1)
-    assert torch.allclose(comb.sum(dim=-1), torch.ones_like(comb.sum(dim=-1)), atol=1e-3)
-    assert torch.allclose(comb.sum(dim=-2), torch.ones_like(comb.sum(dim=-2)), atol=1e-3)
+    assert torch.allclose(
+        comb.sum(dim=-1), torch.ones_like(comb.sum(dim=-1)), atol=1e-3
+    )
+    assert torch.allclose(
+        comb.sum(dim=-2), torch.ones_like(comb.sum(dim=-2)), atol=1e-3
+    )
     updated = hc.post(layer_in, streams, post, comb)
     assert updated.shape == streams.shape
     final_norm = Glm5NextFinalNorm(64, eps=1e-5)
@@ -49,7 +56,9 @@ def test_kpool_indexer_tail_and_causal_invariants() -> None:
         index_kpool=4,
         always_select_tail=True,
     ).to(torch.bfloat16)
-    assert aligned_kpool_topk_width(index_topk=2048, index_kpool=4, tile_align=64) == 2112
+    assert (
+        aligned_kpool_topk_width(index_topk=2048, index_kpool=4, tile_align=64) == 2112
+    )
     h = torch.randn(1, 30, 64, dtype=torch.bfloat16)
     qr = torch.randn(1, 30, 32, dtype=torch.bfloat16)
     out = idx(h, qr, pad_to_tile=None)
@@ -96,9 +105,22 @@ def test_cuda_fp8_dequant_and_nope_mla_parity() -> None:
 
     bsz, seq_len, heads, dim, topk = 1, 128, 32, 512, 128
     scale = 256**-0.5
-    q = (torch.randn(bsz, seq_len, heads, dim, device="cuda", dtype=torch.bfloat16) * 0.2).detach().requires_grad_(True)
-    kv = (torch.randn(bsz, seq_len, dim, device="cuda", dtype=torch.bfloat16) * 0.2).detach().requires_grad_(True)
-    indices = torch.full((bsz, seq_len, topk), seq_len, device="cuda", dtype=torch.int32)
+    q = (
+        (
+            torch.randn(bsz, seq_len, heads, dim, device="cuda", dtype=torch.bfloat16)
+            * 0.2
+        )
+        .detach()
+        .requires_grad_(True)
+    )
+    kv = (
+        (torch.randn(bsz, seq_len, dim, device="cuda", dtype=torch.bfloat16) * 0.2)
+        .detach()
+        .requires_grad_(True)
+    )
+    indices = torch.full(
+        (bsz, seq_len, topk), seq_len, device="cuda", dtype=torch.int32
+    )
     for t in range(seq_len):
         indices[0, t, : t + 1] = torch.arange(t + 1, device="cuda", dtype=torch.int32)
     out = nope_sparse_mla(q, kv, indices, scale=scale)
@@ -108,7 +130,9 @@ def test_cuda_fp8_dequant_and_nope_mla_parity() -> None:
     q_r = q.detach().float().requires_grad_(True)
     kv_r = kv.detach().float().requires_grad_(True)
     scores = torch.einsum("bshd,bkd->bhsk", q_r, kv_r) * scale
-    causal = torch.triu(torch.ones(seq_len, seq_len, device="cuda", dtype=torch.bool), diagonal=1)
+    causal = torch.triu(
+        torch.ones(seq_len, seq_len, device="cuda", dtype=torch.bool), diagonal=1
+    )
     probs = scores.masked_fill(causal, float("-inf")).softmax(dim=-1)
     out_r = torch.einsum("bhsk,bkd->bshd", probs, kv_r)
     (out_r * go.float()).sum().backward()

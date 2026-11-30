@@ -100,14 +100,18 @@ class Glm5NextKdaAttention(nn.Module):
         conv_w = torch.cat(
             (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight), dim=0
         )
-        mixed = F.silu(
-            F.conv1d(
-                mixed.to(conv_w.dtype),
-                conv_w,
-                padding=self.conv_kernel_size - 1,
-                groups=3 * self.qkv_dim,
-            )[:, :, :seq_len]
-        ).to(dtype).transpose(1, 2)
+        mixed = (
+            F.silu(
+                F.conv1d(
+                    mixed.to(conv_w.dtype),
+                    conv_w,
+                    padding=self.conv_kernel_size - 1,
+                    groups=3 * self.qkv_dim,
+                )[:, :, :seq_len]
+            )
+            .to(dtype)
+            .transpose(1, 2)
+        )
         q, k, v = mixed.split(self.qkv_dim, dim=-1)
         q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
         k = k.view(bsz, seq_len, self.num_heads, self.head_dim)
@@ -144,5 +148,9 @@ class Glm5NextKdaAttention(nn.Module):
             * torch.rsqrt(cf.square().mean(-1, keepdim=True) + self.rms_norm_eps)
             * self.o_norm_weight.float()
         )
-        out = (cf * torch.sigmoid(gate.float())).to(dtype).reshape(bsz, seq_len, self.qkv_dim)
+        out = (
+            (cf * torch.sigmoid(gate.float()))
+            .to(dtype)
+            .reshape(bsz, seq_len, self.qkv_dim)
+        )
         return self.o_proj(out), final_state

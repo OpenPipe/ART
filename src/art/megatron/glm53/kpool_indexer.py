@@ -53,7 +53,9 @@ class Glm5NextKpoolIndexer(nn.Module):
         self.always_select_tail = bool(always_select_tail)
         self.softmax_scale = self.head_dim**-0.5
 
-        self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
+        self.wq_b = nn.Linear(
+            self.q_lora_rank, self.n_heads * self.head_dim, bias=False
+        )
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
@@ -93,9 +95,9 @@ class Glm5NextKpoolIndexer(nn.Module):
             1e-6,
         ).to(q.dtype)
         gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
-        weights = F.linear(
-            hidden_states.float(), self.weights_proj.weight.float()
-        ) * (self.n_heads**-0.5)
+        weights = F.linear(hidden_states.float(), self.weights_proj.weight.float()) * (
+            self.n_heads**-0.5
+        )
 
         n_pools = seq_len // kp
         q_pos = torch.arange(seq_len, device=device)
@@ -103,8 +105,10 @@ class Glm5NextKpoolIndexer(nn.Module):
             gk = k[:, : n_pools * kp].view(bsz, n_pools, kp, self.head_dim)
             gs = gate_scores[:, : n_pools * kp].view(bsz, n_pools, kp, self.head_dim)
             probs = (
-                gs.float() + self.index_kpool_compress_ape.float()[None, None]
-            ).softmax(dim=2).to(k.dtype)
+                (gs.float() + self.index_kpool_compress_ape.float()[None, None])
+                .softmax(dim=2)
+                .to(k.dtype)
+            )
             pool_k = (probs * gk).sum(dim=2)  # [B, n_pools, D]
 
             # Chunked score computation to keep workspace bounded on long sequences
@@ -114,7 +118,9 @@ class Glm5NextKpoolIndexer(nn.Module):
                 (bsz, seq_len, select_k * kp), -1, device=device, dtype=torch.int32
             )
             offs = torch.arange(kp, device=device, dtype=torch.int32)
-            q_chunk = max(1, min(seq_len, (16 * 1024 * 1024) // max(1, n_pools * self.n_heads)))
+            q_chunk = max(
+                1, min(seq_len, (16 * 1024 * 1024) // max(1, n_pools * self.n_heads))
+            )
             pool_k_f = pool_k.transpose(-1, -2).float().unsqueeze(1)
             for qs in range(0, seq_len, q_chunk):
                 qe = min(qs + q_chunk, seq_len)

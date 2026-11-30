@@ -64,6 +64,14 @@ _LAZY_EXPORTS = {
         "art.megatron.model_support.handlers.dsv4",
         "Dsv4Handler",
     ),
+    "GLM53_HANDLER": (
+        "art.megatron.model_support.handlers.glm53",
+        "GLM53_HANDLER",
+    ),
+    "Glm53Handler": (
+        "art.megatron.model_support.handlers.glm53",
+        "Glm53Handler",
+    ),
     "GPT_OSS_MOE_HANDLER": (
         "art.megatron.model_support.handlers.gpt_oss",
         "GPT_OSS_MOE_HANDLER",

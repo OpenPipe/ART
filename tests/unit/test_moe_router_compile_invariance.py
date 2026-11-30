@@ -20,6 +20,7 @@ from art.megatron.model_support.handlers.gemma4 import (
     GEMMA4_MOE_HANDLER,
 )
 from art.megatron.model_support.handlers.glm52 import GLM52_HANDLER
+from art.megatron.model_support.handlers.glm53 import GLM53_HANDLER
 from art.megatron.model_support.handlers.gpt_oss import GPT_OSS_MOE_HANDLER
 from art.megatron.model_support.handlers.nemotron_h import NEMOTRON_H_HANDLER
 from art.megatron.model_support.handlers.qwen3_5 import (
@@ -68,6 +69,7 @@ def test_moe_handlers_enable_moe_router_routing_compile_workaround() -> None:
         GEMMA4_MOE_HANDLER,
         DSV4_HANDLER,
         GLM52_HANDLER,
+        GLM53_HANDLER,
     ):
         cfg = handler.compile_workaround_config(moe_provider)
         assert "moe_router_routing" in cfg.flags, (
