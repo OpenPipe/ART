@@ -215,6 +215,7 @@ class Qwen35BaseHandler(DefaultDenseHandler):
     def configure_provider_for_runtime(self, provider: Any) -> None:
         provider.mtp_num_layers = None
         provider.mtp_loss_scaling_factor = None
+        provider.apply_rotary_pos_emb_in_fp32 = True
 
     def patch_provider(self, provider: Any, bridge: Any) -> None:
         del bridge

@@ -129,12 +129,12 @@ def test_actual_constructor_cache_and_full_plan(pending_rank):
     )
     assert g.plan_floor(rank, plan) == (
         8296857600,
-        9541386240 + 50640 * 128 + 3157761952,
+        9541386240 + 50640 * 128 + 3161002912,
     )
     assert (
         rank._memory_check(plan).estimated_required_bytes
         == rank._plan_cost(plan).required
-        == 32303322409
+        == 32306887465
     )
     selected = rank._select_next_micro_batch(requests, 0)
     assert (
@@ -196,8 +196,8 @@ def test_exact_pending_demand_survives_recovery(monkeypatch, pending_rank, fits_
     requests = full_requests()
     plan = pending_rank._plan_flat_forward(requests)
     assert pending_rank._estimate_flat_forward(requests) is None
-    assert g.plan_floor(pending_rank, plan) == (8296857600, 12705630112)
-    assert pending_rank._memory_check(plan).estimated_required_bytes == 32303322409
+    assert g.plan_floor(pending_rank, plan) == (8296857600, 12708871072)
+    assert pending_rank._memory_check(plan).estimated_required_bytes == 32306887465
     _check_component_demand_recovery(
         monkeypatch, pending_rank, requests, fits_after=fits_after
     )
@@ -214,9 +214,9 @@ def test_original_installed_norm_preserves_pending_floor(layer):
     assert rank._moe_output_bytes_per_token == 188416
     assert g.model_shapes(rank) is not None
     plan = rank._plan_flat_forward(full_requests())
-    assert g.plan_floor(rank, plan) == (8296857600, 12705630112)
-    assert rank._memory_check(plan).estimated_required_bytes == 32303322409
-    assert rank._plan_cost(plan).required == 32303322409
+    assert g.plan_floor(rank, plan) == (8296857600, 12708871072)
+    assert rank._memory_check(plan).estimated_required_bytes == 32306887465
+    assert rank._plan_cost(plan).required == 32306887465
     assert rank._estimate_flat_forward(full_requests()) is None
     for requests in ([], full_requests(no_grad=True)):
         assert g.plan_floor(rank, rank._plan_flat_forward(requests)) == (0, 0)
@@ -471,7 +471,7 @@ def test_pending_counts_bucket_backing_and_output_rank_separately():
     shape = g.Shape(16, 32, 128, 128, 4, 1, 188416)
     pack = prefix_tree_pack(tuple(torch.arange(6330) for _ in range(8)), max_depth=0)
     buckets = g.cp1_buckets(pack.segments)
-    assert shape.pending(50640, buckets) == 3157267456 + 8 * 8192 * 3 * 2 + 50640 * 2
+    assert shape.pending(50640, buckets) == 3160508416 + 8 * 8192 * 3 * 2 + 50640 * 2
     assert replace(shape, output_lora_rank=0).pending(50640, buckets) == shape.pending(
         50640, buckets
     ) - 50640 * (8192 + 2)

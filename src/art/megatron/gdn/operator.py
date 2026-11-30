@@ -1729,10 +1729,10 @@ def _project_gdn_inputs(
     gate = gate.reshape(
         batch_size, seq_len, value_heads, gdn.value_head_dim
     ).contiguous()
-    beta = beta.reshape(batch_size, seq_len, value_heads).sigmoid().contiguous()
+    beta = beta.reshape(batch_size, seq_len, value_heads).float().sigmoid().contiguous()
     alpha = alpha.reshape(batch_size, seq_len, value_heads)
     recurrent_g = (
-        -gdn.A_log.exp() * F.softplus(alpha.float() + gdn.dt_bias)
+        -gdn.A_log.float().exp() * F.softplus(alpha.float() + gdn.dt_bias.float())
     ).contiguous()
     return qkv.contiguous(), gate, beta, recurrent_g
 
@@ -1769,8 +1769,11 @@ def _project_empty_gdn_inputs(
         + proj_dependency
     )
     beta = (
-        hidden_states.new_zeros((batch_size, seq_len, value_heads), dtype=proj_dtype)
-        + proj_dependency
+        hidden_states.new_zeros(
+            (batch_size, seq_len, value_heads),
+            dtype=torch.float32,
+        )
+        + g_dependency
     )
     recurrent_g = (
         hidden_states.new_zeros(

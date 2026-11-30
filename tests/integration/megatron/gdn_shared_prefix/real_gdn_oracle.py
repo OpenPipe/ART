@@ -296,8 +296,8 @@ def _run_gdn_segment(
         query = query.repeat_interleave(repeat, dim=2)
         key = key.repeat_interleave(repeat, dim=2)
 
-    g = -gdn.A_log.exp() * F.softplus(alpha.float() + gdn.dt_bias)
-    beta = beta.sigmoid()
+    g = -gdn.A_log.float().exp() * F.softplus(alpha.float() + gdn.dt_bias.float())
+    beta = beta.float().sigmoid()
     recurrent_out, recurrent_final = _chunk_gated_delta_rule(
         query.contiguous(),
         key.contiguous(),
