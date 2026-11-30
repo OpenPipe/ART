@@ -102,3 +102,42 @@ def test_sm120_wide_head_tiles_cover_both_backward_paths(monkeypatch):
     assert not compiled._needs_sm120_wide_head_tile(
         "FLASH", 256, 256, torch.device("cuda")
     )
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_sm100_d256_tile_dispatch_for_b200_and_b300(
+    monkeypatch, sparse, capability, head_dim
+):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    device = torch.device("cuda")
+    kind = "sparse" if sparse else "dense"
+    if sparse:
+        actual = compiled.get_sparse_compiled_flex_attention(
+            family_key="test",
+            backend="TRITON",
+            head_dim=head_dim,
+            head_dim_v=head_dim,
+            device=device,
+            triton_num_stages_2_head_dims=(512,),
+        )
+    else:
+        actual = compiled.get_dense_compiled_flex_attention(
+            backend="TRITON",
+            head_dim=head_dim,
+            head_dim_v=head_dim,
+            device=device,
+            triton_num_stages_2_head_dims=(512,),
+        )
+    if head_dim == 128:
+        expected_name = f"triton_{kind}_compiled_flex_attention"
+    elif head_dim == 256:
+        expected_name = f"sm100_d256_{kind}_compiled_flex_attention"
+    else:
+        expected_name = f"blackwell_wide_head_{kind}_compiled_flex_attention"
+    assert actual is getattr(compiled, expected_name)
+    assert compiled._needs_sm100_d256_tile("TRITON", 256, 256, device)
+    assert not compiled._needs_sm100_d256_tile("TRITON", 128, 128, device)
+    assert not compiled._needs_sm100_d256_tile("TRITON", 512, 512, device)
+    assert not compiled._needs_sm100_d256_tile("FLASH", 256, 256, device)

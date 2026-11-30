@@ -186,7 +186,7 @@ def segmented_lora(
     elif (
         x.is_cuda
         and x.dtype in {torch.bfloat16, torch.float16}
-        and torch.cuda.get_device_capability(x.device)[0] == 9
+        and torch.cuda.get_device_capability(x.device)[0] in {9, 10}
     ):
         from .kernels.cute_grouped_lora_quack import quack_grouped_lora
 

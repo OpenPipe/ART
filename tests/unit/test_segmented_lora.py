@@ -320,3 +320,52 @@ def test_expert_views_reject_missing_dispatch_ownership(monkeypatch):
             lora.active_lora_tensors()
         with pytest.raises(NotImplementedError, match="not supported"):
             lora(torch.randn(3, 3))
+
+
+@pytest.mark.parametrize(
+    ("capability", "expect_quack"),
+    [
+        ((9, 0), True),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((8, 0), False),
+        ((12, 0), False),
+    ],
+)
+def test_segmented_lora_quack_dispatch_gate_by_capability(
+    monkeypatch, capability, expect_quack
+):
+    import sys
+    from types import ModuleType
+
+    from art.megatron.segmented_lora import segmented_lora
+
+    called: list[tuple[int, ...]] = []
+    fake_quack = ModuleType("art.megatron.kernels.cute_grouped_lora_quack")
+
+    def _fake_quack(flat, a, b, counts):
+        called.append(tuple(counts))
+        return torch.cat(
+            [
+                (chunk @ a[i]) @ b[i]
+                for i, chunk in enumerate(torch.split(flat, counts))
+            ],
+            dim=0,
+        )
+
+    setattr(fake_quack, "quack_grouped_lora", _fake_quack)
+    monkeypatch.setitem(sys.modules, fake_quack.__name__, fake_quack)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+
+    class _CudaBf16Tensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    x = torch.randn(5, 8, dtype=torch.bfloat16).as_subclass(_CudaBf16Tensor)
+    a = torch.randn(2, 8, 8, dtype=torch.bfloat16)
+    b = torch.randn(2, 8, 8, dtype=torch.bfloat16)
+    segments = LoRASegments(cast(Any, ("a", "b")), (2, 3), grouped=True)
+    out = segmented_lora(x, a, b, segments)
+    assert out.shape == (5, 8)
+    assert called == ([(2, 3)] if expect_quack else [])

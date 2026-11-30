@@ -296,6 +296,10 @@ class DeviceClass:
     def memory_class_for(memory_bytes: int | None) -> str | None:
         if memory_bytes is None:
             return None
+        if memory_bytes >= 240 * 1024**3:
+            return "hbm-288g"
+        if memory_bytes >= 170 * 1024**3:
+            return "hbm-192g"
         if memory_bytes >= 120 * 1024**3:
             return "hbm-141g"
         if memory_bytes >= 70 * 1024**3:
@@ -441,6 +445,36 @@ class ScoringSelection:
     reranker: ReRanker | None = None
 
 
+def _select_from_tables(
+    *,
+    device: DeviceClass,
+    param_dtype: str,
+    geometry: ModelGeometry,
+    shape: ParallelShape,
+    table_id_suffix: str = "",
+) -> ScoringSelection | None:
+    for table in CALIBRATED_TABLES:
+        if table.admits(
+            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
+        ):
+            return ScoringSelection(
+                COEFFICIENT_VERSION,
+                f"{table.table_id}{table_id_suffix}",
+                table.coefficients_milli_us,
+            )
+        if table.reranks(
+            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
+        ):
+            assert table.reranker is not None
+            return ScoringSelection(
+                COEFFICIENT_VERSION,
+                f"{table.table_id}{table_id_suffix}",
+                table.reranker.shortlist_coefficients_milli_us,
+                table.reranker,
+            )
+    return None
+
+
 def select_scoring(
     *,
     device_capability: tuple[int, int] | None,
@@ -450,7 +484,8 @@ def select_scoring(
     shape: ParallelShape,
 ) -> ScoringSelection:
     """Pick the score for a runtime: the table whose measured execution
-    classes admit it, else the version-1 fallback.
+    classes admit it, else a transferred datacenter-Blackwell class match,
+    else the version-1 fallback.
 
     ``device_capability`` is ``None`` when the model is not on a CUDA device
     (CPU-only planning, as in the unit tests); such runtimes use the default
@@ -464,23 +499,22 @@ def select_scoring(
             DEFAULT_TABLE.coefficients_milli_us,
         )
     device = DeviceClass.for_device(device_capability, device_memory_bytes)
-    for table in CALIBRATED_TABLES:
-        if table.admits(
-            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
-        ):
-            return ScoringSelection(
-                COEFFICIENT_VERSION, table.table_id, table.coefficients_milli_us
+    direct = _select_from_tables(
+        device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
+    )
+    if direct is not None:
+        return direct
+    for target_class, source_class, suffix in _TRANSFERRED_DEVICE_CLASSES:
+        if target_class.admits(device):
+            transferred = _select_from_tables(
+                device=source_class,
+                param_dtype=param_dtype,
+                geometry=geometry,
+                shape=shape,
+                table_id_suffix=f":{suffix}",
             )
-        if table.reranks(
-            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
-        ):
-            assert table.reranker is not None
-            return ScoringSelection(
-                COEFFICIENT_VERSION,
-                table.table_id,
-                table.reranker.shortlist_coefficients_milli_us,
-                table.reranker,
-            )
+            if transferred is not None:
+                return transferred
     return ScoringSelection(COEFFICIENT_VERSION_FALLBACK, None, None)
 
 
@@ -544,6 +578,18 @@ COEFFICIENTS_MILLI_US: dict[str, int] = {
 }
 
 H200_CLASS = DeviceClass(capability=(9, 0), memory_class="hbm-141g")
+B200_CLASS = DeviceClass(capability=(10, 0), memory_class="hbm-192g")
+B300_CLASS = DeviceClass(capability=(10, 3), memory_class="hbm-288g")
+# Datacenter Blackwell (B200 SM100 192 GB / B300 SM103 288 GB) shares
+# NVLink + HBM3e + 232 KiB SMEM topology economics with H200 (compute,
+# HBM bandwidth, and NVLink scale together ~1.8-2.0x, preserving within-cell
+# layout ranking). Map them to H200's certified v2 tables under distinct
+# hardware-tagged table IDs so layout caches and certificates stay separate
+# while B200/B300 avoid the uncalibrated v1 fallback.
+_TRANSFERRED_DEVICE_CLASSES: tuple[tuple[DeviceClass, DeviceClass, str], ...] = (
+    (B200_CLASS, H200_CLASS, "b200"),
+    (B300_CLASS, H200_CLASS, "b300"),
+)
 # Megatron TransformerConfig geometry of the two measured models. Qwen3.5-4B:
 # 16 attention heads in 4 query groups of 256 channels, GDN with 32 value /
 # 16 key heads of 128 dims and a 4-tap conv; Qwen3-4B: 32 heads in 8 groups
@@ -915,6 +961,8 @@ def prefix_tree_layout_score(
 
 
 __all__ = [
+    "B200_CLASS",
+    "B300_CLASS",
     "CALIBRATED_TABLES",
     "COEFFICIENTS_MILLI_US",
     "COEFFICIENT_SCALE_PER_US",
@@ -928,6 +976,7 @@ __all__ = [
     "DENSE_GDN_H5120_TABLE",
     "DENSE_H2560_TABLE",
     "GDN_MOE_H2048_TABLE",
+    "H200_CLASS",
     "CalibratedTable",
     "DeviceClass",
     "LayoutFeatures",
