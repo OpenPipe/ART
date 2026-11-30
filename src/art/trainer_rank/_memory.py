@@ -2178,17 +2178,26 @@ def _estimate_flat_forward(
             head_requests = tuple(requests[index] for index in group_indices)
             lower = self._head_projection_rows(head_requests, lower_bound=True)
             upper = self._head_projection_rows(head_requests)
+            group_images = tuple(requests[index].images for index in group_indices)
+            has_group_images = any(group_images)
             if exact:
-                tree, layout = self._select_group_layout(
-                    tuple(
-                        requests[index]
-                        .input_tokens.reshape(-1)
-                        .to(dtype=_impl.torch.long)
-                        for index in group_indices
-                    ),
-                    memory_minimal=memory_minimal,
-                    grad_enabled=grad_enabled,
+                group_rows_input = tuple(
+                    requests[index].input_tokens.reshape(-1).to(dtype=_impl.torch.long)
+                    for index in group_indices
                 )
+                if has_group_images:
+                    tree, layout = self._select_group_layout(
+                        group_rows_input,
+                        memory_minimal=memory_minimal,
+                        grad_enabled=grad_enabled,
+                        images=group_images,
+                    )
+                else:
+                    tree, layout = self._select_group_layout(
+                        group_rows_input,
+                        memory_minimal=memory_minimal,
+                        grad_enabled=grad_enabled,
+                    )
                 physical_rows = self._physical_tokens(layout.packed_tokens)
                 packed_tokens += physical_rows
                 group_rows.append((physical_rows, grad_enabled))
@@ -2207,15 +2216,25 @@ def _estimate_flat_forward(
                     != self._head_projection_rows(head_requests, uncapped=True)
                 )
                 if lower != upper or spread:
-                    packed = _impl.materialize_prefix_tree_layout(
-                        tuple(
-                            request.input_tokens.reshape(-1).to(dtype=_impl.torch.long)
-                            for request in head_requests
-                        ),
-                        tree,
-                        layout,
-                        verify_shared_tokens=False,
+                    head_rows_input = tuple(
+                        request.input_tokens.reshape(-1).to(dtype=_impl.torch.long)
+                        for request in head_requests
                     )
+                    if has_group_images:
+                        packed = _impl.materialize_prefix_tree_layout(
+                            head_rows_input,
+                            tree,
+                            layout,
+                            verify_shared_tokens=False,
+                            images=group_images,
+                        )
+                    else:
+                        packed = _impl.materialize_prefix_tree_layout(
+                            head_rows_input,
+                            tree,
+                            layout,
+                            verify_shared_tokens=False,
+                        )
                     projected = self._head_projection_rows(
                         head_requests, positions=packed.positions_by_sequence
                     )
@@ -2233,10 +2252,23 @@ def _estimate_flat_forward(
             # Radix depth is bounded by the number of rows, so ``len(group)``
             # is an unlimited-sharing depth for this group; it is a bound for
             # estimation, not a sharing policy.
-            group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
-                (requests[index].input_tokens.reshape(-1) for index in group_indices),
-                max_depth=len(group_indices) if memory_minimal else 0,
-            )
+            if has_group_images:
+                group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
+                    (
+                        requests[index].input_tokens.reshape(-1)
+                        for index in group_indices
+                    ),
+                    max_depth=len(group_indices) if memory_minimal else 0,
+                    images=group_images,
+                )
+            else:
+                group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
+                    (
+                        requests[index].input_tokens.reshape(-1)
+                        for index in group_indices
+                    ),
+                    max_depth=len(group_indices) if memory_minimal else 0,
+                )
             if group_packed_tokens is None:
                 return None
             physical_rows = self._physical_tokens(group_packed_tokens)

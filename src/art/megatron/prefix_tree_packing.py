@@ -3,9 +3,12 @@ from __future__ import annotations
 from array import array
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
+
+if TYPE_CHECKING:
+    from art.megatron.vision import ImageInput
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class PrefixTreePack:
     position_ids: torch.Tensor
     positions_by_sequence: tuple[torch.Tensor, ...]
     segments: tuple[PrefixTreePackSegment, ...]
+    mrope_position_ids: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,9 @@ def prefix_tree_pack(
     max_depth: int,
     shareable_lengths: Iterable[int] | None = None,
     min_shared_segment_length: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+    uses_mrope: bool = False,
+    spatial_merge_size: int = 2,
 ) -> PrefixTreePack:
     """Pack token sequences by storing prefix trees once.
 
@@ -63,6 +70,14 @@ def prefix_tree_pack(
             shares the first common segment in each branch; larger values allow
             branches to contain shared sub-branches.
         min_shared_segment_length: Minimum length of an emitted shared segment.
+        images: Optional per-sequence ``ImageInput`` spans. When any sequence
+            contains images, image positions are keyed by
+            ``(token_id, sha256, grid_thw, local_offset)`` so distinct images of
+            identical dimensions never merge prefix-tree nodes.
+        uses_mrope: When True, emit exact Qwen3-VL / Qwen3.5 3D
+            ``mrope_position_ids`` of shape ``(3, 1, S)`` alongside 2D
+            ``position_ids``. When False, ``mrope_position_ids`` is ``None``.
+        spatial_merge_size: Vision spatial merge factor for 3D mRoPE (default 2).
 
     Returns:
         `tokens` is the compact model input, shaped `[1, packed_length]`.
@@ -72,6 +87,8 @@ def prefix_tree_pack(
         to themselves.
         `position_ids` keeps each token's original sequence position for
         positional embeddings/rotary attention.
+        `mrope_position_ids` holds 3D ``(3, 1, packed_length)`` coordinates when
+        ``uses_mrope=True`` (otherwise ``None``).
         `positions_by_sequence` is the reverse index used after the model call
         to unpack logits, logprobs, or hidden states back into one tensor per
         original request.
@@ -89,11 +106,22 @@ def prefix_tree_pack(
 
     tensors = tuple(_sequence_tensor(sequence) for sequence in sequences)
     if not tensors:
-        return _empty_pack()
+        return _empty_pack(uses_mrope=uses_mrope)
     share_limits = _shareable_lengths(tensors, shareable_lengths)
+    images_by_seq = _normalize_images_by_seq(tensors, images)
+    has_images = any(images_by_seq)
 
     device = tensors[0].device
-    rows = tuple(tuple(tensor.detach().cpu().tolist()) for tensor in tensors)
+    if has_images:
+        from art.megatron.vision import encode_image_aware_token_rows
+
+        key_tensors = encode_image_aware_token_rows(
+            tuple(tensor.detach().cpu() for tensor in tensors),
+            images_by_seq,
+        )
+        rows = tuple(tuple(tensor.tolist()) for tensor in key_tensors)
+    else:
+        rows = tuple(tuple(tensor.detach().cpu().tolist()) for tensor in tensors)
     segments = prefix_tree_pack_segments(
         rows,
         max_depth=max_depth,
@@ -101,7 +129,7 @@ def prefix_tree_pack(
         min_shared_segment_length=min_shared_segment_length,
     )
     if not segments:
-        return _empty_pack(len(tensors), device=device)
+        return _empty_pack(len(tensors), device=device, uses_mrope=uses_mrope)
 
     token_chunks: list[torch.Tensor] = []
     group_chunks: list[torch.Tensor] = []
@@ -121,11 +149,27 @@ def prefix_tree_pack(
             positions_by_sequence[sequence_index].append(packed_positions)
         cursor += len(segment)
 
+    position_ids = torch.cat(position_chunks).unsqueeze(0)
+    mrope_position_ids: torch.Tensor | None = None
+    if uses_mrope:
+        if has_images:
+            from art.megatron.vision import pack_mrope_position_ids
+
+            mrope_position_ids = pack_mrope_position_ids(
+                tuple(int(tensor.numel()) for tensor in tensors),
+                segments,
+                images_by_seq,
+                spatial_merge_size=spatial_merge_size,
+                device=device,
+            )
+        else:
+            mrope_position_ids = position_ids.unsqueeze(0).expand(3, 1, -1).contiguous()
+
     return PrefixTreePack(
         tokens=torch.cat(token_chunks).unsqueeze(0),
         group_ids=torch.cat(group_chunks).unsqueeze(0),
         parent_ids=torch.cat(parent_chunks).unsqueeze(0),
-        position_ids=torch.cat(position_chunks).unsqueeze(0),
+        position_ids=position_ids,
         positions_by_sequence=tuple(
             torch.cat(chunks)
             if chunks
@@ -133,6 +177,7 @@ def prefix_tree_pack(
             for chunks in positions_by_sequence
         ),
         segments=segments,
+        mrope_position_ids=mrope_position_ids,
     )
 
 
@@ -142,6 +187,7 @@ def prefix_tree_pack_segments(
     max_depth: int,
     shareable_lengths: Iterable[int] | None = None,
     min_shared_segment_length: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
 ) -> tuple[PrefixTreePackSegment, ...]:
     if max_depth < 0:
         raise ValueError("max_depth must be >= 0")
@@ -153,6 +199,14 @@ def prefix_tree_pack_segments(
     )
     if not rows:
         return ()
+    if images is not None and any(images):
+        from art.megatron.vision import encode_image_aware_token_rows
+
+        key_tensors = encode_image_aware_token_rows(
+            tuple(torch.tensor(row, dtype=torch.int64) for row in rows),
+            images,
+        )
+        rows = tuple(tuple(tensor.tolist()) for tensor in key_tensors)
     share_limits = _shareable_row_lengths(rows, shareable_lengths)
     cursor = 0
     segments: list[PrefixTreePackSegment] = []
@@ -182,6 +236,7 @@ def estimate_prefix_tree_packed_tokens(
     max_depth: int,
     shareable_lengths: Iterable[int] | None = None,
     min_shared_segment_length: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
 ) -> int | None:
     """Return the exact packed token count without building a packed batch.
 
@@ -211,6 +266,7 @@ def estimate_prefix_tree_packed_tokens(
             max_depth=max_depth,
             shareable_lengths=share_limits,
             min_shared_segment_length=min_shared_segment_length,
+            images=images,
         )
     )
 
@@ -359,9 +415,13 @@ def _empty_pack(
     sequence_count: int = 0,
     *,
     device: torch.device | None = None,
+    uses_mrope: bool = False,
 ) -> PrefixTreePack:
     flat = torch.empty(0, dtype=torch.long, device=device)
     row = flat.unsqueeze(0)
+    mrope = (
+        torch.empty((3, 1, 0), dtype=torch.long, device=device) if uses_mrope else None
+    )
     return PrefixTreePack(
         tokens=row,
         group_ids=row,
@@ -369,7 +429,22 @@ def _empty_pack(
         position_ids=row,
         positions_by_sequence=tuple(flat for _ in range(sequence_count)),
         segments=(),
+        mrope_position_ids=mrope,
     )
+
+
+def _normalize_images_by_seq(
+    tensors: tuple[torch.Tensor, ...],
+    images: Sequence[Sequence[ImageInput]] | None,
+) -> tuple[tuple[ImageInput, ...], ...]:
+    if images is None:
+        return tuple(() for _ in tensors)
+    if len(images) != len(tensors):
+        raise ValueError(
+            "images must have one entry per sequence, "
+            f"got {len(images)} for {len(tensors)} sequences"
+        )
+    return tuple(tuple(seq_images) for seq_images in images)
 
 
 def _sequence_tensor(tensor: torch.Tensor) -> torch.Tensor:

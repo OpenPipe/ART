@@ -54,6 +54,12 @@ from art.megatron.prefix_tree_packing import (
     _local_position_pairs,
     estimate_prefix_tree_packed_tokens,  # noqa: F401  # read as ``_impl.X`` by _memory / _micro_batch_planner
 )
+from art.megatron.vision import (
+    ImageInput,
+    VisionSidecar,
+    load_vision_sidecar_for_runtime,
+    validate_sequence_images,
+)
 from art.trainer_rank import (  # noqa: F401  # ``_gdn_memory`` is read as ``_impl.X`` by _memory / _micro_batch_planner
     _gdn_memory,
     _planner_evidence,
@@ -217,6 +223,9 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
     Routes align with input tokens without a shift and must contain no missing
     (-1) IDs. Shared token prefixes use the first sequence's routes. Omit routes
     for normal model routing. Forward logprobs always describe raw model scores.
+    Optional ``images`` carry multimodal image spans aligned to expanded
+    ``input_tokens`` offsets; when empty (default), the zero-overhead text-only
+    path executes unchanged.
     """
 
     input_tokens: torch.Tensor
@@ -227,6 +236,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
     hidden_states: bool = False
     no_grad: bool | None = None
     checkpoint: AdapterSelection = Unset
+    images: tuple[ImageInput, ...] = ()
 
     @overload
     def __new__(
@@ -240,6 +250,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, None, None]": ...
 
     @overload
@@ -254,6 +265,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, None, None]": ...
 
     @overload
@@ -268,6 +280,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, None, None]": ...
 
     @overload
@@ -282,6 +295,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, torch.Tensor, None]": ...
 
     @overload
@@ -296,6 +310,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, None, torch.Tensor]": ...
 
     @overload
@@ -310,6 +325,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, None, None]": ...
 
     @overload
@@ -324,6 +340,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, torch.Tensor, None]": ...
 
     @overload
@@ -338,6 +355,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, None, torch.Tensor]": ...
 
     @overload
@@ -352,6 +370,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, torch.Tensor, None]": ...
 
     @overload
@@ -366,6 +385,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, None, torch.Tensor]": ...
 
     @overload
@@ -380,6 +400,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -394,6 +415,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, torch.Tensor, None]": ...
 
     @overload
@@ -408,6 +430,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, None, torch.Tensor]": ...
 
     @overload
@@ -422,6 +445,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -436,6 +460,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -450,6 +475,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -464,6 +490,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor | None, TopK | None, torch.Tensor | None, torch.Tensor | None]": ...
 
     def __new__(
@@ -477,6 +504,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> Self:
         return object.__new__(cls)
 
@@ -491,6 +519,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> None:
         self.routed_experts = routed_experts
         self.input_tokens = input_tokens
@@ -500,6 +529,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         self.hidden_states = hidden_states
         self.no_grad = no_grad
         self.checkpoint = checkpoint
+        self.images = images if isinstance(images, tuple) else tuple(images)
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -1018,6 +1048,14 @@ class _ForwardItem:
     input_ids: torch.Tensor
     labels: torch.Tensor | None
     routed_experts: torch.Tensor | None = None
+    images: tuple[ImageInput, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PreparedVisionScatter:
+    packed_embeddings: torch.Tensor
+    dst_rows: torch.Tensor
+    src_rows: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1068,7 @@ class _PreparedPackedForward:
     source_positions_by_item: tuple[torch.Tensor, ...]
     context_parallel_group: dist.ProcessGroup | None = None
     token_uids: torch.Tensor | None = None
+    vision_scatter: _PreparedVisionScatter | None = None
 
 
 type _RowMatch = tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]
@@ -2267,6 +2306,17 @@ class TrainerRank:
         ] = OrderedDict()
         self._tree_cache: OrderedDict[str, CanonicalPrefixTree] = OrderedDict()
         self._layout_cache_lock = threading.Lock()
+        self._vision_sidecar: VisionSidecar | None = None
+        self._vision_sidecar_loaded: bool = False
+        if os.environ.get(
+            "ART_MEGATRON_EAGER_LOAD_VISION_SIDECAR", ""
+        ).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            self.load_vision_sidecar()
         self._speculative_planner: ThreadPoolExecutor | None = None
         self._speculative_planning_future: Future[None] | None = None
         self._planning_seconds_accum = 0.0
@@ -3974,6 +4024,21 @@ class TrainerRank:
             else None
         )
         try:
+            wave_vision_embeds: dict[str, torch.Tensor] | None = None
+            wave_images = [
+                img
+                for group in plan.groups
+                for item in group.items
+                for img in item.images
+            ]
+            if wave_images:
+                sidecar = self._ensure_vision_sidecar()
+                model_dtype = next(self.runtime.model[0].parameters()).dtype
+                wave_vision_embeds = sidecar.encode_images(
+                    wave_images,
+                    device=self.device,
+                    dtype=model_dtype,
+                )
             for group_index, group in enumerate(plan.groups):
                 from art.megatron.lora import use_lora_slot
 
@@ -3981,7 +4046,14 @@ class TrainerRank:
                     self._set_hybridep_rows(hybridep[0][group_index])
                 with torch.set_grad_enabled(group.grad_enabled):
                     with use_lora_slot(group.slot_ref):
-                        prepared = self._prepare_packed_forward(group.packed)
+                        if wave_vision_embeds is not None:
+                            prepared = self._prepare_packed_forward(
+                                group.packed,
+                                items=group.items,
+                                vision_embeddings=wave_vision_embeds,
+                            )
+                        else:
+                            prepared = self._prepare_packed_forward(group.packed)
                         from art.megatron.routed_experts import (
                             prepare_routes,
                             use_routes,
@@ -4597,8 +4669,17 @@ class TrainerRank:
                 self.runtime.provider.num_layers,
                 self._routing_bindings,
             )
+        images = (
+            validate_sequence_images(request.images, int(input_ids.numel()))
+            if request.images
+            else ()
+        )
         return _ForwardItem(
-            request=request, input_ids=input_ids, labels=labels, routed_experts=routes
+            request=request,
+            input_ids=input_ids,
+            labels=labels,
+            routed_experts=routes,
+            images=images,
         )
 
     def _forward_packed(
@@ -4688,11 +4769,46 @@ class TrainerRank:
             dict[str, object] | None,
             forward_kwargs.pop("extra_block_kwargs", None),
         )
-        preprocessed = model._preprocess(
-            input_ids=prepared.tokens,
-            position_ids=prepared.position_ids,
-            packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
-        )
+        if prepared.vision_scatter is not None:
+            embed_pos = (
+                prepared.position_ids
+                if getattr(
+                    getattr(model, "embedding", None), "add_position_embedding", False
+                )
+                else None
+            )
+            decoder_input_override = model.embedding(
+                input_ids=prepared.tokens,
+                position_ids=embed_pos,
+            )
+            scatter = prepared.vision_scatter
+            if int(scatter.dst_rows.numel()) > 0:
+                vision_rows = (
+                    scatter.packed_embeddings.index_select(0, scatter.src_rows)
+                    .to(dtype=decoder_input_override.dtype)
+                    .unsqueeze(1)
+                )
+                decoder_input_override = decoder_input_override.index_copy(
+                    0, scatter.dst_rows, vision_rows
+                )
+            if (
+                torch.is_grad_enabled()
+                and decoder_input_override.is_leaf
+                and not decoder_input_override.requires_grad
+            ):
+                decoder_input_override.requires_grad_(True)
+            preprocessed = model._preprocess(
+                input_ids=prepared.tokens,
+                position_ids=prepared.position_ids,
+                decoder_input=decoder_input_override,
+                packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
+            )
+        else:
+            preprocessed = model._preprocess(
+                input_ids=prepared.tokens,
+                position_ids=prepared.position_ids,
+                packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
+            )
         (
             decoder_input,
             rotary_pos_emb,
@@ -5227,14 +5343,73 @@ class TrainerRank:
         )
         return cast(torch.Tensor, gathered).squeeze(1)
 
+    @property
+    def vision_sidecar(self) -> VisionSidecar | None:
+        return self._vision_sidecar
+
+    def set_vision_sidecar(self, sidecar: VisionSidecar | None) -> None:
+        self._vision_sidecar = sidecar
+        self._vision_sidecar_loaded = True
+
+    def load_vision_sidecar(self) -> VisionSidecar | None:
+        if not self._vision_sidecar_loaded:
+            self._vision_sidecar = load_vision_sidecar_for_runtime(
+                self.runtime,
+                device=self.device,
+            )
+            self._vision_sidecar_loaded = True
+        return self._vision_sidecar
+
+    def _ensure_vision_sidecar(self) -> VisionSidecar:
+        sidecar = self.load_vision_sidecar()
+        if sidecar is None:
+            raise RuntimeError(
+                "Received multimodal ForwardInput with images, but this runtime has "
+                "no VisionSidecar (HF config has no vision_config)."
+            )
+        return sidecar
+
+    def _model_uses_mrope(self) -> bool:
+        if self._vision_sidecar is not None:
+            return bool(self._vision_sidecar.uses_mrope)
+        try:
+            model = _language_model(self.runtime.model[0])
+        except RuntimeError:
+            model = None
+        if getattr(model, "position_embedding_type", None) == "mrope":
+            return True
+        return (
+            getattr(self.runtime.provider, "position_embedding_type", None) == "mrope"
+        )
+
+    def _vision_spatial_merge_size(self) -> int:
+        if self._vision_sidecar is not None:
+            return int(self._vision_sidecar.spatial_merge_size)
+        bundle = getattr(self.runtime, "provider_bundle", None)
+        bridge = getattr(bundle, "bridge", None)
+        hf_pretrained = getattr(bridge, "hf_pretrained", None)
+        hf_config = getattr(hf_pretrained, "config", None)
+        vision_config = getattr(hf_config, "vision_config", None)
+        if vision_config is not None:
+            return int(getattr(vision_config, "spatial_merge_size", 2))
+        return 2
+
     def _prepare_packed_forward(
         self,
         batch: PrefixTreePack,
+        *,
+        items: Sequence[_ForwardItem] | None = None,
+        vision_embeddings: Mapping[str, torch.Tensor] | None = None,
     ) -> _PreparedPackedForward:
         topology = self._topology()
         batch = _pad_packed_batch(batch, multiple=int(topology.tp))
         if int(topology.cp) > 1:
-            return self._prepare_context_parallel_forward(batch, topology=topology)
+            return self._prepare_context_parallel_forward(
+                batch,
+                topology=topology,
+                items=items,
+                vision_embeddings=vision_embeddings,
+            )
         from art.megatron.prefix_tree_state import create_prefix_tree_state
         from art.megatron.training.microbatches import (
             _art_flex_sliding_windows,
@@ -5243,12 +5418,32 @@ class TrainerRank:
 
         handler = self.runtime.model_support_handler
         provider = self.runtime.provider
+        token_uids = torch.arange(batch.tokens.numel(), dtype=torch.int64).unsqueeze(0)
+        model_position_ids = (
+            batch.mrope_position_ids
+            if batch.mrope_position_ids is not None
+            else batch.position_ids
+        )
+        vision_scatter = (
+            _build_vision_scatter(
+                batch=batch,
+                items=items,
+                vision_embeddings=vision_embeddings,
+                local_token_uids=token_uids,
+                sequence_parallel=self._sequence_parallel,
+                tp_rank=_tp_rank_for_scatter(int(topology.tp)),
+                tp_size=int(topology.tp),
+                device=self.device,
+            )
+            if vision_embeddings is not None
+            and items is not None
+            and any(item.images for item in items)
+            else None
+        )
         return _PreparedPackedForward(
             tokens=batch.tokens.to(self.device),
-            token_uids=torch.arange(batch.tokens.numel(), dtype=torch.int64).unsqueeze(
-                0
-            ),
-            position_ids=batch.position_ids.to(self.device),
+            token_uids=token_uids,
+            position_ids=model_position_ids.to(self.device),
             attention_state=create_prefix_tree_state(
                 group_ids=batch.group_ids,
                 parent_ids=batch.parent_ids,
@@ -5271,6 +5466,7 @@ class TrainerRank:
                 )
                 for positions in batch.positions_by_sequence
             ),
+            vision_scatter=vision_scatter,
         )
 
     def _configure_hybridep(
@@ -5409,6 +5605,8 @@ class TrainerRank:
         batch: PrefixTreePack,
         *,
         topology: "ParallelTopology",
+        items: Sequence[_ForwardItem] | None = None,
+        vision_embeddings: Mapping[str, torch.Tensor] | None = None,
     ) -> _PreparedPackedForward:
         from megatron.core import parallel_state as ps
 
@@ -5474,15 +5672,41 @@ class TrainerRank:
             _local_position_pairs(local_positions, positions)
             for positions in batch.positions_by_sequence
         )
+        if batch.mrope_position_ids is not None:
+            local_position_ids = _dispatch_tensor(
+                batch.mrope_position_ids,
+                rank_plan=prepared.rank_plan,
+                pad_value=0,
+                pad_multiple=prepared.pad_multiple,
+            ).to(device=self.device, non_blocking=True)
+        else:
+            local_position_ids = prepared.tensors.input_pos
+        vision_scatter = (
+            _build_vision_scatter(
+                batch=batch,
+                items=items,
+                vision_embeddings=vision_embeddings,
+                local_token_uids=local_positions,
+                sequence_parallel=self._sequence_parallel,
+                tp_rank=_tp_rank_for_scatter(int(topology.tp)),
+                tp_size=int(topology.tp),
+                device=self.device,
+            )
+            if vision_embeddings is not None
+            and items is not None
+            and any(item.images for item in items)
+            else None
+        )
         return _PreparedPackedForward(
             tokens=prepared.tensors.tokens,
             token_uids=local_positions,
-            position_ids=prepared.tensors.input_pos,
+            position_ids=local_position_ids,
             attention_state=cast("ArtContextParallelState", prepared.attention_state),
             packed_seq_params=prepared.packed_seq_params,
             positions_by_item=tuple(pair[0] for pair in local_position_pairs),
             source_positions_by_item=tuple(pair[1] for pair in local_position_pairs),
             context_parallel_group=ps.get_context_parallel_group(),
+            vision_scatter=vision_scatter,
         )
 
     def _topology(self) -> "ParallelTopology":
@@ -5703,6 +5927,8 @@ def _request_mix_key(request: AnyForwardInput) -> str:
         parts.append("hidden")
     if request.routed_experts is not None:
         parts.append("routes")
+    if request.images:
+        parts.append("images")
     return "+".join(parts) if parts else "inactive"
 
 
@@ -5712,6 +5938,107 @@ def _short_request(request: AnyForwardInput) -> bool:
     return (
         _request_mix_key(request) == "target:single"
         and int(request.input_tokens.numel()) < _PACKED_PRICED_MIN_REQUEST_TOKENS
+    )
+
+
+def _tp_rank_for_scatter(tp_size: int) -> int:
+    if tp_size <= 1:
+        return 0
+    from megatron.core import parallel_state as ps
+
+    return int(ps.get_tensor_model_parallel_rank())
+
+
+def _build_vision_scatter(
+    *,
+    batch: PrefixTreePack,
+    items: Sequence[_ForwardItem],
+    vision_embeddings: Mapping[str, torch.Tensor],
+    local_token_uids: torch.Tensor,
+    sequence_parallel: bool,
+    tp_rank: int,
+    tp_size: int,
+    device: torch.device,
+) -> _PreparedVisionScatter:
+    """Build local (CP/TP/SP-aware) vision embedding scatter indices on CPU."""
+    packed_seq_len = int(batch.tokens.shape[1])
+    sha_base_offset: dict[str, int] = {}
+    embed_parts: list[torch.Tensor] = []
+    embed_cursor = 0
+    for item in items:
+        for img in item.images:
+            if img.sha256 in sha_base_offset:
+                continue
+            embed = vision_embeddings.get(img.sha256)
+            if embed is None:
+                raise RuntimeError(
+                    f"Missing encoded vision embeddings for sha256={img.sha256!r}"
+                )
+            if int(embed.shape[0]) != img.num_tokens:
+                raise ValueError(
+                    f"Vision embedding length mismatch for sha256={img.sha256!r}: "
+                    f"got {int(embed.shape[0])}, expected {img.num_tokens}"
+                )
+            sha_base_offset[img.sha256] = embed_cursor
+            embed_parts.append(embed)
+            embed_cursor += int(embed.shape[0])
+
+    packed_embed_index = torch.full((packed_seq_len,), -1, dtype=torch.int64)
+    for seg in batch.segments:
+        rep_item = items[seg.sequence_indices[0]]
+        if not rep_item.images:
+            continue
+        for img in rep_item.images:
+            overlap_start = max(seg.start, img.offset)
+            overlap_end = min(seg.end, img.offset + img.num_tokens)
+            if overlap_start < overlap_end:
+                span_len = overlap_end - overlap_start
+                packed_pos_start = seg.packed_start + (overlap_start - seg.start)
+                embed_pos_start = sha_base_offset[img.sha256] + (
+                    overlap_start - img.offset
+                )
+                packed_embed_index[packed_pos_start : packed_pos_start + span_len] = (
+                    torch.arange(
+                        embed_pos_start,
+                        embed_pos_start + span_len,
+                        dtype=torch.int64,
+                    )
+                )
+
+    flat_uids = local_token_uids.detach().cpu().reshape(-1).to(dtype=torch.int64)
+    if sequence_parallel and tp_size > 1:
+        local_len = int(flat_uids.numel())
+        if local_len % tp_size != 0:
+            raise RuntimeError(
+                f"Local sequence length {local_len} must be divisible by TP={tp_size} "
+                "for sequence-parallel vision embedding scatter."
+            )
+        sp_len = local_len // tp_size
+        sp_offset = tp_rank * sp_len
+        sp_uids = flat_uids[sp_offset : sp_offset + sp_len]
+    else:
+        sp_uids = flat_uids
+
+    valid_uid_mask = (sp_uids >= 0) & (sp_uids < packed_seq_len)
+    safe_uids = sp_uids.clamp(0, max(packed_seq_len - 1, 0))
+    mapped = torch.where(
+        valid_uid_mask,
+        packed_embed_index.index_select(0, safe_uids)
+        if packed_seq_len > 0
+        else torch.full_like(sp_uids, -1),
+        torch.full_like(sp_uids, -1),
+    )
+    dst_rows = torch.nonzero(mapped >= 0, as_tuple=False).reshape(-1)
+    src_rows = mapped.index_select(0, dst_rows)
+    packed_embeddings = (
+        torch.cat(embed_parts, dim=0)
+        if embed_parts
+        else torch.empty((0, 0), device=device)
+    )
+    return _PreparedVisionScatter(
+        packed_embeddings=packed_embeddings,
+        dst_rows=dst_rows.to(device=device, non_blocking=True),
+        src_rows=src_rows.to(device=device, non_blocking=True),
     )
 
 
@@ -5737,15 +6064,32 @@ def _pad_packed_batch(
         dtype=batch.group_ids.dtype,
         device=device,
     ).unsqueeze(0)
+    pos_pad_shape = (*batch.position_ids.shape[:-1], pad)
+    padded_position_ids = torch.cat(
+        (batch.position_ids, batch.position_ids.new_zeros(pos_pad_shape)),
+        dim=-1,
+    )
+    padded_mrope = (
+        None
+        if batch.mrope_position_ids is None
+        else torch.cat(
+            (
+                batch.mrope_position_ids,
+                batch.mrope_position_ids.new_zeros(
+                    (*batch.mrope_position_ids.shape[:-1], pad)
+                ),
+            ),
+            dim=-1,
+        )
+    )
     return PrefixTreePack(
         tokens=torch.cat((batch.tokens, batch.tokens.new_zeros((1, pad))), dim=1),
         group_ids=torch.cat((batch.group_ids, pad_group_ids), dim=1),
         parent_ids=torch.cat((batch.parent_ids, pad_group_ids), dim=1),
-        position_ids=torch.cat(
-            (batch.position_ids, batch.position_ids.new_zeros((1, pad))), dim=1
-        ),
+        position_ids=padded_position_ids,
         positions_by_sequence=batch.positions_by_sequence,
         segments=batch.segments,
+        mrope_position_ids=padded_mrope,
     )
 
 

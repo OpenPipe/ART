@@ -2898,13 +2898,18 @@ def prepare_megatron_context_parallel_state(
             device=gdn_plan_device,
         )
     pad_multiple = int(topology.tp) if bool(topology.sp) and int(topology.tp) > 1 else 1
+    state_input_pos = (
+        input_pos_cpu[0, 0].contiguous()
+        if input_pos_cpu.ndim == 3
+        else input_pos_cpu[0].contiguous()
+    )
     state = ArtContextParallelState(
         rank_plan=rank_plan,
         cp_group=cp_group,
         config=config,
         group_ids=group_ids_cpu[0].contiguous(),
         parent_ids=parent_ids_cpu[0].contiguous(),
-        input_pos=input_pos_cpu[0].contiguous(),
+        input_pos=state_input_pos,
         block_mask_variants=block_mask_variants,
         gdn_execution_spec=bundle.gdn_execution_spec,
         gdn_execution_plan=gdn_execution_plan,
@@ -3350,14 +3355,22 @@ def _dispatch_tensor(
     on CUDA. Use the rank plan's Python length metadata to decide whether a pad
     mask is needed.
     """
-    if tensor.ndim != 2:
+    if tensor.ndim == 3:
+        if int(tensor.shape[1]) != 1:
+            raise RuntimeError(
+                "ART context parallel dispatch expects exactly one packed sequence, "
+                f"got tensor batch={int(tensor.shape[1])} for shape {tuple(tensor.shape)}."
+            )
+    elif tensor.ndim == 2:
+        if int(tensor.shape[0]) != 1:
+            raise RuntimeError(
+                "ART context parallel dispatch expects exactly one packed sequence, "
+                f"got tensor batch={int(tensor.shape[0])}."
+            )
+    else:
         raise RuntimeError(
-            f"_dispatch_tensor expected a rank-2 tensor, got shape {tuple(tensor.shape)}"
-        )
-    if int(tensor.shape[0]) != 1:
-        raise RuntimeError(
-            "ART context parallel dispatch expects exactly one packed sequence, "
-            f"got tensor batch={int(tensor.shape[0])}."
+            "_dispatch_tensor expected a rank-2 or rank-3 tensor, "
+            f"got shape {tuple(tensor.shape)}"
         )
     if len(rank_plan.local_valid_lengths) != 1:
         raise RuntimeError(
@@ -3375,6 +3388,13 @@ def _dispatch_tensor(
         device=tensor.device,
         dispatch_meta_cache=dispatch_meta_cache,
     )
+    if tensor.ndim == 3:
+        leading = int(tensor.shape[0])
+        gather_index_3d = gather_index.unsqueeze(0).expand(leading, -1, -1)
+        output = torch.gather(tensor, dim=2, index=gather_index_3d)
+        if int(rank_plan.local_valid_lengths[0]) < max_local_len:
+            output = output.masked_fill(~valid_mask.unsqueeze(0), pad_value)
+        return output
     output = torch.gather(tensor, dim=1, index=gather_index)
     if int(rank_plan.local_valid_lengths[0]) < max_local_len:
         output = output.masked_fill(~valid_mask, pad_value)

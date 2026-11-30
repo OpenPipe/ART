@@ -52,6 +52,75 @@ _VLLM_EXPERT_MODULES = ("gate_proj", "up_proj", "down_proj")
 _LORA_NAMES = ("lora_A", "lora_B")
 
 
+def _apply_interleaved_mrope(
+    freqs: torch.Tensor,
+    mrope_section: Sequence[int],
+) -> torch.Tensor:
+    """Apply Qwen3-VL / Qwen3.5 interleaved mRoPE layout ``[T, H, W, T, H, W, ...]``.
+
+    Matches HuggingFace ``Qwen3_5TextRotaryEmbedding.apply_interleaved_mrope`` and
+    Megatron-Bridge ``Qwen3VLMultimodalRotaryEmbedding.apply_interleaved_mrope``.
+    For text-only inputs (where ``T == H == W``), the output is identical to
+    chunked mRoPE; for multimodal 3D coordinates, interleaving is required for
+    exact parity with HF and vLLM.
+    """
+    freqs_t = freqs[0].clone()
+    for dim, offset in enumerate((1, 2), start=1):
+        length = int(mrope_section[dim]) * 3
+        idx = slice(offset, length, 3)
+        freqs_t[..., idx] = freqs[dim, ..., idx]
+    return freqs_t
+
+
+def _ensure_interleaved_mrope_rotary_embedding(gpt_module: Any) -> None:
+    """Patch MCore's chunked ``MultimodalRotaryEmbedding`` to Qwen3.5 interleaved mRoPE."""
+    if getattr(gpt_module, "position_embedding_type", None) != "mrope":
+        return
+    rotary_pos_emb = getattr(gpt_module, "rotary_pos_emb", None)
+    if (
+        rotary_pos_emb is None
+        or hasattr(rotary_pos_emb, "apply_interleaved_mrope")
+        or getattr(rotary_pos_emb, "_art_interleaved_mrope_patched", False)
+    ):
+        return
+    if bool(getattr(rotary_pos_emb, "rotary_interleaved", False)):
+        return
+
+    def _interleaved_mrope_forward(
+        self: Any,
+        position_ids: torch.Tensor,
+        mrope_section: Sequence[int],
+        cp_group: Any | None = None,
+    ) -> torch.Tensor:
+        if position_ids.ndim == 2:
+            position_ids = position_ids.unsqueeze(0).expand(
+                3, position_ids.shape[0], -1
+            )
+        seq = position_ids.to(device=self.inv_freq.device, dtype=torch.float32)
+        if getattr(self, "seq_len_interpolation_factor", None) is not None:
+            seq = seq * (1.0 / float(self.seq_len_interpolation_factor))
+        inv_freq_expanded = (
+            self.inv_freq[None, None, :, None].float().expand(3, seq.shape[1], -1, 1)
+        )
+        seq_expanded = seq[:, :, None, :]
+        freqs = (inv_freq_expanded @ seq_expanded).transpose(2, 3)
+        freqs = _apply_interleaved_mrope(freqs, mrope_section)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        emb = emb[..., None, :].transpose(0, 1).contiguous()
+        active_cp_group = self.cp_group if cp_group is None else cp_group
+        if active_cp_group is not None and active_cp_group.size() > 1:
+            from megatron.core.models.common.embeddings.rope_utils import (
+                get_pos_emb_on_this_cp_rank,
+            )
+
+            emb = get_pos_emb_on_this_cp_rank(emb, 0, active_cp_group)
+        return emb
+
+    rotary_pos_emb.apply_interleaved_mrope = staticmethod(_apply_interleaved_mrope)
+    rotary_pos_emb.forward = MethodType(_interleaved_mrope_forward, rotary_pos_emb)
+    setattr(rotary_pos_emb, "_art_interleaved_mrope_patched", True)
+
+
 class Qwen35BaseHandler(DefaultDenseHandler):
     key = "qwen3_5_base"
     build_gdn_execution_spec = True
@@ -142,6 +211,7 @@ class Qwen35BaseHandler(DefaultDenseHandler):
             )
             if getattr(gpt_module, "mtp_process", False) or hasattr(gpt_module, "mtp"):
                 raise RuntimeError("ART Qwen3.5 Megatron training does not use MTP.")
+            _ensure_interleaved_mrope_rotary_embedding(gpt_module)
             preprocess = gpt_module._preprocess
 
             def preprocess_hook(
@@ -159,17 +229,31 @@ class Qwen35BaseHandler(DefaultDenseHandler):
                 rotary_cp_group = getattr(rotary_pos_emb, "cp_group", None)
                 dispatched_local_cp_positions = (
                     isinstance(position_ids, torch.Tensor)
-                    and position_ids.ndim == 2
+                    and position_ids.ndim in (2, 3)
                     and _context_parallel_world_size(getattr(_gpt, "config", None)) > 1
                     and rotary_cp_group is not None
                 )
+                use_thd_guard = dispatched_local_cp_positions and hasattr(
+                    rotary_pos_emb, "is_thd_format"
+                )
+                prev_is_thd_format = (
+                    getattr(rotary_pos_emb, "is_thd_format", False)
+                    if use_thd_guard
+                    else False
+                )
                 if dispatched_local_cp_positions:
-                    setattr(rotary_pos_emb, "cp_group", None)
+                    if use_thd_guard:
+                        setattr(rotary_pos_emb, "is_thd_format", True)
+                    else:
+                        setattr(rotary_pos_emb, "cp_group", None)
                 try:
                     preproc_output = list(_preprocess(*args, **kwargs))
                 finally:
                     if dispatched_local_cp_positions:
-                        setattr(rotary_pos_emb, "cp_group", rotary_cp_group)
+                        if use_thd_guard:
+                            setattr(rotary_pos_emb, "is_thd_format", prev_is_thd_format)
+                        else:
+                            setattr(rotary_pos_emb, "cp_group", rotary_cp_group)
                 decoder_input = cast(torch.Tensor | None, preproc_output[0])
                 if (
                     decoder_input is not None
