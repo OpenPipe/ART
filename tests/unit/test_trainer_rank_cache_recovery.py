@@ -980,6 +980,8 @@ def _check_component_demand_recovery(
         return error
 
     monkeypatch.delenv(_impl._TEST_HOOKS_ENV, raising=False)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
     # Inert CPU fixture, not an initialized MCore/distributed topology.
     monkeypatch.setattr(rank, "_dp_rank_and_size", lambda: (0, 1))
     monkeypatch.setattr(rank, "device", _impl.torch.device("cuda"))
