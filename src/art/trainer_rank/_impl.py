@@ -5972,9 +5972,12 @@ def _active_logical_tokens(requests: Sequence[AnyForwardInput]) -> int:
 
 
 # Grad-enabled single-target training measured flat per packed row across
-# sharing ratios. Wide labels, dense or top-k outputs and no_grad forwards (whose
+# sharing ratios. MoE routing replay (`target:single+routes`) shares the same
+# packed-row activation scaling because `prepare_routes` indexes packed rows and
+# `_estimate_group_request_output_bytes` accounts for the replay tensors
+# separately. Wide labels, dense or top-k outputs and no_grad forwards (whose
 # GDN branch states are uncharged) keep the logical/packed ratio extrapolation.
-_PACKED_PRICED_MIXES = frozenset({"target:single", "inactive"})
+_PACKED_PRICED_MIXES = frozenset({"target:single", "target:single+routes", "inactive"})
 # Packed pricing charges head and caller memory per active logical row: label
 # copies, positions, row-match vectors, saved masks and the caller's loss saves
 # and backward transients. Each request's buffers are separate allocations
@@ -6028,7 +6031,7 @@ def _short_request(request: AnyForwardInput) -> bool:
     """Too short for packed pricing: a duplicate adds no packed row, and caller
     memory per request can outgrow its few logical-row charges."""
     return (
-        _request_mix_key(request) == "target:single"
+        _request_mix_key(request) in ("target:single", "target:single+routes")
         and int(request.input_tokens.numel()) < _PACKED_PRICED_MIN_REQUEST_TOKENS
     )
 

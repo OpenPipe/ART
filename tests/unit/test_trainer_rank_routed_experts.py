@@ -141,3 +141,75 @@ def test_two_live_graphs_recompute_their_own_routes_and_layout(monkeypatch, reen
     torch.testing.assert_close(values.grad, expected.grad)
     assert binding.router_replay.target_topk_idx is None
     assert binding.router_replay.router_replay_action is None
+
+
+def test_routed_single_target_uses_packed_pricing_and_short_request_guard():
+    from art.trainer_rank import _impl
+
+    long_tokens = torch.arange(128)
+    long_routes = torch.zeros((128, 1, 1), dtype=torch.long)
+    long_req = ForwardInput(
+        input_tokens=long_tokens,
+        target_tokens=long_tokens,
+        routed_experts=long_routes,
+    )
+    short_tokens = torch.arange(16)
+    short_routes = torch.zeros((16, 1, 1), dtype=torch.long)
+    short_req = ForwardInput(
+        input_tokens=short_tokens,
+        target_tokens=short_tokens,
+        routed_experts=short_routes,
+    )
+    hidden_routes_req = ForwardInput(
+        input_tokens=long_tokens,
+        target_tokens=long_tokens,
+        routed_experts=long_routes,
+        hidden_states=True,
+    )
+
+    assert _impl._request_mix_key(long_req) == "target:single+routes"
+    assert not _impl._short_request(long_req)
+    assert _impl._short_request(short_req)
+
+    sig_routes = _impl._MemorySignature(
+        topology=(1, 1, 4, 1),
+        planner_coefficients=(2, "gdn-moe-h2048-h200-bf16"),
+        slot_group_count=1,
+        request_mix=("target:single+routes",),
+        grad_enabled=True,
+        grad_modes=(True,),
+        short_requests=False,
+    )
+    sig_routes_short = _impl._MemorySignature(
+        topology=(1, 1, 4, 1),
+        planner_coefficients=(2, "gdn-moe-h2048-h200-bf16"),
+        slot_group_count=1,
+        request_mix=("target:single+routes",),
+        grad_enabled=True,
+        grad_modes=(True,),
+        short_requests=True,
+    )
+    sig_routes_hidden = _impl._MemorySignature(
+        topology=(1, 1, 4, 1),
+        planner_coefficients=(2, "gdn-moe-h2048-h200-bf16"),
+        slot_group_count=1,
+        request_mix=(_impl._request_mix_key(hidden_routes_req),),
+        grad_enabled=True,
+        grad_modes=(True,),
+        short_requests=False,
+    )
+    sig_routes_nograd = _impl._MemorySignature(
+        topology=(1, 1, 4, 1),
+        planner_coefficients=(2, "gdn-moe-h2048-h200-bf16"),
+        slot_group_count=1,
+        request_mix=("target:single+routes",),
+        grad_enabled=False,
+        grad_modes=(False,),
+        short_requests=False,
+    )
+
+    assert _impl._packed_priced(sig_routes, one_layer_recompute=True)
+    assert not _impl._packed_priced(sig_routes, one_layer_recompute=False)
+    assert not _impl._packed_priced(sig_routes_short, one_layer_recompute=True)
+    assert not _impl._packed_priced(sig_routes_hidden, one_layer_recompute=True)
+    assert not _impl._packed_priced(sig_routes_nograd, one_layer_recompute=True)

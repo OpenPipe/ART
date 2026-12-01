@@ -2602,7 +2602,8 @@ def _memory_signature_from_requests(
         len(requests) == slot_group_count == 1
         and requests[0].input_tokens.ndim == 1
         and modes == (True,)
-        and _impl._request_mix_key(requests[0]) == "target:single"
+        and _impl._request_mix_key(requests[0])
+        in ("target:single", "target:single+routes")
         and topology[0] == topology[1] == topology[3] == 1
         and topology[2] >= 1
         and self._parallel_shape.cp == topology[2]
