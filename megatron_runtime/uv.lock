@@ -16,7 +16,7 @@ overrides = [
     { name = "flashinfer-python", specifier = "==0.6.8.post1" },
     { name = "megatron-core", specifier = "==0.17.0" },
     { name = "numpy", specifier = "<2" },
-    { name = "nvidia-cublas", marker = "sys_platform == 'linux'", specifier = "==13.2.2.2" },
+    { name = "nvidia-cublas", marker = "sys_platform == 'linux'", specifier = "==13.4.3.11" },
     { name = "nvidia-resiliency-ext", specifier = "<0.5" },
     { name = "quack-kernels", specifier = "==0.3.9" },
     { name = "tilelang", specifier = "==0.1.10" },
@@ -2532,15 +2532,14 @@ wheels = [
 
 [[package]]
 name = "nvidia-cublas"
-version = "13.2.2.2"
+version = "13.4.3.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "nvidia-cuda-nvrtc", marker = "(sys_platform != 'darwin' and extra != 'extra-20-art-megatron-runtime-cuda12') or (extra == 'extra-20-art-megatron-runtime-cuda12' and extra == 'extra-20-art-megatron-runtime-cuda13')" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/03/a5159a114b62d738d385233be6ea345bb43e1f6392fabaebca61c96ed283/nvidia_cublas-13.2.2.2-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:178c9d61959c1184603951703c947b2007989cf7fea6b216cf1a31c104fbdeac", size = 502487700, upload-time = "2026-04-08T18:48:01.097Z" },
-    { url = "https://files.pythonhosted.org/packages/41/6f/4da59ada44f89ece1bab850bcfdfcf4af5d41c62c73a4344ae0a1bb721ce/nvidia_cublas-13.2.2.2-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:77466d8d568b1750389a0632580e256552bf8d21ae40223e871ac8fb381020c8", size = 401083449, upload-time = "2026-04-08T18:48:30.807Z" },
-    { url = "https://files.pythonhosted.org/packages/87/09/9e98629b67bc85373edeaa939fffdc950190d33ade75da8fe7a9085bb130/nvidia_cublas-13.2.2.2-py3-none-win_amd64.whl", hash = "sha256:ba7b48dbb39336c9846afdcc70bf588778eddc8022600b17b4235b4e1b30dd8c", size = 385515253, upload-time = "2026-04-08T18:48:58.794Z" },
+    { url = "https://files.pythonhosted.org/packages/87/a1/539b16c54e3f0d15e4739ac4e2855fe022b370d963dd1e3264992353e5d9/nvidia_cublas-13.4.3.11-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:6dcd22a3f6e7feaef1a22bfa98faa101c85673b4986926064f1c220437ea038e", size = 513053856, upload-time = "2026-10-28T16:04:38.534Z" },
+    { url = "https://files.pythonhosted.org/packages/42/4c/88be5ab23a60197dce6c4af7098be80fde0bbd146186d4908e50cc5823ab/nvidia_cublas-13.4.3.11-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:56682374ec2a1c386b20308a834ebb346c438db29db143e6e75b70b1b0009eea", size = 404880902, upload-time = "2026-10-28T16:05:56.301Z" },
 ]
 
 [[package]]
