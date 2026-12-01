@@ -60,6 +60,10 @@ _CHECKPOINT_RUNTIME_IDS = {
         "09819c9e1179d0db50d79e5fc0fd07f2d1378409e7dbaf5ee0e4bb1cd8c712a7",
         ("dfa7c20595965a3d5080368b370ee133f0acf8e7546c46420d19a099cab0effd",),
     ): "c3ff378f2bfa1b00136d304ef505835856135de7d1b00a4b9f7484a51cc13e06",
+    (  # NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+        "75ef9d152c7476c72366cbcd1418bbeccaeec0815f1aa1ff65c6895e42c39a72",
+        ("09b931c931c6576bbc8f66c3456bde0e498b9d48838dba7e68b4e0a2216bc4b9",),
+    ): "87690c48af0acb94b8b34d2bb0516931a7168a6ab3839f4193cd35cdf6b41f27",
 }
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
