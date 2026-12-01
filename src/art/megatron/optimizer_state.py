@@ -45,14 +45,13 @@ _POINTER_TEMP_RE = re.compile(r"^\.committed\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _POLICY_TEMP_RE = re.compile(r"^\.policy\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _POINTER_UNSET = object()
-# V3 checkpoints retain the runtime digest but not its inputs. Qualify a directed
-# transition against an old-worker continuation with the same parameter layout.
-_VERIFIED_OPTIMIZER_TRANSITIONS = {
-    (  # Qwen3.5-4B, one rank, bf16 Adam, Bridge 0.5 to 0.7.1
-        "9c9c2a3f2bd654725af51e6e5edaa0b066949c4aeaa2d1d84f214abb563dc3f3",
+# Format 3 persists a runtime fingerprint. For layouts verified in both workers,
+# publish the original fingerprint so either worker can resume during a rollout.
+_CHECKPOINT_RUNTIME_IDS = {
+    (  # Qwen3.5-4B
         "39f6152784d1dd3fc1907c0cf1c84a1ae04986aeea19be085a45e7e1f9d27d40",
         ("74fa167ac11369b4fd619142606a0d568f66ce8acc041437baa9bd19ab98afd4",),
-    )
+    ): "9c9c2a3f2bd654725af51e6e5edaa0b066949c4aeaa2d1d84f214abb563dc3f3",
 }
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
@@ -778,7 +777,10 @@ def build_optimizer_manifest(
         topology=topology or current_optimizer_topology(world_size),
         shards=tuple(shards),
     )
-    _ordered_manifest_shards(manifest)
+    layouts = tuple(shard.layout_sha256 for shard in _ordered_manifest_shards(manifest))
+    checkpoint_id = _CHECKPOINT_RUNTIME_IDS.get((runtime_sha256, layouts))
+    if checkpoint_id is not None:
+        return manifest.model_copy(update={"runtime_sha256": checkpoint_id})
     return manifest
 
 
@@ -1171,9 +1173,10 @@ def pin_optimizer_generation(
     _, manifest, ordered = _validate_generation(
         optimizer_state_path, pointer, world_size, None
     )
-    if manifest.runtime_sha256 != runtime_sha256 and (
-        manifest.runtime_sha256, runtime_sha256, layout_sha256_by_rank
-    ) not in _VERIFIED_OPTIMIZER_TRANSITIONS:
+    if manifest.runtime_sha256 not in (
+        runtime_sha256,
+        _CHECKPOINT_RUNTIME_IDS.get((runtime_sha256, layout_sha256_by_rank)),
+    ):
         raise RuntimeError(
             "Optimizer checkpoint model-runtime mismatch: "
             f"saved={manifest.runtime_sha256}, current={runtime_sha256}"
