@@ -68,6 +68,18 @@ _CHECKPOINT_RUNTIME_IDS = {
         "05e5ea519640b449ec7258793b0bdbc4303fbb12e3d493c74cf9b3abd74c47d3",
         ("29df1a93013fdda7e8ea88fd639b3d1b26988d443dfdff75ce21902f9454aec8",),
     ): "294a94b7e755988dfb32638592b635ec61f143c29bf9d6e7102d2fa1792a3a34",
+    (  # Qwen3.5-9B
+        "828e166da6ad738999a8c9ce0ed17d91181785b59e98097e85983dd1f32f5e0d",
+        ("35e59513589108432fc3ab9f1c34676d19b3adf85b80235f23c3c36beb496dda",),
+    ): "e8bc95c5cf0a215a8fee8100f375f7603637d71f8aa1000656e062ea67961e58",
+    (  # Qwen3.6-35B-A3B
+        "0cc0efa0cbcd3dd2fd19d956b241d6635b20c440acac071b7ddda727ab2bd94c",
+        ("1637a4de473f532c91b38f4cc61aff9e21dcb8345b3a473effdb8e4f8c104534",),
+    ): "36d9c6bc716e09525ec673033417da3f148dca8b318673e1e1efa5a83dcfb646",
+    (  # google/gemma-4-26B-A4B-it
+        "460440547e993a8e6188b67488dbf3ff4655473040eb449aba27eb1d1a8f1539",
+        ("f10db415ac668858cfcb3fa87b68c70de0cf34a13581c74aab0b9824d5122320",),
+    ): "fdd86e229d0f107586bf42aea363acf215371f13b8b9bf7c7e5ef59eb5947e6d",
 }
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
