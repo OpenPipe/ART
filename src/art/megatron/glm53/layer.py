@@ -33,10 +33,220 @@ from art.megatron.glm53.fp8_experts import (
     dequant_block128_fp8_3d,
 )
 from art.megatron.glm53.mhc import Glm5NextHyperConnection
+from art.megatron.glm53.offload import notify_glm53_mhc_layer_enter
 
 GLM53_FP8_EXPERTS_ENV = "ART_GLM53_FP8_EXPERTS"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
+_MHC_PRE_CHUNK_TOKENS = 4096
+
+
+def _mhc_pre_eager(
+    hidden_streams: Tensor,
+    fn: Tensor,
+    base: Tensor,
+    scale: Tensor,
+    *,
+    hc_mult: int,
+    hidden_size: int,
+    hc_rms_norm_eps: float,
+    hc_eps: float,
+    hc_sinkhorn_iters: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    dtype = hidden_streams.dtype
+    leading = hidden_streams.shape[:-2]
+    flat = hidden_streams.reshape(*leading, hc_mult * hidden_size).float()
+    flat = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + hc_rms_norm_eps)
+    pre_w, post_w, comb_w = F.linear(flat, fn.float()).split(
+        [hc_mult, hc_mult, hc_mult * hc_mult], dim=-1
+    )
+    pre_b, post_b, comb_b = base.float().split([hc_mult, hc_mult, hc_mult * hc_mult])
+    pre_scale, post_scale, comb_scale = scale.float().unbind(0)
+
+    pre = torch.sigmoid(pre_w * pre_scale + pre_b) + hc_eps
+    post = 2.0 * torch.sigmoid(post_w * post_scale + post_b)
+    comb_logits = comb_w.view(*leading, hc_mult, hc_mult) * comb_scale + comb_b.view(
+        hc_mult, hc_mult
+    )
+    comb = torch.softmax(comb_logits, dim=-1) + hc_eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
+    for _ in range(hc_sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
+    layer_input = (pre.unsqueeze(-1) * hidden_streams).sum(dim=-2).to(dtype)
+    return post, comb, layer_input
+
+
+class _MhcPreChunked(torch.autograd.Function):
+    """Token-chunked `_mhc_pre` avoiding multi-GiB FP32 autograd saves on long contexts."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_streams: Tensor,
+        fn: Tensor,
+        base: Tensor,
+        scale: Tensor,
+        hc_mult: int,
+        hidden_size: int,
+        hc_rms_norm_eps: float,
+        hc_eps: float,
+        hc_sinkhorn_iters: int,
+        chunk_tokens: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        leading = hidden_streams.shape[:-2]
+        hs_3d = hidden_streams.reshape(-1, hc_mult, hidden_size)
+        total = int(hs_3d.shape[0])
+        post_out = hidden_streams.new_empty((total, hc_mult), dtype=torch.float32)
+        comb_out = hidden_streams.new_empty(
+            (total, hc_mult, hc_mult), dtype=torch.float32
+        )
+        lin_out = hidden_streams.new_empty(
+            (total, hidden_size), dtype=hidden_streams.dtype
+        )
+        for start in range(0, total, chunk_tokens):
+            end = min(start + chunk_tokens, total)
+            post_c, comb_c, lin_c = _mhc_pre_eager(
+                hs_3d[start:end],
+                fn,
+                base,
+                scale,
+                hc_mult=hc_mult,
+                hidden_size=hidden_size,
+                hc_rms_norm_eps=hc_rms_norm_eps,
+                hc_eps=hc_eps,
+                hc_sinkhorn_iters=hc_sinkhorn_iters,
+            )
+            post_out[start:end] = post_c
+            comb_out[start:end] = comb_c
+            lin_out[start:end] = lin_c
+        ctx.save_for_backward(hidden_streams, fn, base, scale)
+        ctx.hc_mult = hc_mult
+        ctx.hidden_size = hidden_size
+        ctx.hc_rms_norm_eps = hc_rms_norm_eps
+        ctx.hc_eps = hc_eps
+        ctx.hc_sinkhorn_iters = hc_sinkhorn_iters
+        ctx.chunk_tokens = chunk_tokens
+        return (
+            post_out.view(*leading, hc_mult),
+            comb_out.view(*leading, hc_mult, hc_mult),
+            lin_out.view(*leading, hidden_size),
+        )
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Any, ...]:
+        grad_post, grad_comb, grad_lin = cast(
+            tuple[Tensor | None, Tensor | None, Tensor | None], grad_outputs
+        )
+        hidden_streams, fn, base, scale = ctx.saved_tensors
+        needs_hs, needs_fn, needs_base, needs_scale = ctx.needs_input_grad[:4]
+        hc = int(ctx.hc_mult)
+        hidden_size = int(ctx.hidden_size)
+        chunk_tokens = int(ctx.chunk_tokens)
+
+        hs_3d = hidden_streams.detach().reshape(-1, hc, hidden_size)
+        total = int(hs_3d.shape[0])
+        grad_hs_3d = torch.empty_like(hs_3d) if needs_hs else None
+        grad_fn = torch.zeros_like(fn) if needs_fn else None
+        grad_base = torch.zeros_like(base) if needs_base else None
+        grad_scale = torch.zeros_like(scale) if needs_scale else None
+
+        if total == 0 or not (needs_hs or needs_fn or needs_base or needs_scale):
+            return (
+                grad_hs_3d.reshape(hidden_streams.shape)
+                if grad_hs_3d is not None
+                else None,
+                grad_fn,
+                grad_base,
+                grad_scale,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
+        gp_2d = grad_post.reshape(total, hc) if grad_post is not None else None
+        gc_3d = grad_comb.reshape(total, hc, hc) if grad_comb is not None else None
+        gl_2d = grad_lin.reshape(total, hidden_size) if grad_lin is not None else None
+
+        for start in range(0, total, chunk_tokens):
+            end = min(start + chunk_tokens, total)
+            hs_c = hs_3d[start:end].detach().requires_grad_(needs_hs)
+            fn_c = fn.detach().requires_grad_(needs_fn)
+            base_c = base.detach().requires_grad_(needs_base)
+            scale_c = scale.detach().requires_grad_(needs_scale)
+            with torch.enable_grad():
+                post_c, comb_c, lin_c = _mhc_pre_eager(
+                    hs_c,
+                    fn_c,
+                    base_c,
+                    scale_c,
+                    hc_mult=hc,
+                    hidden_size=hidden_size,
+                    hc_rms_norm_eps=float(ctx.hc_rms_norm_eps),
+                    hc_eps=float(ctx.hc_eps),
+                    hc_sinkhorn_iters=int(ctx.hc_sinkhorn_iters),
+                )
+            outs: list[Tensor] = []
+            g_outs: list[Tensor] = []
+            if gp_2d is not None:
+                outs.append(post_c)
+                g_outs.append(gp_2d[start:end])
+            if gc_3d is not None:
+                outs.append(comb_c)
+                g_outs.append(gc_3d[start:end])
+            if gl_2d is not None:
+                outs.append(lin_c)
+                g_outs.append(gl_2d[start:end])
+            if not outs:
+                if grad_hs_3d is not None:
+                    grad_hs_3d[start:end].zero_()
+                continue
+            inps: list[Tensor] = []
+            inp_tags: list[str] = []
+            if needs_hs:
+                inps.append(hs_c)
+                inp_tags.append("hs")
+            if needs_fn:
+                inps.append(fn_c)
+                inp_tags.append("fn")
+            if needs_base:
+                inps.append(base_c)
+                inp_tags.append("base")
+            if needs_scale:
+                inps.append(scale_c)
+                inp_tags.append("scale")
+            chunk_grads = torch.autograd.grad(outs, inps, g_outs, allow_unused=True)
+            for tag, g in zip(inp_tags, chunk_grads, strict=True):
+                if tag == "hs" and grad_hs_3d is not None:
+                    if g is None:
+                        grad_hs_3d[start:end].zero_()
+                    else:
+                        grad_hs_3d[start:end].copy_(g)
+                elif tag == "fn" and grad_fn is not None and g is not None:
+                    grad_fn.add_(g)
+                elif tag == "base" and grad_base is not None and g is not None:
+                    grad_base.add_(g)
+                elif tag == "scale" and grad_scale is not None and g is not None:
+                    grad_scale.add_(g)
+
+        return (
+            grad_hs_3d.reshape(hidden_streams.shape)
+            if grad_hs_3d is not None
+            else None,
+            grad_fn,
+            grad_base,
+            grad_scale,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
 
 # Process-wide static scratch pool reused across all 42 MoE layers (1.12 GiB EP=8 / 2.25 GiB EP=4).
 _GLOBAL_FP8_SCRATCH_POOL = StaticFp8ScratchPool()
@@ -459,6 +669,7 @@ class Glm53TransformerLayer(TransformerLayer):
             torch.nn.init.ones_(self.hc_attn_scale)
             torch.nn.init.ones_(self.hc_ffn_scale)
 
+    @torch.compiler.disable
     def _mhc_pre(
         self,
         hidden_streams: Tensor,
@@ -466,31 +677,68 @@ class Glm53TransformerLayer(TransformerLayer):
         base: Tensor,
         scale: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        dtype = hidden_streams.dtype
-        hc = self.hc_mult
-        leading = hidden_streams.shape[:-2]
-        flat = hidden_streams.reshape(
-            *leading, hc * int(self.config.hidden_size)
-        ).float()
-        flat = flat * torch.rsqrt(
-            flat.square().mean(-1, keepdim=True) + self.hc_rms_norm_eps
+        hidden_size = int(self.config.hidden_size)
+        total_tokens = int(hidden_streams.numel()) // max(1, self.hc_mult * hidden_size)
+        if total_tokens <= _MHC_PRE_CHUNK_TOKENS:
+            return _mhc_pre_eager(
+                hidden_streams,
+                fn,
+                base,
+                scale,
+                hc_mult=self.hc_mult,
+                hidden_size=hidden_size,
+                hc_rms_norm_eps=self.hc_rms_norm_eps,
+                hc_eps=self.hc_eps,
+                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+        if not torch.is_grad_enabled():
+            leading = hidden_streams.shape[:-2]
+            hs_3d = hidden_streams.reshape(total_tokens, self.hc_mult, hidden_size)
+            post_out = hidden_streams.new_empty(
+                (total_tokens, self.hc_mult), dtype=torch.float32
+            )
+            comb_out = hidden_streams.new_empty(
+                (total_tokens, self.hc_mult, self.hc_mult), dtype=torch.float32
+            )
+            lin_out = hidden_streams.new_empty(
+                (total_tokens, hidden_size), dtype=hidden_streams.dtype
+            )
+            for start in range(0, total_tokens, _MHC_PRE_CHUNK_TOKENS):
+                end = min(start + _MHC_PRE_CHUNK_TOKENS, total_tokens)
+                post_c, comb_c, lin_c = _mhc_pre_eager(
+                    hs_3d[start:end],
+                    fn,
+                    base,
+                    scale,
+                    hc_mult=self.hc_mult,
+                    hidden_size=hidden_size,
+                    hc_rms_norm_eps=self.hc_rms_norm_eps,
+                    hc_eps=self.hc_eps,
+                    hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+                )
+                post_out[start:end] = post_c
+                comb_out[start:end] = comb_c
+                lin_out[start:end] = lin_c
+            return (
+                post_out.view(*leading, self.hc_mult),
+                comb_out.view(*leading, self.hc_mult, self.hc_mult),
+                lin_out.view(*leading, hidden_size),
+            )
+        return cast(
+            tuple[Tensor, Tensor, Tensor],
+            _MhcPreChunked.apply(
+                hidden_streams,
+                fn,
+                base,
+                scale,
+                self.hc_mult,
+                hidden_size,
+                self.hc_rms_norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                _MHC_PRE_CHUNK_TOKENS,
+            ),
         )
-        pre_w, post_w, comb_w = F.linear(flat, fn.float()).split(
-            [hc, hc, hc * hc], dim=-1
-        )
-        pre_b, post_b, comb_b = base.float().split([hc, hc, hc * hc])
-        pre_scale, post_scale, comb_scale = scale.float().unbind(0)
-
-        pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
-        post = 2.0 * torch.sigmoid(post_w * post_scale + post_b)
-        comb_logits = comb_w.view(*leading, hc, hc) * comb_scale + comb_b.view(hc, hc)
-        comb = torch.softmax(comb_logits, dim=-1) + self.hc_eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
-        for _ in range(self.hc_sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + self.hc_eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
-        layer_input = (pre.unsqueeze(-1) * hidden_streams).sum(dim=-2).to(dtype)
-        return post, comb, layer_input
 
     def forward(
         self,
@@ -510,6 +758,7 @@ class Glm53TransformerLayer(TransformerLayer):
         **_: Any,
     ):
         del context_mask
+        notify_glm53_mhc_layer_enter(self, hidden_states)
         if hidden_states.ndim == 3:
             hidden_states = Glm5NextHyperConnection.expand(hidden_states, self.hc_mult)
 

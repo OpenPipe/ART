@@ -1091,6 +1091,132 @@ def _mark_tp_param(param: nn.Parameter, *, partition_dim: int) -> None:
     setattr(param, "partition_stride", 1)
 
 
+_KDA_NORM_CHUNK_TOKENS = 4096
+
+
+def _kda_rms_norm_gated_eager(
+    hidden_states: Tensor,
+    gate: Tensor,
+    weight: Tensor,
+    eps: float,
+) -> Tensor:
+    dtype = hidden_states.dtype
+    x = hidden_states.float()
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    x = x * weight.float()
+    x = x * torch.sigmoid(gate.float())
+    return x.to(dtype)
+
+
+class _KdaRmsNormGatedChunked(torch.autograd.Function):
+    """Token-chunked gated RMSNorm avoiding multi-GiB FP32 autograd saves on long contexts."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_states: Tensor,
+        gate: Tensor,
+        weight: Tensor,
+        eps: float,
+        chunk_tokens: int,
+    ) -> Tensor:
+        orig_shape = hidden_states.shape
+        head_dim = int(orig_shape[-1])
+        num_heads = int(orig_shape[-2])
+        hs_3d = hidden_states.reshape(-1, num_heads, head_dim)
+        gate_3d = gate.reshape(-1, num_heads, head_dim)
+        total = int(hs_3d.shape[0])
+        out = torch.empty_like(hs_3d)
+        for start in range(0, total, chunk_tokens):
+            end = min(start + chunk_tokens, total)
+            out[start:end] = _kda_rms_norm_gated_eager(
+                hs_3d[start:end], gate_3d[start:end], weight, eps
+            )
+        ctx.save_for_backward(hidden_states, gate, weight)
+        ctx.eps = float(eps)
+        ctx.chunk_tokens = int(chunk_tokens)
+        return out.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Any, ...]:
+        (grad_out,) = cast(tuple[Tensor | None], grad_outputs)
+        hidden_states, gate, weight = ctx.saved_tensors
+        needs_hs, needs_gate, needs_w = ctx.needs_input_grad[:3]
+        orig_shape = hidden_states.shape
+        head_dim = int(orig_shape[-1])
+        num_heads = int(orig_shape[-2])
+        chunk_tokens = int(ctx.chunk_tokens)
+        eps = float(ctx.eps)
+
+        hs_3d = hidden_states.detach().reshape(-1, num_heads, head_dim)
+        gate_3d = gate.detach().reshape(-1, num_heads, head_dim)
+        total = int(hs_3d.shape[0])
+        grad_hs_3d = torch.empty_like(hs_3d) if needs_hs else None
+        grad_gate_3d = torch.empty_like(gate_3d) if needs_gate else None
+        grad_w = (
+            torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
+            if needs_w
+            else None
+        )
+
+        if grad_out is None or total == 0 or not (needs_hs or needs_gate or needs_w):
+            if grad_hs_3d is not None:
+                grad_hs_3d.zero_()
+            if grad_gate_3d is not None:
+                grad_gate_3d.zero_()
+            return (
+                grad_hs_3d.reshape(orig_shape) if grad_hs_3d is not None else None,
+                grad_gate_3d.reshape(orig_shape) if grad_gate_3d is not None else None,
+                grad_w,
+                None,
+                None,
+            )
+
+        go_3d = grad_out.reshape(total, num_heads, head_dim)
+        for start in range(0, total, chunk_tokens):
+            end = min(start + chunk_tokens, total)
+            hs_c = hs_3d[start:end].detach().requires_grad_(needs_hs)
+            gate_c = gate_3d[start:end].detach().requires_grad_(needs_gate)
+            w_c = weight.detach().requires_grad_(needs_w)
+            with torch.enable_grad():
+                out_c = _kda_rms_norm_gated_eager(hs_c, gate_c, w_c, eps)
+            inps: list[Tensor] = []
+            tags: list[str] = []
+            if needs_hs:
+                inps.append(hs_c)
+                tags.append("hs")
+            if needs_gate:
+                inps.append(gate_c)
+                tags.append("gate")
+            if needs_w:
+                inps.append(w_c)
+                tags.append("w")
+            grads = torch.autograd.grad(
+                out_c, inps, go_3d[start:end], allow_unused=True
+            )
+            for tag, g in zip(tags, grads, strict=True):
+                if tag == "hs" and grad_hs_3d is not None:
+                    if g is None:
+                        grad_hs_3d[start:end].zero_()
+                    else:
+                        grad_hs_3d[start:end].copy_(g)
+                elif tag == "gate" and grad_gate_3d is not None:
+                    if g is None:
+                        grad_gate_3d[start:end].zero_()
+                    else:
+                        grad_gate_3d[start:end].copy_(g)
+                elif tag == "w" and grad_w is not None and g is not None:
+                    grad_w.add_(g.float())
+
+        return (
+            grad_hs_3d.reshape(orig_shape) if grad_hs_3d is not None else None,
+            grad_gate_3d.reshape(orig_shape) if grad_gate_3d is not None else None,
+            grad_w.to(weight.dtype) if grad_w is not None else None,
+            None,
+            None,
+        )
+
+
 class Glm53KdaRmsNormGated(nn.Module):
     """Sigmoid-gated per-head RMSNorm matching `Glm5NextTextRMSNormGated` (`eps=1e-5`)."""
 
@@ -1101,12 +1227,34 @@ class Glm53KdaRmsNormGated(nn.Module):
         self.weight = nn.Parameter(torch.ones(self.head_dim))
 
     def forward(self, hidden_states: Tensor, gate: Tensor) -> Tensor:
-        dtype = hidden_states.dtype
-        x = hidden_states.float()
-        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
-        x = x * self.weight.float()
-        x = x * torch.sigmoid(gate.float())
-        return x.to(dtype)
+        if hidden_states.ndim < 3:
+            return _kda_rms_norm_gated_eager(hidden_states, gate, self.weight, self.eps)
+        num_heads = int(hidden_states.shape[-2])
+        head_dim = int(hidden_states.shape[-1])
+        total_tokens = int(hidden_states.numel()) // max(1, num_heads * head_dim)
+        if total_tokens <= _KDA_NORM_CHUNK_TOKENS:
+            return _kda_rms_norm_gated_eager(hidden_states, gate, self.weight, self.eps)
+        if not torch.is_grad_enabled():
+            orig_shape = hidden_states.shape
+            hs_3d = hidden_states.reshape(total_tokens, num_heads, head_dim)
+            gate_3d = gate.reshape(total_tokens, num_heads, head_dim)
+            out = torch.empty_like(hs_3d)
+            for start in range(0, total_tokens, _KDA_NORM_CHUNK_TOKENS):
+                end = min(start + _KDA_NORM_CHUNK_TOKENS, total_tokens)
+                out[start:end] = _kda_rms_norm_gated_eager(
+                    hs_3d[start:end], gate_3d[start:end], self.weight, self.eps
+                )
+            return out.reshape(orig_shape)
+        return cast(
+            Tensor,
+            _KdaRmsNormGatedChunked.apply(
+                hidden_states,
+                gate,
+                self.weight,
+                self.eps,
+                _KDA_NORM_CHUNK_TOKENS,
+            ),
+        )
 
 
 class _KdaTreeStateCache:
