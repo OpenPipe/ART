@@ -15,7 +15,7 @@ dependencies = [
     "litellm>=1.71.1,<=1.82.0",
     "mamba-ssm==2.3.2.post1",
     "megatron-bridge==0.7.1",
-    "megatron-core==0.17.0",
+    "megatron-core==0.20.1",
     "ml-dtypes>=0.5.0",
     "msgspec>=0.21.0",
     "nest-asyncio>=1.6.0",
@@ -81,7 +81,7 @@ required-version = ">=0.11.7"
 conflicts = [[{ extra = "cuda12" }, { extra = "cuda13" }]]
 override-dependencies = [
     "click==8.2.0",
-    "megatron-core==0.17.0",
+    "megatron-core==0.20.1",
     "numpy<2",
     "nvidia-cublas==13.2.2.2 ; sys_platform == 'linux'",
     "nvidia-resiliency-ext<0.5",
@@ -160,6 +160,7 @@ requires-dist = [
 ]
 
 [tool.uv.sources]
+megatron-core = { git = "https://github.com/NVIDIA/Megatron-LM.git", rev = "f95792aeb8f09d95effed777dfd6d0c5cc814783" }
 apex = { git = "https://github.com/NVIDIA/apex.git", rev = "25.09" }
 causal-conv1d = { git = "https://github.com/Dao-AILab/causal-conv1d.git", rev = "c8a268d69712776c7184083e6f158ae20a8961f9" }
 # The 1.1.0 PyPI sdist omits the native sources.

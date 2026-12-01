@@ -13,7 +13,7 @@ conflicts = [[
 [manifest]
 overrides = [
     { name = "click", specifier = "==8.2.0" },
-    { name = "megatron-core", specifier = "==0.17.0" },
+    { name = "megatron-core", git = "https://github.com/NVIDIA/Megatron-LM.git?rev=f95792aeb8f09d95effed777dfd6d0c5cc814783" },
     { name = "numpy", specifier = "<2" },
     { name = "nvidia-cublas", marker = "sys_platform == 'linux'", specifier = "==13.2.2.2" },
     { name = "nvidia-resiliency-ext", specifier = "<0.5" },
@@ -346,7 +346,7 @@ requires-dist = [
     { name = "litellm", specifier = ">=1.71.1,<=1.82.0" },
     { name = "mamba-ssm", git = "https://github.com/state-spaces/mamba.git?rev=e9594ce1c732d97440f0332fdc43170a2294dbfa" },
     { name = "megatron-bridge", specifier = "==0.7.1" },
-    { name = "megatron-core", specifier = "==0.17.0" },
+    { name = "megatron-core", git = "https://github.com/NVIDIA/Megatron-LM.git?rev=f95792aeb8f09d95effed777dfd6d0c5cc814783" },
     { name = "ml-dtypes", specifier = ">=0.5.0" },
     { name = "msgspec", specifier = ">=0.21.0" },
     { name = "nest-asyncio", specifier = ">=1.6.0" },
@@ -2172,19 +2172,14 @@ wheels = [
 
 [[package]]
 name = "megatron-core"
-version = "0.17.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.20.1+f95792aeb"
+source = { git = "https://github.com/NVIDIA/Megatron-LM.git?rev=f95792aeb8f09d95effed777dfd6d0c5cc814783#f95792aeb8f09d95effed777dfd6d0c5cc814783" }
 dependencies = [
     { name = "numpy" },
     { name = "packaging" },
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "extra == 'extra-20-art-megatron-runtime-cuda12'" },
     { name = "torch", version = "2.11.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-20-art-megatron-runtime-cuda13'" },
     { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-20-art-megatron-runtime-cuda12' and extra == 'extra-20-art-megatron-runtime-cuda13') or (extra != 'extra-20-art-megatron-runtime-cuda12' and extra != 'extra-20-art-megatron-runtime-cuda13')" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/89/f690c7d282200d6e36078f4bfbb9e6862102105c062fbf9b518c5b72df38/megatron_core-0.17.0.tar.gz", hash = "sha256:ff66c206ed164bc602ff00310388605fac41f284262176e17246a9e94163b205", size = 1385595, upload-time = "2026-04-16T20:22:32.079Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/f8/175724fe6ff44c350b59c169c94dd3748f082bdb1a42684c1a6e698d8223/megatron_core-0.17.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:326dab6f084e65995d87e7f93721c80639b78de1f8690a5f90566c53aef57a5b", size = 1717190, upload-time = "2026-04-16T20:22:24.36Z" },
-    { url = "https://files.pythonhosted.org/packages/4e/ad/1c15b4078ad9fc99ba347e112bdf5082d182473f729d906e0c99b8a1f5fb/megatron_core-0.17.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0cbacf043603f9dc2735310e1b1dcd5c076c02caab13849c2d2fe6a99cbea4f6", size = 1725087, upload-time = "2026-04-16T20:22:27.517Z" },
 ]
 
 [[package]]
