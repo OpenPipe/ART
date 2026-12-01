@@ -463,3 +463,59 @@ def test_split_digest_distinguishes_cp_and_caller_scope(caller_signature, monkey
         )
         != original
     )
+
+
+def test_routed_single_target_gets_bounded_caller_peak_scope(caller_rank):
+    from art.trainer_rank import _impl
+
+    routes = torch.zeros((128, 1, 1), dtype=torch.long)
+    req = ForwardInput(
+        input_tokens=torch.arange(128),
+        target_tokens=torch.arange(128),
+        routed_experts=routes,
+    )
+    sig = classify(caller_rank, [req])
+    assert isinstance(sig, m._ScopedMemorySignature)
+    assert sig.request_mix == ("target:single+routes",)
+    assert sig.bounded_caller_peak
+    assert not sig.bounded_forward_peak
+
+    # End-to-end production pricing check: under one-layer full recompute, a shared-prefix
+    # 8-rollout routed RL batch (logical=57,600, packed=7,500) prices by packed_tokens
+    # instead of extrapolating the 1.0x unshared observation to 57,600 logical tokens.
+    cp = sig.topology[2]
+    caller_rank._one_layer_recompute = lambda: True
+    caller_rank._gdn_segment_layer_bytes = lambda: 0
+    unscoped_routes = _impl._MemorySignature(
+        topology=sig.topology,
+        planner_coefficients=sig.planner_coefficients,
+        slot_group_count=1,
+        request_mix=("target:single+routes",),
+        grad_enabled=True,
+        grad_modes=(True,),
+        short_requests=False,
+    )
+    unscoped_unpacked = replace(unscoped_routes, request_mix=("target:single+hidden",))
+    observe(caller_rank, unscoped_routes, 7200, 35 * 2**30)
+    observe(caller_rank, unscoped_unpacked, 7200, 35 * 2**30)
+
+    routed_req_bytes = m._estimate_required_memory_bytes_from_values(
+        cast(Any, caller_rank),
+        packed_tokens=7500,
+        logical_tokens=57600,
+        output_bytes=0,
+        signature=unscoped_routes,
+        group_rows=((7500 // cp + 128, True),),
+    )
+    unpacked_req_bytes = m._estimate_required_memory_bytes_from_values(
+        cast(Any, caller_rank),
+        packed_tokens=7500,
+        logical_tokens=57600,
+        output_bytes=0,
+        signature=unscoped_unpacked,
+        group_rows=((7500 // cp + 128, True),),
+    )
+    # Packed-priced routed RL stays near the ~7.5K packed observation (~40-46 GiB),
+    # whereas unshared logical extrapolation blows up by ~8x (> 250 GiB).
+    assert routed_req_bytes < 55 * 2**30
+    assert unpacked_req_bytes > 200 * 2**30
