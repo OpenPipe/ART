@@ -11,6 +11,9 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -43,6 +46,7 @@ from typing import (
     overload,
 )
 import weakref
+import zlib
 
 import torch
 from torch.autograd.function import FunctionCtx
@@ -996,6 +1000,63 @@ class _CheckpointSlot:
     custom: dict[str, _CustomObject] = dataclass_field(default_factory=dict)
     custom_payload: "PreparedCustomPayload | None" = None
     snapshot: bool = False
+
+
+_KeySetDigest = tuple[int, bytes]
+
+
+@dataclass(frozen=True)
+class _GlobalAdapterKeysCache:
+    group: object
+    world_size: int
+    local_keys: frozenset[str]
+    local_digest: _KeySetDigest
+    global_keys: frozenset[str]
+    rank_digests: tuple[_KeySetDigest, ...]
+    rank_digests_tag: bytes
+
+
+def _key_set_digest(keys: AbstractSet[str]) -> _KeySetDigest:
+    encoded = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
+    return (len(keys), hashlib.sha256(encoded).digest())
+
+
+def _rank_digests_tag(rank_digests: Sequence[_KeySetDigest]) -> bytes:
+    hasher = hashlib.sha256()
+    for count, digest in rank_digests:
+        hasher.update(struct.pack("<Q", count))
+        hasher.update(digest)
+    return hasher.digest()[:16]
+
+
+def _compress_key_set(keys: AbstractSet[str]) -> bytes:
+    encoded = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
+    return zlib.compress(encoded, level=1)
+
+
+def _decompress_key_set(payload: bytes) -> list[str]:
+    return cast(list[str], json.loads(zlib.decompress(payload).decode("utf-8")))
+
+
+def _tensor_view_dedup_key(tensor: torch.Tensor) -> tuple[object, ...]:
+    if (
+        type(tensor) in (torch.Tensor, torch.nn.Parameter)
+        and tensor.layout == torch.strided
+        and not tensor.is_meta
+        and tensor.numel() > 0
+    ):
+        return (
+            "view",
+            tensor.device,
+            tensor.dtype,
+            tensor.data_ptr(),
+            tensor.shape,
+            tensor.stride(),
+            tensor.is_conj(),
+            tensor.is_neg(),
+            tensor.requires_grad,
+        )
+    return ("id", id(tensor))
 
 
 @dataclass(frozen=True)
@@ -2294,6 +2355,7 @@ class TrainerRank:
         self._checkpoint_process_group: dist.ProcessGroup | None = None
         self._checkpoint_finalize_process_group: dist.ProcessGroup | None = None
         self._checkpoint_group_lock = threading.Lock()
+        self._global_lora_adapter_keys_cache: _GlobalAdapterKeysCache | None = None
         self._checkpoint_snapshot_spill: _SnapshotSpill | None = None
         self._checkpoint_prepare_lock = threading.Lock()
         self._checkpoint_finalize_lock = threading.Lock()
@@ -3563,6 +3625,134 @@ class TrainerRank:
                     {f"slot_{index}": slot for index, (_ref, slot) in enumerate(slots)}
                 )
 
+    def _global_lora_adapter_keys(
+        self, templates: Mapping[str, torch.Tensor]
+    ) -> AbstractSet[str]:
+        if not (dist.is_available() and dist.is_initialized()):
+            return templates.keys()
+        group = self._checkpoint_group()
+        world_size = dist.get_world_size()
+        cache = getattr(self, "_global_lora_adapter_keys_cache", None)
+        if (
+            cache is not None
+            and cache.group is group
+            and cache.world_size == world_size
+            and templates.keys() == cache.local_keys
+        ):
+            return cache.global_keys
+
+        local_keys = frozenset(templates)
+        local_digest = _key_set_digest(local_keys)
+        gathered: list[object] = [None] * world_size
+        dist.all_gather_object(gathered, local_digest, group=group)
+        if any(isinstance(item, set) for item in gathered):
+            union: set[str] = set(local_keys)
+            for item in gathered:
+                if isinstance(item, set):
+                    union.update(cast(set[str], item))
+            return union
+
+        rank_digests = tuple(
+            cast(_KeySetDigest, item) for item in gathered if item is not None
+        )
+        if rank_digests and all(item == local_digest for item in rank_digests):
+            global_keys = local_keys
+        else:
+            compressed = _compress_key_set(local_keys)
+            gathered_blobs: list[bytes | None] = [None] * world_size
+            dist.all_gather_object(gathered_blobs, compressed, group=group)
+            union_keys: set[str] = set(local_keys)
+            seen_blobs: set[bytes] = {compressed}
+            for blob in gathered_blobs:
+                if blob is None or blob in seen_blobs:
+                    continue
+                seen_blobs.add(blob)
+                union_keys.update(_decompress_key_set(blob))
+            global_keys = frozenset(union_keys)
+
+        if len(rank_digests) == world_size:
+            self._global_lora_adapter_keys_cache = _GlobalAdapterKeysCache(
+                group=group,
+                world_size=world_size,
+                local_keys=local_keys,
+                local_digest=local_digest,
+                global_keys=global_keys,
+                rank_digests=rank_digests,
+                rank_digests_tag=_rank_digests_tag(rank_digests),
+            )
+        return global_keys
+
+    def _gather_distributed_key_union(
+        self,
+        local_keys: AbstractSet[str],
+        *,
+        group: dist.ProcessGroup | None,
+    ) -> frozenset[str]:
+        if not (dist.is_available() and dist.is_initialized()):
+            return (
+                cast(frozenset[str], local_keys)
+                if isinstance(local_keys, frozenset)
+                else frozenset(local_keys)
+            )
+        world_size = dist.get_world_size()
+        cache = getattr(self, "_global_lora_adapter_keys_cache", None)
+        cache_valid = (
+            cache is not None
+            and cache.group is group
+            and cache.world_size == world_size
+        )
+        if cache_valid and local_keys == cache.local_keys:
+            local_digest = cache.local_digest
+            cache_tag: bytes | None = cache.rank_digests_tag
+        else:
+            local_digest = _key_set_digest(local_keys)
+            cache_tag = None
+
+        summary = (local_digest[0], local_digest[1], cache_tag)
+        gathered: list[object] = [None] * world_size
+        dist.all_gather_object(gathered, summary, group=group)
+        if any(isinstance(item, set) for item in gathered):
+            union: set[str] = set(local_keys)
+            for item in gathered:
+                if isinstance(item, set):
+                    union.update(cast(set[str], item))
+            return frozenset(union)
+
+        summaries = [
+            cast(tuple[int, bytes, bytes | None], item)
+            for item in gathered
+            if item is not None
+        ]
+        rank_digests = tuple((count, digest) for count, digest, _tag in summaries)
+        first_tag = summaries[0][2] if summaries else None
+        if (
+            first_tag is not None
+            and len(summaries) == world_size
+            and all(tag == first_tag for _count, _digest, tag in summaries)
+            and cache_valid
+            and cache.rank_digests_tag == first_tag
+            and rank_digests == cache.rank_digests
+        ):
+            return cache.global_keys
+        if rank_digests and all(digest == local_digest for digest in rank_digests):
+            return (
+                cast(frozenset[str], local_keys)
+                if isinstance(local_keys, frozenset)
+                else frozenset(local_keys)
+            )
+
+        compressed = _compress_key_set(local_keys)
+        gathered_blobs: list[bytes | None] = [None] * world_size
+        dist.all_gather_object(gathered_blobs, compressed, group=group)
+        union_keys: set[str] = set(local_keys)
+        seen_blobs: set[bytes] = {compressed}
+        for blob in gathered_blobs:
+            if blob is None or blob in seen_blobs:
+                continue
+            seen_blobs.add(blob)
+            union_keys.update(_decompress_key_set(blob))
+        return frozenset(union_keys)
+
     def _prepare_adapter_model(
         self,
         name: str,
@@ -3571,13 +3761,9 @@ class TrainerRank:
         canonicalized: bool = False,
     ) -> dict[str, torch.Tensor]:
         templates = self._local_lora_adapter_templates()
-        keys = set(adapter_model)
-        expected = set(templates)
-        if dist.is_available() and dist.is_initialized():
-            gathered: list[set[str] | None] = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, expected, group=self._checkpoint_group())
-            expected = set().union(*(value for value in gathered if value is not None))
-        if unknown := sorted(keys - expected):
+        expected = self._global_lora_adapter_keys(templates)
+        if not (adapter_model.keys() <= expected):
+            unknown = sorted(adapter_model.keys() - expected)
             preview = ", ".join(repr(key) for key in unknown[:8])
             more = "" if len(unknown) <= 8 else f", ... +{len(unknown) - 8} more"
             raise ValueError(
@@ -3585,9 +3771,12 @@ class TrainerRank:
                 f"LoRA wrapper sites: {preview}{more}. Configure the Megatron "
                 "runtime with matching LoRA target modules before loading."
             )
-        local_state = {
-            key: tensor for key, tensor in adapter_model.items() if key in templates
-        }
+        if adapter_model.keys() <= templates.keys():
+            local_state = dict(adapter_model)
+        else:
+            local_state = {
+                key: tensor for key, tensor in adapter_model.items() if key in templates
+            }
         adapter_model = (
             local_state
             if canonicalized
@@ -3595,26 +3784,44 @@ class TrainerRank:
                 local_state, self.runtime.model
             )
         )
-        if set(adapter_model) != set(local_state):
+        if (
+            adapter_model is not local_state
+            and adapter_model.keys() != local_state.keys()
+        ):
             raise TrainerRankSlotStateError(
                 "Model-specific LoRA canonicalization changed the adapter key set "
                 f"for checkpoint {name!r}."
             )
-        return {
-            key: tensor.to(
-                device=templates[key].device,
-                dtype=templates[key].dtype,
-                non_blocking=True,
-            )
-            for key, tensor in adapter_model.items()
-        }
+        converted: dict[
+            tuple[tuple[object, ...], torch.device, torch.dtype], torch.Tensor
+        ] = {}
+        prepared: dict[str, torch.Tensor] = {}
+        for key, tensor in adapter_model.items():
+            template = templates[key]
+            target_device = template.device
+            target_dtype = template.dtype
+            if tensor.device == target_device and tensor.dtype == target_dtype:
+                prepared[key] = tensor
+                continue
+            dedup_key = (_tensor_view_dedup_key(tensor), target_device, target_dtype)
+            moved = converted.get(dedup_key)
+            if moved is None:
+                moved = tensor.to(
+                    device=target_device,
+                    dtype=target_dtype,
+                    non_blocking=True,
+                )
+                converted[dedup_key] = moved
+            prepared[key] = moved
+        return prepared
 
     def _local_lora_adapter_templates(self) -> dict[str, torch.Tensor]:
         templates: dict[str, torch.Tensor] = {}
         for chunk in self.runtime.model:
             for module in chunk.modules():
+                expected_tuple = getattr(module, "_expected_weight_keys_tuple", None)
                 expected_weight_keys = getattr(module, "_expected_weight_keys", None)
-                if not callable(expected_weight_keys):
+                if not callable(expected_tuple) and not callable(expected_weight_keys):
                     continue
                 for suffix, parameter_name in (
                     ("lora_A", "A_T"),
@@ -3623,21 +3830,38 @@ class TrainerRank:
                     parameter = getattr(module, parameter_name, None)
                     if not isinstance(parameter, torch.Tensor):
                         continue
-                    templates.update(
-                        (str(key), parameter) for key in expected_weight_keys(suffix)
-                    )
+                    if callable(expected_tuple):
+                        templates.update(
+                            dict.fromkeys(expected_tuple(suffix), parameter)
+                        )
+                    else:
+                        assert callable(expected_weight_keys)
+                        templates.update(
+                            (str(key), parameter)
+                            for key in expected_weight_keys(suffix)
+                        )
         return templates
 
     def _local_parameter_key_groups(self, name: str) -> tuple[tuple[str, ...], ...]:
         ref = self._slot_ref(name)
-        return tuple(
-            tuple(str(key) for key in expected(str(suffix).removesuffix(".weight")))
-            for chunk in self.runtime.model
-            for module in chunk.modules()
-            if (lora_params := getattr(module, "_lora_params", None)) is not None
-            if (expected := getattr(module, "_expected_weight_keys", None)) is not None
-            for suffix, _param in lora_params(ref)
-        )
+        groups: list[tuple[str, ...]] = []
+        for chunk in self.runtime.model:
+            for module in chunk.modules():
+                lora_params = getattr(module, "_lora_params", None)
+                if lora_params is None:
+                    continue
+                expected_tuple = getattr(module, "_expected_weight_keys_tuple", None)
+                expected = getattr(module, "_expected_weight_keys", None)
+                if not callable(expected_tuple) and not callable(expected):
+                    continue
+                for suffix, _param in lora_params(ref):
+                    clean_suffix = str(suffix).removesuffix(".weight")
+                    if callable(expected_tuple):
+                        groups.append(expected_tuple(clean_suffix))
+                    else:
+                        assert callable(expected)
+                        groups.append(tuple(str(key) for key in expected(clean_suffix)))
+        return tuple(groups)
 
     @staticmethod
     def _slot_ref(name: str | None) -> "LoRASlotRef":

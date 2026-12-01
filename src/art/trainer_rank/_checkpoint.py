@@ -2249,7 +2249,10 @@ def _load_checkpoint(
         "localize checkpoint adapter",
         group,
     )
-    expected = {key for keys in _gather(tuple(prepared_adapter), group) for key in keys}
+    expected = trainer._gather_distributed_key_union(
+        prepared_adapter.keys(),
+        group=group,
+    )
     if source.manifest is not None and expected != set(source.keys):
         raise trainer._slot_state_error(
             "Checkpoint tensor coverage differs from runtime"
