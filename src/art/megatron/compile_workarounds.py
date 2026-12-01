@@ -94,13 +94,13 @@ def _install_moe_postprocess_workaround(moe_layer: Any) -> None:
 
 
 def _install_gemma4_moe_postprocess_workaround() -> None:
-    from megatron.bridge.models.gemma import gemma4_provider
+    from megatron.bridge.models.gemma import modeling_gemma4
 
     # Gemma4 overrides MoELayer.postprocess to normalize routed and shared
     # expert outputs. That override sees dynamic routed-token counts, so it
     # needs the same small eager boundary as the base MoE postprocess.
-    gemma4_provider.Gemma4MoELayer.postprocess = _disable(
-        gemma4_provider.Gemma4MoELayer.postprocess
+    modeling_gemma4.Gemma4MoELayer.postprocess = _disable(
+        modeling_gemma4.Gemma4MoELayer.postprocess
     )
 
 

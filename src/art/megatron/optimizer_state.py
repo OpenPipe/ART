@@ -64,6 +64,10 @@ _CHECKPOINT_RUNTIME_IDS = {
         "75ef9d152c7476c72366cbcd1418bbeccaeec0815f1aa1ff65c6895e42c39a72",
         ("09b931c931c6576bbc8f66c3456bde0e498b9d48838dba7e68b4e0a2216bc4b9",),
     ): "87690c48af0acb94b8b34d2bb0516931a7168a6ab3839f4193cd35cdf6b41f27",
+    (  # google/gemma-4-31B-it
+        "05e5ea519640b449ec7258793b0bdbc4303fbb12e3d493c74cf9b3abd74c47d3",
+        ("29df1a93013fdda7e8ea88fd639b3d1b26988d443dfdff75ce21902f9454aec8",),
+    ): "294a94b7e755988dfb32638592b635ec61f143c29bf9d6e7102d2fa1792a3a34",
 }
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
