@@ -1079,9 +1079,26 @@ class _PreparedPackedForward:
     context_parallel_group: dist.ProcessGroup | None = None
     token_uids: torch.Tensor | None = None
     vision_scatter: _PreparedVisionScatter | None = None
+    global_positions_by_item: tuple[torch.Tensor, ...] | None = None
+    packed_token_count: int = 0
 
 
 type _RowMatch = tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class _DeduplicatedTargets:
+    """Deduplicated valid ``(row, label)`` targets across items sharing packed rows."""
+
+    row_offsets: torch.Tensor
+    labels: torch.Tensor
+    chunk_bounds: tuple[int, ...]
+    rows_ascending: tuple[bool, ...]
+    table_size: int
+    has_ignored: bool
+    item_indices: torch.Tensor
+    item_slices: tuple[tuple[int, tuple[int, ...], int, int, bool], ...]
+    local_to_global: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -4787,24 +4804,45 @@ class TrainerRank:
         hidden_by_row = self._gather_sequence_parallel_hidden(
             self._decoder_hidden(prepared)
         )
-        outputs = self._project_head(items, prepared, hidden_by_row)
         group = prepared.context_parallel_group
         if group is None:
-            return outputs
-        tensors = [
-            tensor
-            for output in outputs
+            return self._project_head(items, prepared, hidden_by_row)
+
+        global_positions_by_item = getattr(prepared, "global_positions_by_item", None)
+        token_uids = getattr(prepared, "token_uids", None)
+        packed_token_count = int(getattr(prepared, "packed_token_count", 0))
+        cp_target_sink: list[tuple[torch.Tensor, _DeduplicatedTargets]] | None = None
+        if (
+            global_positions_by_item is not None
+            and token_uids is not None
+            and packed_token_count > 0
+            and _has_shared_labelled_positions(
+                global_positions_by_item, items, packed_token_count
+            )
+        ):
+            cp_target_sink = []
+            self._cp_target_bundle_sink = cp_target_sink
+        try:
+            outputs = self._project_head(items, prepared, hidden_by_row)
+        finally:
+            self._cp_target_bundle_sink = None
+
+        cp_target_bundle = cp_target_sink[0] if cp_target_sink else None
+        tensors: list[torch.Tensor] = []
+        if cp_target_bundle is not None:
+            tensors.append(cp_target_bundle[0])
+        for output in outputs:
             for tensor in (
                 output.target_logprobs,
                 output.logits,
                 output.hidden_states,
                 None if output.top_k is None else output.top_k.logprobs,
                 None if output.top_k is None else output.top_k.tokens,
-            )
-            if tensor is not None
-        ]
+            ):
+                if tensor is not None:
+                    tensors.append(tensor)
         grad_flags = [False for _ in tensors]
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and tensors:
             flags = torch.tensor(
                 [
                     tensor.is_floating_point()
@@ -4818,7 +4856,52 @@ class TrainerRank:
             grad_flags = flags.tolist()
         needs_grad = iter(grad_flags)
 
-        def gather(tensor: torch.Tensor | None) -> torch.Tensor | None:
+        gathered_target_logprobs: list[torch.Tensor | None] | None = None
+        if cp_target_bundle is not None:
+            local_unique_logprobs, dedup = cp_target_bundle
+            assert dedup.local_to_global is not None
+            if next(needs_grad) and not local_unique_logprobs.requires_grad:
+                # Empty shards must still enter decoder backward collectives.
+                # A frozen decoder with a trainable head only needs a leaf.
+                local_unique_logprobs = (
+                    local_unique_logprobs + hidden_by_row.reshape(-1)[:1].sum() * 0.0
+                )
+                local_unique_logprobs.requires_grad_(True)
+            global_unique_logprobs = cast(
+                torch.Tensor,
+                _GatherContextParallelRows.apply(
+                    local_unique_logprobs,
+                    dedup.local_to_global,
+                    dedup.table_size,
+                    group,
+                ),
+            )
+            gathered_target_logprobs = [None for _ in items]
+            _scatter_deduplicated_logprobs(
+                global_unique_logprobs,
+                dedup,
+                gathered_target_logprobs,
+                device=hidden_by_row.device,
+            )
+            gathered_target_logprobs, _ = _anchor_disconnected_outputs(
+                gathered_target_logprobs,
+                [],
+                hidden_by_row,
+            )
+            if not any(
+                output.logits is not None
+                or output.hidden_states is not None
+                or output.top_k is not None
+                for output in outputs
+            ):
+                return [
+                    replace(output, target_logprobs=gathered_target_logprobs[index])
+                    for index, output in enumerate(outputs)
+                ]
+
+        def gather(
+            tensor: torch.Tensor | None, positions: torch.Tensor, length: int
+        ) -> torch.Tensor | None:
             if tensor is None:
                 return None
             if next(needs_grad) and not tensor.requires_grad:
@@ -4831,17 +4914,39 @@ class TrainerRank:
         for index, (item, output, source_positions) in enumerate(
             zip(items, outputs, prepared.source_positions_by_item, strict=True)
         ):
+            if (
+                output.target_logprobs is None
+                and output.logits is None
+                and output.hidden_states is None
+                and output.top_k is None
+            ):
+                if gathered_target_logprobs is not None:
+                    outputs[index] = replace(
+                        output,
+                        target_logprobs=gathered_target_logprobs[index],
+                    )
+                continue
             positions = source_positions.to(device=hidden_by_row.device)
             length = int(item.input_ids.numel())
             outputs[index] = replace(
                 output,
-                target_logprobs=gather(output.target_logprobs),
-                logits=gather(output.logits),
-                hidden_states=gather(output.hidden_states),
+                target_logprobs=(
+                    gathered_target_logprobs[index]
+                    if gathered_target_logprobs is not None
+                    else gather(output.target_logprobs, positions, length)
+                ),
+                logits=gather(output.logits, positions, length),
+                hidden_states=gather(output.hidden_states, positions, length),
                 top_k=(
                     TopK(
-                        cast(torch.Tensor, gather(output.top_k.logprobs)),
-                        cast(torch.Tensor, gather(output.top_k.tokens)),
+                        cast(
+                            torch.Tensor,
+                            gather(output.top_k.logprobs, positions, length),
+                        ),
+                        cast(
+                            torch.Tensor,
+                            gather(output.top_k.tokens, positions, length),
+                        ),
                     )
                     if output.top_k is not None
                     else None
@@ -4944,9 +5049,174 @@ class TrainerRank:
             else None
         )
         device = hidden_by_row.device
-        target_logprobs = [None for _ in items]
+        target_logprobs: list[torch.Tensor | None] = [None for _ in items]
         logits: list[torch.Tensor | None] = [None for _ in items]
         top_k: list[TopK | None] = [None for _ in items]
+
+        cp_sink = getattr(self, "_cp_target_bundle_sink", None)
+        dedup_result: tuple[torch.Tensor, _DeduplicatedTargets] | None = None
+        if cp_sink is not None:
+            global_positions_by_item = cast(
+                Sequence[torch.Tensor],
+                getattr(prepared, "global_positions_by_item"),
+            )
+            token_uids = cast(torch.Tensor, getattr(prepared, "token_uids"))
+            packed_token_count = int(getattr(prepared, "packed_token_count"))
+            extra_local = [
+                prepared.positions_by_item[index].to(device=device)
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            extra_global = [
+                global_positions_by_item[index]
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            dedup_result = _build_deduplicated_targets(
+                positions_by_item=global_positions_by_item,
+                labels_by_item=[item.labels for item in items],
+                device=device,
+                extra_local_positions=extra_local,
+                local_token_uids=token_uids,
+                packed_token_count=packed_token_count,
+                extra_global_positions=extra_global,
+            )
+        elif _has_shared_labelled_positions(
+            prepared.positions_by_item,
+            items,
+            int(getattr(prepared, "packed_token_count", 0)),
+        ):
+            local_labels = [
+                _select_item_labels(item.labels, source_positions)
+                if item.labels is not None
+                else None
+                for item, source_positions in zip(
+                    items, prepared.source_positions_by_item, strict=True
+                )
+            ]
+            extra_local = [
+                prepared.positions_by_item[index].to(device=device)
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            dedup_result = _build_deduplicated_targets(
+                positions_by_item=prepared.positions_by_item,
+                labels_by_item=local_labels,
+                device=device,
+                extra_local_positions=extra_local,
+            )
+
+        if dedup_result is not None:
+            row_tensor, dedup = dedup_result
+            any_logits = False
+            any_topk = False
+            for index, (item, positions_cpu) in enumerate(
+                zip(items, prepared.positions_by_item, strict=True)
+            ):
+                if item.request.logits:
+                    any_logits = True
+                    logits[index] = torch.empty(
+                        (int(positions_cpu.numel()), _padded_vocab_size(model)),
+                        device=device,
+                        dtype=hidden_by_row.dtype,
+                    )
+                if item.request.top_k is not None:
+                    any_topk = True
+                    shape = (int(positions_cpu.numel()), item.request.top_k)
+                    top_k[index] = TopK(
+                        logprobs=torch.empty(shape, device=device, dtype=torch.float32),
+                        tokens=torch.empty(shape, device=device, dtype=torch.long),
+                    )
+            local_unique_logprobs = torch.empty(0, device=device, dtype=torch.float32)
+            if int(row_tensor.numel()):
+                num_chunks = (
+                    int(row_tensor.numel()) + _HEAD_CHUNK_TOKENS - 1
+                ) // _HEAD_CHUNK_TOKENS
+                if any_logits or any_topk:
+                    rows_cpu = row_tensor.detach().cpu()
+                    cpu_matches_opt: tuple[_RowMatch | None, ...] = tuple(
+                        _row_match(
+                            positions.cpu(),
+                            rows_cpu,
+                            chunk_tokens=_HEAD_CHUNK_TOKENS,
+                        )
+                        if item.request.logits or item.request.top_k is not None
+                        else None
+                        for item, positions in zip(
+                            items, prepared.positions_by_item, strict=True
+                        )
+                    )
+                    local_row_matches_opt: tuple[_RowMatch | None, ...] = tuple(
+                        (match[0].to(device), match[1].to(device), match[2])
+                        if match is not None
+                        else None
+                        for match in cpu_matches_opt
+                    )
+                    logit_rows_cpu = torch.cat(
+                        tuple(
+                            match[1]
+                            for item, match in zip(items, cpu_matches_opt, strict=True)
+                            if item.request.logits and match is not None
+                        )
+                        or (torch.empty(0, dtype=torch.long),)
+                    ).unique(sorted=True)
+                    logit_rows = logit_rows_cpu.to(device)
+                    logit_bounds = _chunk_boundaries(
+                        logit_rows_cpu,
+                        end=int(row_tensor.numel()),
+                        chunk_tokens=_HEAD_CHUNK_TOKENS,
+                    )
+                else:
+                    local_row_matches_opt = (None,) * len(items)
+                    logit_rows = torch.empty(0, dtype=torch.long, device=device)
+                    logit_bounds = (0,) * (num_chunks + 1)
+                projected_unique = self._project_vocab_parallel(
+                    items,
+                    hidden_by_row,
+                    row_tensor,
+                    row_matches=local_row_matches_opt,
+                    distinct_rows=(),
+                    logit_rows=logit_rows,
+                    logit_bounds=logit_bounds,
+                    output_weight=output_weight,
+                    target_logprobs=target_logprobs,
+                    top_k=top_k,
+                    logits=logits,
+                    label_rows=[None for _ in items],
+                    dedup_targets=dedup,
+                )
+                if projected_unique is not None:
+                    local_unique_logprobs = projected_unique
+            if cp_sink is not None:
+                cp_sink.append((local_unique_logprobs, dedup))
+            else:
+                _scatter_deduplicated_logprobs(
+                    local_unique_logprobs,
+                    dedup,
+                    target_logprobs,
+                    device=device,
+                )
+            target_logprobs, top_k = _anchor_disconnected_outputs(
+                target_logprobs,
+                top_k,
+                hidden_by_row,
+            )
+            return [
+                ForwardOutput(
+                    target_logprobs=target_logprobs[index],
+                    top_k=top_k[index],
+                    logits=logits[index],
+                    hidden_states=(
+                        _select_positions(hidden_by_row, positions)
+                        if item.request.hidden_states
+                        else None
+                    ),
+                )
+                for index, (item, positions) in enumerate(
+                    zip(items, prepared.positions_by_item, strict=True)
+                )
+            ]
+
         label_rows: list[torch.Tensor | None] = [None for _ in items]
         projected_rows: list[torch.Tensor] = []
 
@@ -5063,7 +5333,7 @@ class TrainerRank:
         hidden_by_row: torch.Tensor,
         rows: torch.Tensor,
         *,
-        row_matches: Sequence[_RowMatch],
+        row_matches: Sequence[_RowMatch | None],
         distinct_rows: Sequence[bool],
         logit_rows: torch.Tensor,
         logit_bounds: tuple[int, ...],
@@ -5072,46 +5342,76 @@ class TrainerRank:
         top_k: list[TopK | None],
         logits: list[torch.Tensor | None],
         label_rows: list[torch.Tensor | None],
-    ) -> None:
-        from torch.utils.checkpoint import checkpoint
-
+        dedup_targets: _DeduplicatedTargets | None = None,
+    ) -> torch.Tensor | None:
         model = _language_model(self.runtime.model[0])
         max_top_k = max((int(item.request.top_k or 0) for item in items), default=0)
         need_log_z = any(
             item.labels is not None or item.request.top_k is not None for item in items
         )
+        unique_logprob_chunks: list[torch.Tensor] = []
+        extra_item_indices = (
+            tuple(
+                index
+                for index, item in enumerate(items)
+                if logits[index] is not None or item.request.top_k is not None
+            )
+            if dedup_targets is not None
+            else ()
+        )
         for chunk_index, start in enumerate(
             range(0, int(rows.numel()), _HEAD_CHUNK_TOKENS)
         ):
             chunk_rows = rows[start : start + _HEAD_CHUNK_TOKENS]
-            selections = []
-            for offsets, row_offsets, bounds in row_matches:
-                begin, finish = bounds[chunk_index : chunk_index + 2]
-                selections.append(
-                    (offsets[begin:finish], row_offsets[begin:finish] - start)
+            chunk_u_rows: torch.Tensor | None = None
+            selections: list[tuple[torch.Tensor, torch.Tensor]] = []
+            chunk_labels: list[torch.Tensor | None] = []
+            if dedup_targets is not None:
+                u_start, u_end = dedup_targets.chunk_bounds[
+                    chunk_index : chunk_index + 2
+                ]
+                if u_end > u_start:
+                    chunk_u_rows = dedup_targets.row_offsets[u_start:u_end] - start
+                    chunk_targets: tuple[torch.Tensor, torch.Tensor] | None = (
+                        chunk_u_rows,
+                        dedup_targets.labels[u_start:u_end],
+                    )
+                else:
+                    chunk_targets = None
+                rows_ascending = dedup_targets.rows_ascending[chunk_index]
+            else:
+                for match in row_matches:
+                    assert match is not None
+                    offsets, row_offsets, bounds = match
+                    begin, finish = bounds[chunk_index : chunk_index + 2]
+                    selections.append(
+                        (offsets[begin:finish], row_offsets[begin:finish] - start)
+                    )
+                chunk_labels = [
+                    labels.index_select(0, offsets)
+                    if labels is not None
+                    and item_logprobs is not None
+                    and int(offsets.numel())
+                    else None
+                    for (offsets, _), labels, item_logprobs in zip(
+                        selections, label_rows, target_logprobs, strict=True
+                    )
+                ]
+                labelled = [
+                    (labels, distinct)
+                    for labels, distinct in zip(
+                        chunk_labels, distinct_rows, strict=True
+                    )
+                    if labels is not None
+                ]
+                # One item's single labels on distinct rows: the targets' rows
+                # ascend, which the kernels' backward groups without sorting.
+                rows_ascending = (
+                    len(labelled) == 1
+                    and labelled[0][1]
+                    and int(labelled[0][0].numel()) == int(labelled[0][0].shape[0])
                 )
-            chunk_labels = [
-                labels.index_select(0, offsets)
-                if labels is not None
-                and item_logprobs is not None
-                and int(offsets.numel())
-                else None
-                for (offsets, _), labels, item_logprobs in zip(
-                    selections, label_rows, target_logprobs, strict=True
-                )
-            ]
-            labelled = [
-                (labels, distinct)
-                for labels, distinct in zip(chunk_labels, distinct_rows, strict=True)
-                if labels is not None
-            ]
-            # One item's single labels on distinct rows: the targets' rows
-            # ascend, which the kernels' backward groups without sorting.
-            rows_ascending = (
-                len(labelled) == 1
-                and labelled[0][1]
-                and int(labelled[0][0].numel()) == int(labelled[0][0].shape[0])
-            )
+                chunk_targets = _chunk_targets(selections, chunk_labels)
             # Recompute vocabulary-sized intermediates one chunk at a time in
             # backward; chunking alone otherwise retains every chunk's logits.
             local_logits, log_z, local_topk, target_logits = (
@@ -5121,12 +5421,23 @@ class TrainerRank:
                     output_weight=output_weight,
                     need_log_z=need_log_z,
                     max_top_k=max_top_k,
-                    targets=_chunk_targets(selections, chunk_labels),
+                    targets=chunk_targets,
                     rows_ascending=rows_ascending,
                 )
             )
             if target_logits is not None:
                 target_logits = _all_reduce_tensor_parallel_sum(target_logits)
+            if dedup_targets is not None and chunk_u_rows is not None:
+                if log_z is None or target_logits is None:
+                    raise RuntimeError("target logprobs require logsumexp")
+                if rows_ascending and int(chunk_u_rows.numel()) == int(
+                    chunk_rows.numel()
+                ):
+                    selected_log_z = log_z
+                else:
+                    selected_log_z = log_z.index_select(0, chunk_u_rows)
+                unique_logprob_chunks.append(target_logits - selected_log_z)
+                del selected_log_z
             target_start = 0
             logit_start, logit_end = logit_bounds[chunk_index : chunk_index + 2]
             logit_chunk_offsets = logit_rows[logit_start:logit_end] - start
@@ -5139,8 +5450,20 @@ class TrainerRank:
                     seq_len=int(logit_chunk_offsets.numel()),
                 ).squeeze(0)
 
-            for index, item in enumerate(items):
-                offsets, chunk_offsets = selections[index]
+            iter_indices: Iterable[int] = (
+                extra_item_indices if dedup_targets is not None else range(len(items))
+            )
+            for index in iter_indices:
+                item = items[index]
+                if dedup_targets is not None:
+                    match = row_matches[index]
+                    assert match is not None
+                    offsets_all, row_offsets_all, bounds = match
+                    begin, finish = bounds[chunk_index : chunk_index + 2]
+                    offsets = offsets_all[begin:finish]
+                    chunk_offsets = row_offsets_all[begin:finish] - start
+                else:
+                    offsets, chunk_offsets = selections[index]
                 if int(offsets.numel()) == 0:
                     continue
                 item_logits = logits[index]
@@ -5151,18 +5474,19 @@ class TrainerRank:
                         0,
                         torch.searchsorted(logit_chunk_offsets, chunk_offsets),
                     )
-                labels = chunk_labels[index]
-                item_logprobs = target_logprobs[index]
-                if item_logprobs is not None and labels is not None:
-                    if log_z is None or target_logits is None:
-                        raise RuntimeError("target logprobs require logsumexp")
-                    target_end = target_start + int(labels.numel())
-                    item_logprobs[offsets] = _target_logprobs(
-                        target_logits[target_start:target_end],
-                        labels,
-                        log_z.index_select(0, chunk_offsets),
-                    )
-                    target_start = target_end
+                if dedup_targets is None:
+                    labels = chunk_labels[index]
+                    item_logprobs = target_logprobs[index]
+                    if item_logprobs is not None and labels is not None:
+                        if log_z is None or target_logits is None:
+                            raise RuntimeError("target logprobs require logsumexp")
+                        target_end = target_start + int(labels.numel())
+                        item_logprobs[offsets] = _target_logprobs(
+                            target_logits[target_start:target_end],
+                            labels,
+                            log_z.index_select(0, chunk_offsets),
+                        )
+                        target_start = target_end
                 k = item.request.top_k
                 if k is not None:
                     if log_z is None or local_topk is None:
@@ -5187,6 +5511,14 @@ class TrainerRank:
                     del selected_log_z, values
             # Do not retain prior chunk buffers while the next stats RHS runs.
             del local_logits, chunk_logits, log_z, local_topk, target_logits
+
+        if dedup_targets is None:
+            return None
+        if not unique_logprob_chunks:
+            return torch.empty(0, device=hidden_by_row.device, dtype=torch.float32)
+        if len(unique_logprob_chunks) == 1:
+            return unique_logprob_chunks[0]
+        return torch.cat(unique_logprob_chunks, dim=0)
 
     def _checkpointed_head_stats(
         self,
@@ -5564,6 +5896,8 @@ class TrainerRank:
                 for positions in batch.positions_by_sequence
             ),
             vision_scatter=vision_scatter,
+            global_positions_by_item=batch.positions_by_sequence,
+            packed_token_count=int(batch.tokens.shape[1]),
         )
 
     def _configure_hybridep(
@@ -5804,6 +6138,8 @@ class TrainerRank:
             source_positions_by_item=tuple(pair[1] for pair in local_position_pairs),
             context_parallel_group=ps.get_context_parallel_group(),
             vision_scatter=vision_scatter,
+            global_positions_by_item=batch.positions_by_sequence,
+            packed_token_count=int(batch.tokens.shape[1]),
         )
 
     def _topology(self) -> "ParallelTopology":
@@ -6678,6 +7014,344 @@ def _validate_custom_optimizer_state(
             f"expected FP32 tensors with shape {expected_shape} and a nonnegative "
             f"finite step (invalid={invalid}, step={state.step})."
         )
+
+
+def _has_shared_labelled_positions(
+    positions_by_item: Sequence[torch.Tensor],
+    items: Sequence[_ForwardItem],
+    packed_token_count: int = 0,
+) -> bool:
+    """True iff labelled items share any packed row (or repeat a row).
+
+    Zero-overhead O(B log B) interval check on CPU in the disjoint ``R = 1.0x``
+    case, with no GPU synchronization.
+    """
+    labelled_pos = [
+        positions
+        for item, positions in zip(items, positions_by_item, strict=True)
+        if item.labels is not None and int(positions.numel()) > 0
+    ]
+    if len(labelled_pos) <= 1:
+        return False
+    total = sum(int(pos.numel()) for pos in labelled_pos)
+    if packed_token_count > 0 and total > packed_token_count:
+        return True
+    if all(pos.device.type == "cpu" for pos in labelled_pos):
+        seen_first: set[int] = set()
+        intervals: list[tuple[int, int]] = []
+        all_monotonic = True
+        for pos in labelled_pos:
+            first = int(pos[0])
+            if first in seen_first:
+                return True
+            seen_first.add(first)
+            last = int(pos[-1])
+            length = int(pos.numel())
+            if length > 1:
+                if (
+                    last - first + 1 == length and bool((pos[1:] == pos[:-1] + 1).all())
+                ) or bool((pos[1:] > pos[:-1]).all()):
+                    intervals.append((first, last))
+                else:
+                    all_monotonic = False
+                    break
+            else:
+                intervals.append((first, last))
+        if all_monotonic:
+            intervals.sort()
+            if all(
+                intervals[index][0] > intervals[index - 1][1]
+                for index in range(1, len(intervals))
+            ):
+                return False
+        joined = torch.cat(labelled_pos)
+        return int(joined.unique().numel()) < int(joined.numel())
+    device = labelled_pos[0].device
+    joined = torch.cat([pos.to(device=device) for pos in labelled_pos])
+    return int(joined.unique().numel()) < int(joined.numel())
+
+
+def _select_item_labels(
+    labels: torch.Tensor,
+    source_positions: torch.Tensor,
+) -> torch.Tensor:
+    length = int(source_positions.numel())
+    if length == 0:
+        return labels[:0]
+    if (
+        length == int(labels.shape[0])
+        and source_positions.device.type == "cpu"
+        and int(source_positions[0]) == 0
+        and int(source_positions[-1]) == length - 1
+        and (
+            length == 1
+            or bool((source_positions[1:] == source_positions[:-1] + 1).all())
+        )
+    ):
+        return labels
+    return labels.index_select(0, source_positions.to(device=labels.device))
+
+
+def _cat_to_device(
+    tensors: Sequence[torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    if not tensors:
+        return torch.empty(0, dtype=torch.long, device=device)
+    if len(tensors) == 1:
+        return tensors[0].to(device=device, dtype=torch.long)
+    first_device = tensors[0].device
+    if all(tensor.device == first_device for tensor in tensors):
+        return torch.cat(list(tensors)).to(device=device, dtype=torch.long)
+    return torch.cat([tensor.to(device=device, dtype=torch.long) for tensor in tensors])
+
+
+def _build_deduplicated_targets(
+    *,
+    positions_by_item: Sequence[torch.Tensor],
+    labels_by_item: Sequence[torch.Tensor | None],
+    device: torch.device,
+    extra_local_positions: Sequence[torch.Tensor],
+    local_token_uids: torch.Tensor | None = None,
+    packed_token_count: int = 0,
+    extra_global_positions: Sequence[torch.Tensor] = (),
+) -> tuple[torch.Tensor, _DeduplicatedTargets] | None:
+    """Deduplicate identical ``(packed_row, label)`` pairs across all labelled items.
+
+    When ``local_token_uids`` is provided (CP > 1), deduplication runs in global
+    packed coordinates so all CP ranks share one deterministic target table,
+    allowing a single fused CP ``all_reduce`` over unique targets.
+    """
+    pos_parts: list[torch.Tensor] = []
+    label_parts: list[torch.Tensor] = []
+    item_meta: list[tuple[int, tuple[int, ...], int, int]] = []
+    cursor = 0
+    for index, (positions, labels) in enumerate(
+        zip(positions_by_item, labels_by_item, strict=True)
+    ):
+        if labels is None:
+            continue
+        shape = tuple(labels.shape)
+        numel = int(labels.numel())
+        rows_n = int(labels.shape[0])
+        item_meta.append((index, shape, cursor, cursor + numel))
+        cursor += numel
+        if numel == 0:
+            continue
+        cols = numel // rows_n
+        if cols == 1:
+            flat_pos = positions.reshape(-1)
+        else:
+            flat_pos = positions.reshape(-1, 1).expand(rows_n, cols).reshape(-1)
+        pos_parts.append(flat_pos)
+        label_parts.append(labels.reshape(-1))
+
+    if not label_parts:
+        return None
+
+    all_pos = _cat_to_device(pos_parts, device)
+    all_labels = _cat_to_device(label_parts, device)
+    max_label = (1 << 32) - 1
+    in_range = (all_labels >= 0) & (all_labels < max_label)
+    norm_labels = torch.where(in_range, all_labels, -1)
+    # Encode non-ignored (pos, label) into non-negative int64 keys and ignored
+    # (-100) labels into -1, which sorts uniquely to index 0 when present.
+    keys = torch.where(
+        all_labels != -100,
+        (all_pos << 32) | (norm_labels + 1),
+        -1,
+    )
+    del all_pos, all_labels, in_range, norm_labels
+
+    unique_keys, item_indices = torch.unique(keys, sorted=True, return_inverse=True)
+    del keys
+
+    has_ignored = bool(
+        int(unique_keys.numel()) > 0 and int(unique_keys[0].item()) == -1
+    )
+    valid_unique_keys = unique_keys[1:] if has_ignored else unique_keys
+    table_size = int(valid_unique_keys.numel())
+    if table_size == 0:
+        return None
+    unique_pos = valid_unique_keys >> 32
+    unique_labels = (valid_unique_keys & 0xFFFFFFFF) - 1
+    del unique_keys, valid_unique_keys
+
+    if not has_ignored:
+        item_slices = tuple(
+            (index, shape, start, end, end > start)
+            for index, shape, start, end in item_meta
+        )
+    else:
+        item_has_valid = torch.stack(
+            [
+                (item_indices[start:end] != 0).any()
+                if end > start
+                else torch.tensor(False, device=device)
+                for _, _, start, end in item_meta
+            ]
+        ).tolist()
+        projected_set: torch.Tensor | None = None
+        slices_list: list[tuple[int, tuple[int, ...], int, int, bool]] = []
+        for (index, shape, start, end), has_valid in zip(
+            item_meta, item_has_valid, strict=True
+        ):
+            if end == start:
+                overlaps = False
+            elif has_valid:
+                overlaps = True
+            else:
+                if projected_set is None:
+                    extra = (
+                        extra_global_positions
+                        if local_token_uids is not None
+                        else extra_local_positions
+                    )
+                    proj_parts = [
+                        unique_pos,
+                        *[
+                            p.to(device=device, dtype=torch.long)
+                            for p in extra
+                            if int(p.numel()) > 0
+                        ],
+                    ]
+                    projected_set = torch.cat(proj_parts).unique(sorted=True)
+                item_pos = positions_by_item[index].to(device=device, dtype=torch.long)
+                overlaps = bool(torch.isin(item_pos, projected_set).any().item())
+            slices_list.append((index, shape, start, end, overlaps))
+        item_slices = tuple(slices_list)
+
+    if local_token_uids is not None:
+        flat_uids = local_token_uids.reshape(-1).to(device=device, dtype=torch.long)
+        valid_uid_local = torch.nonzero(flat_uids >= 0, as_tuple=False).reshape(-1)
+        valid_uid_global = flat_uids.index_select(0, valid_uid_local)
+        global_to_local = torch.full(
+            (packed_token_count,), -1, dtype=torch.long, device=device
+        )
+        if int(valid_uid_global.numel()):
+            global_to_local.index_copy_(0, valid_uid_global, valid_uid_local)
+        mapped_local_rows = global_to_local.index_select(0, unique_pos)
+        local_to_global: torch.Tensor | None = torch.nonzero(
+            mapped_local_rows >= 0, as_tuple=False
+        ).reshape(-1)
+        local_unique_rows = mapped_local_rows.index_select(0, local_to_global)
+        local_unique_labels = unique_labels.index_select(0, local_to_global)
+        del (
+            flat_uids,
+            valid_uid_local,
+            valid_uid_global,
+            global_to_local,
+            mapped_local_rows,
+        )
+        if int(local_unique_rows.numel()) > 1:
+            order = local_unique_rows.argsort(stable=True)
+            local_unique_rows = local_unique_rows.index_select(0, order)
+            local_unique_labels = local_unique_labels.index_select(0, order)
+            local_to_global = local_to_global.index_select(0, order)
+            del order
+    else:
+        local_to_global = None
+        local_unique_rows = unique_pos
+        local_unique_labels = unique_labels
+
+    non_empty_extra = [p for p in extra_local_positions if int(p.numel()) > 0]
+    if not non_empty_extra:
+        if int(local_unique_rows.numel()):
+            row_tensor, row_offsets = torch.unique_consecutive(
+                local_unique_rows, return_inverse=True
+            )
+        else:
+            row_tensor = torch.empty(0, dtype=torch.long, device=device)
+            row_offsets = torch.empty(0, dtype=torch.long, device=device)
+    else:
+        parts = (
+            [local_unique_rows, *non_empty_extra]
+            if int(local_unique_rows.numel())
+            else non_empty_extra
+        )
+        row_tensor = torch.cat(parts).unique(sorted=True)
+        row_offsets = (
+            torch.searchsorted(row_tensor, local_unique_rows)
+            if int(local_unique_rows.numel())
+            else torch.empty(0, dtype=torch.long, device=device)
+        )
+
+    num_rows = int(row_tensor.numel())
+    num_chunks = (num_rows + _HEAD_CHUNK_TOKENS - 1) // _HEAD_CHUNK_TOKENS
+    if int(row_offsets.numel()) == 0:
+        chunk_bounds = (0,) * (num_chunks + 1)
+        rows_ascending = (True,) * num_chunks
+    else:
+        edges = torch.arange(
+            0, num_rows, _HEAD_CHUNK_TOKENS, dtype=torch.long, device=device
+        )
+        edges = torch.cat(
+            (edges, torch.tensor((num_rows,), dtype=torch.long, device=device))
+        )
+        bounds_t = torch.searchsorted(row_offsets, edges)
+        dup = torch.zeros(int(row_offsets.numel()), dtype=torch.long, device=device)
+        if int(row_offsets.numel()) > 1:
+            dup[1:] = (row_offsets[1:] == row_offsets[:-1]).to(torch.long)
+        dup_cs = dup.cumsum(0)
+        starts_t = bounds_t[:-1]
+        ends_t = bounds_t[1:]
+        max_idx = int(row_offsets.numel()) - 1
+        dup_at_end = dup_cs.index_select(0, (ends_t - 1).clamp(min=0, max=max_idx))
+        dup_at_start = dup_cs.index_select(0, starts_t.clamp(min=0, max=max_idx))
+        chunk_has_dup = (ends_t - starts_t > 1) & (dup_at_end > dup_at_start)
+        meta_cpu = torch.cat((bounds_t, (~chunk_has_dup).to(torch.long))).tolist()
+        chunk_bounds = tuple(meta_cpu[: num_chunks + 1])
+        rows_ascending = tuple(bool(v) for v in meta_cpu[num_chunks + 1 :])
+
+    return row_tensor, _DeduplicatedTargets(
+        row_offsets=row_offsets,
+        labels=local_unique_labels,
+        chunk_bounds=chunk_bounds,
+        rows_ascending=rows_ascending,
+        table_size=table_size,
+        has_ignored=has_ignored,
+        item_indices=item_indices,
+        item_slices=item_slices,
+        local_to_global=local_to_global,
+    )
+
+
+def _scatter_deduplicated_logprobs(
+    unique_logprobs: torch.Tensor,
+    dedup: _DeduplicatedTargets,
+    target_logprobs: list[torch.Tensor | None],
+    *,
+    device: torch.device,
+) -> None:
+    if dedup.has_ignored:
+        table = torch.cat(
+            (unique_logprobs.new_zeros((1,)), unique_logprobs),
+            dim=0,
+        )
+    else:
+        table = unique_logprobs
+
+    all_active = all(
+        overlaps and end > start for _, _, start, end, overlaps in dedup.item_slices
+    )
+    if all_active:
+        all_selected = table.index_select(0, dedup.item_indices)
+        lengths = [end - start for _, _, start, end, _ in dedup.item_slices]
+        for (item_index, shape, _, _, _), part in zip(
+            dedup.item_slices, all_selected.split(lengths), strict=True
+        ):
+            target_logprobs[item_index] = part.reshape(shape)
+        return
+
+    for item_index, shape, start, end, overlaps in dedup.item_slices:
+        if not overlaps or end == start:
+            target_logprobs[item_index] = torch.zeros(
+                shape, device=device, dtype=torch.float32
+            )
+        else:
+            target_logprobs[item_index] = table.index_select(
+                0, dedup.item_indices[start:end]
+            ).reshape(shape)
 
 
 def _chunk_targets(
