@@ -7,6 +7,7 @@ dependencies = [
     "apache-tvm-ffi==0.1.11",
     "anthropic>=0.77.0",
     "causal-conv1d==1.6.1",
+    "fast-hadamard-transform==1.1.0",
     "flash-attn-4==4.0.0b5",
     "flash-linear-attention==0.5.0",
     "flashinfer-cubin==0.6.18.post1",
@@ -110,6 +111,7 @@ transformer-engine-torch = ["torch>=2.11.0"]
 [tool.uv.extra-build-variables]
 apex = { APEX_CPP_EXT = "1", APEX_CUDA_EXT = "1", APEX_FAST_LAYER_NORM = "1", APEX_PARALLEL_BUILD = "8", NVCC_APPEND_FLAGS = "--threads 1" }
 causal-conv1d = { CAUSAL_CONV1D_FORCE_BUILD = "TRUE", MAX_JOBS = "32" }
+fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE" }
 mamba-ssm = { MAMBA_FORCE_BUILD = "TRUE", MAX_JOBS = "32" }
 transformer-engine-torch = { NVTE_NO_LOCAL_VERSION = "1" }
 
@@ -122,6 +124,11 @@ requires-dist = ["packaging"]
 name = "causal-conv1d"
 version = "1.6.1"
 requires-dist = ["ninja", "packaging", "torch"]
+
+[[tool.uv.dependency-metadata]]
+name = "fast-hadamard-transform"
+version = "1.1.0"
+requires-dist = ["torch", "packaging", "ninja"]
 
 [[tool.uv.dependency-metadata]]
 name = "mamba-ssm"
@@ -155,6 +162,8 @@ requires-dist = [
 [tool.uv.sources]
 apex = { git = "https://github.com/NVIDIA/apex.git", rev = "25.09" }
 causal-conv1d = { git = "https://github.com/Dao-AILab/causal-conv1d.git", rev = "c8a268d69712776c7184083e6f158ae20a8961f9" }
+# The 1.1.0 PyPI sdist omits the native sources.
+fast-hadamard-transform = { git = "https://github.com/Dao-AILab/fast-hadamard-transform.git", rev = "1cc807efbd6cc001df359822d60bf6052dd66859" }
 flash-attn-4 = { url = "https://files.pythonhosted.org/packages/24/f7/01ee2576ce41f9884d291ee21861ef194afc0b2b1ce3bd175fc7a6e1b133/flash_attn_4-4.0.0b5-py3-none-any.whl" }
 flashinfer-cubin = { index = "flashinfer" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba.git", rev = "e9594ce1c732d97440f0332fdc43170a2294dbfa" }
