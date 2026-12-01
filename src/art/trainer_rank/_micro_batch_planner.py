@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         _CandidateMicroBatch,
         _FlatForwardPlan,
         _ForwardGroupPlan,
+        _ForwardItem,
         _ForwardRefusal,
         _LayoutKey,
         _MemoryCheck,
@@ -188,6 +189,38 @@ def _order_micro_batch_items(
         self._planning_seconds_accum += _impl.time.perf_counter() - started
 
 
+@contextmanager
+def _use_forward_item_cache(
+    self: TrainerRank,
+    cache: dict[int, _ForwardItem],
+) -> Generator[None, None, None]:
+    had_attr = "_forward_item_cache" in self.__dict__
+    previous = self.__dict__.get("_forward_item_cache")
+    self._forward_item_cache = cache
+    try:
+        yield
+    finally:
+        if had_attr:
+            self._forward_item_cache = previous
+        else:
+            self.__dict__.pop("_forward_item_cache", None)
+
+
+def _cached_forward_item(
+    self: TrainerRank,
+    request: AnyForwardInput,
+) -> _ForwardItem:
+    cache: dict[int, _ForwardItem] | None = getattr(self, "_forward_item_cache", None)
+    if cache is None:
+        return self._forward_item(request)
+    key = id(request)
+    item = cache.get(key)
+    if item is None:
+        item = self._forward_item(request)
+        cache[key] = item
+    return item
+
+
 def _forward_micro_batches(
     self: TrainerRank,
     inputs: Iterable[ForwardInputs],
@@ -202,118 +235,129 @@ def _forward_micro_batches(
     requests = list(_impl._flatten(items))
     self._validate_replicated_top_level_count(len(items), yield_empty=yield_empty)
     active_groups = self._group_active_request_indices(requests, checkpoint=checkpoint)
-    for _, indices in active_groups:
-        for index in indices:
-            self._forward_item(requests[index])
-    start = 0
-    self._reset_planning_telemetry()
-    order = self._order_micro_batch_items(items, active_groups)
-    ordered_items = items if order is None else [items[index] for index in order]
-    while start < len(ordered_items):
-        with _impl._telemetry_phase(
-            "plan",
-            {"global_start": start, "global_remaining": len(ordered_items) - start},
-        ):
-            candidate = self._select_next_micro_batch(
-                ordered_items, start, checkpoint=checkpoint
-            )
-        self._snapshot_planning_telemetry(candidate.plan, candidate.check)
-        tracked_outputs: list[AnyForwardOutput] = []
-        outputs: list[Any] = []
-        flat_outputs = iter(tracked_outputs)
-        error: BaseException | None = None
-        interval: tuple[int, int] | None = None
-        try:
-            if isinstance(candidate.plan, _impl._FlatForwardPlan):
-                tracked_outputs, memory_baseline = (
-                    self._run_flat_plan_with_memory_tracking(
-                        candidate.plan,
-                        check=candidate.check,
-                        context="forward_micro_batches",
-                    )
+    item_cache: dict[int, _ForwardItem] = {}
+    try:
+        with _use_forward_item_cache(self, item_cache):
+            for _, indices in active_groups:
+                for index in indices:
+                    _cached_forward_item(self, requests[index])
+        start = 0
+        self._reset_planning_telemetry()
+        order = self._order_micro_batch_items(items, active_groups)
+        ordered_items = items if order is None else [items[index] for index in order]
+        while start < len(ordered_items):
+            with (
+                _impl._telemetry_phase(
+                    "plan",
+                    {
+                        "global_start": start,
+                        "global_remaining": len(ordered_items) - start,
+                    },
+                ),
+                _use_forward_item_cache(self, item_cache),
+            ):
+                candidate = self._select_next_micro_batch(
+                    ordered_items, start, checkpoint=checkpoint
                 )
-                # This wave's peak interval, which its caller phase continues.
-                interval = self.__dict__.get("_peak_reading")
-            else:
-                tracked_outputs, memory_baseline, forward_peak = (
-                    self._execute_split_plan_with_memory_tracking(
-                        candidate.plan,
-                        check=candidate.check,
-                        context="forward_micro_batches",
-                    )
-                )
+            self._snapshot_planning_telemetry(candidate.plan, candidate.check)
+            tracked_outputs: list[AnyForwardOutput] = []
+            outputs: list[Any] = []
             flat_outputs = iter(tracked_outputs)
-            outputs = [
-                _impl._unflatten(item, flat_outputs) for item in candidate.inputs
-            ]
-        except BaseException as exc:
-            error = exc
-        try:
-            self._release_cached_memory_for_backward(candidate.plan, error=error)
-        except BaseException:
-            # Do not retain our completed graph through a new handoff traceback.
-            del tracked_outputs, flat_outputs, outputs
-            raise
-        if backward is not None:
-            backward.attach(tracked_outputs)
-        stop = start + candidate.stats_global_count
-        if stop < len(ordered_items):
-            self._last_global_micro_batch_size = max(
-                self._last_global_micro_batch_size or 0,
-                candidate.stats_global_count,
-            )
-            # Overlap next-wave planning with the caller's GPU time: the
-            # width search seeds from the last wave's width, so pre-plan
-            # that slice while this generator is suspended at the yield.
-            self._submit_speculative_wave_planning(
-                ordered_items, stop, checkpoint=checkpoint
-            )
-        self._snapshot_planning_telemetry(candidate.plan, candidate.check)
-        try:
-            with _impl._telemetry_phase(
-                "caller",
-                self._telemetry_signature(candidate.plan),
-                dedup_signature=self._telemetry_plan_signature(candidate.plan),
-            ):
-                yield _impl.MicroBatch(
-                    inputs=candidate.inputs,
-                    outputs=outputs,
-                    indices=candidate.indices
-                    if order is None
-                    else tuple(order[index] for index in candidate.indices),
-                    stats=_impl.MicroBatchStats(
-                        global_start=start,
-                        global_stop=stop,
-                        global_count=candidate.stats_global_count,
-                        local_count=len(candidate.inputs),
-                        packed_tokens=candidate.plan.packed_tokens,
-                        logical_tokens=candidate.plan.logical_tokens,
-                        estimated_required_bytes=candidate.check.estimated_required_bytes,
-                        available_bytes=candidate.check.available_bytes,
-                        rejected_candidates=candidate.rejected_candidates,
-                        cold_start=candidate.cold_start,
-                        subforward_count=candidate.plan.subforward_count,
-                    ),
-                )
+            error: BaseException | None = None
+            interval: tuple[int, int] | None = None
+            try:
+                if isinstance(candidate.plan, _impl._FlatForwardPlan):
+                    tracked_outputs, memory_baseline = (
+                        self._run_flat_plan_with_memory_tracking(
+                            candidate.plan,
+                            check=candidate.check,
+                            context="forward_micro_batches",
+                        )
+                    )
+                    # This wave's peak interval, which its caller phase continues.
+                    interval = self.__dict__.get("_peak_reading")
+                else:
+                    tracked_outputs, memory_baseline, forward_peak = (
+                        self._execute_split_plan_with_memory_tracking(
+                            candidate.plan,
+                            check=candidate.check,
+                            context="forward_micro_batches",
+                        )
+                    )
+                flat_outputs = iter(tracked_outputs)
+                outputs = [
+                    _impl._unflatten(item, flat_outputs) for item in candidate.inputs
+                ]
+            except BaseException as exc:
+                error = exc
+            try:
+                self._release_cached_memory_for_backward(candidate.plan, error=error)
+            except BaseException:
+                # Do not retain our completed graph through a new handoff traceback.
+                del tracked_outputs, flat_outputs, outputs
+                raise
             if backward is not None:
-                backward.harvest()
-            # Normal resume alone closes the caller's measured interval.
-            # Close/throw/GC must remain local and preserve pending OOM context.
-            from . import _memory
+                backward.attach(tracked_outputs)
+            stop = start + candidate.stats_global_count
+            if stop < len(ordered_items):
+                self._last_global_micro_batch_size = max(
+                    self._last_global_micro_batch_size or 0,
+                    candidate.stats_global_count,
+                )
+                # Overlap next-wave planning with the caller's GPU time: the
+                # width search seeds from the last wave's width, so pre-plan
+                # that slice while this generator is suspended at the yield.
+                self._submit_speculative_wave_planning(
+                    ordered_items, stop, checkpoint=checkpoint
+                )
+            self._snapshot_planning_telemetry(candidate.plan, candidate.check)
+            try:
+                with _impl._telemetry_phase(
+                    "caller",
+                    self._telemetry_signature(candidate.plan),
+                    dedup_signature=self._telemetry_plan_signature(candidate.plan),
+                ):
+                    yield _impl.MicroBatch(
+                        inputs=candidate.inputs,
+                        outputs=outputs,
+                        indices=candidate.indices
+                        if order is None
+                        else tuple(order[index] for index in candidate.indices),
+                        stats=_impl.MicroBatchStats(
+                            global_start=start,
+                            global_stop=stop,
+                            global_count=candidate.stats_global_count,
+                            local_count=len(candidate.inputs),
+                            packed_tokens=candidate.plan.packed_tokens,
+                            logical_tokens=candidate.plan.logical_tokens,
+                            estimated_required_bytes=candidate.check.estimated_required_bytes,
+                            available_bytes=candidate.check.available_bytes,
+                            rejected_candidates=candidate.rejected_candidates,
+                            cold_start=candidate.cold_start,
+                            subforward_count=candidate.plan.subforward_count,
+                        ),
+                    )
+                if backward is not None:
+                    backward.harvest()
+                # Normal resume alone closes the caller's measured interval.
+                # Close/throw/GC must remain local and preserve pending OOM context.
+                from . import _memory
 
-            if _memory._try_update_caller_memory_profile(
-                self,
-                candidate.plan,
-                memory_baseline,
-                interval,
-                0
-                if isinstance(candidate.plan, _impl._FlatForwardPlan)
-                else forward_peak,
-            ):
-                self._complete_planner_observation()
-        finally:
-            del tracked_outputs, flat_outputs, outputs
-        start = stop
+                if _memory._try_update_caller_memory_profile(
+                    self,
+                    candidate.plan,
+                    memory_baseline,
+                    interval,
+                    0
+                    if isinstance(candidate.plan, _impl._FlatForwardPlan)
+                    else forward_peak,
+                ):
+                    self._complete_planner_observation()
+            finally:
+                del tracked_outputs, flat_outputs, outputs
+            start = stop
+    finally:
+        item_cache.clear()
 
 
 def _plan_admissible_forward(
@@ -325,19 +369,24 @@ def _plan_admissible_forward(
 ) -> tuple[_AnyForwardPlan, _MemoryCheck]:
     # DP-local recovery may retry asymmetrically; checkpoint setup is WORLD.
     self._ensure_checkpoint_slots_for(requests, checkpoint=checkpoint)
-    result = self._recover_admission(
-        lambda: self._find_admissible_forward(
-            requests,
-            checkpoint=checkpoint,
-            refusal_prefix="forward is predicted to exceed available memory",
-            ensure_slots=False,
-        ),
-        lambda value: value,
-        lambda value, check: (value[0], check),
-        context=context,
-        sync_across_dp=False,
-        admit_refusal=lambda refusal: (refusal.plan, refusal.check),
-    )
+    item_cache: dict[int, _ForwardItem] = {}
+    try:
+        with _use_forward_item_cache(self, item_cache):
+            result = self._recover_admission(
+                lambda: self._find_admissible_forward(
+                    requests,
+                    checkpoint=checkpoint,
+                    refusal_prefix="forward is predicted to exceed available memory",
+                    ensure_slots=False,
+                ),
+                lambda value: value,
+                lambda value, check: (value[0], check),
+                context=context,
+                sync_across_dp=False,
+                admit_refusal=lambda refusal: (refusal.plan, refusal.check),
+            )
+    finally:
+        item_cache.clear()
     self._snapshot_planning_telemetry(*result)
     return result
 
@@ -1683,7 +1732,7 @@ def _plan_flat_forward(
         selected_max_depth = 0
         for (slot_ref, grad_enabled), group_indices in groups:
             items = tuple(
-                self._forward_item(requests[index]) for index in group_indices
+                _cached_forward_item(self, requests[index]) for index in group_indices
             )
             group_input_ids = tuple(item.input_ids for item in items)
             group_images = tuple(item.images for item in items)
