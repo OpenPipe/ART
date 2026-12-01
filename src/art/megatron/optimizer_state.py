@@ -52,6 +52,14 @@ _CHECKPOINT_RUNTIME_IDS = {
         "39f6152784d1dd3fc1907c0cf1c84a1ae04986aeea19be085a45e7e1f9d27d40",
         ("74fa167ac11369b4fd619142606a0d568f66ce8acc041437baa9bd19ab98afd4",),
     ): "9c9c2a3f2bd654725af51e6e5edaa0b066949c4aeaa2d1d84f214abb563dc3f3",
+    (  # Qwen3.6-27B
+        "751703ae2c82b0eb8793fa0538ab829035a7ed1ec2d99862028939615f08a824",
+        ("dfa7c20595965a3d5080368b370ee133f0acf8e7546c46420d19a099cab0effd",),
+    ): "2dbf02fe313f0e5d99c1cbfdea39271191b157f7e12ae70d8d2f780b67f91d0e",
+    (  # Qwen3.8-27B
+        "09819c9e1179d0db50d79e5fc0fd07f2d1378409e7dbaf5ee0e4bb1cd8c712a7",
+        ("dfa7c20595965a3d5080368b370ee133f0acf8e7546c46420d19a099cab0effd",),
+    ): "c3ff378f2bfa1b00136d304ef505835856135de7d1b00a4b9f7484a51cc13e06",
 }
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
