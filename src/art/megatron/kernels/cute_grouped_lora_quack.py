@@ -9,6 +9,7 @@ import pickle
 import tempfile
 from typing import Any, cast
 
+from quack.cache import FileLock
 from quack.gemm import gemm as quack_gemm
 import torch
 import triton
@@ -119,8 +120,6 @@ def _install_quack_compile_lock() -> None:
     grouped-LoRA backward GEMM at once, which has crashed inside CuTe DSL codegen.
     Hot in-process cache hits bypass this guard, so kernel launches stay unlocked.
     """
-    import quack.cache_utils as quack_cache_utils
-
     gemm_module = importlib.import_module("quack.gemm")
     compile_gemm = getattr(gemm_module, "_compile_gemm")
     if bool(getattr(compile_gemm, "_art_compile_lock_wrapped", False)):
@@ -132,7 +131,7 @@ def _install_quack_compile_lock() -> None:
         if isinstance(cache, dict) and key in cache:
             return compile_gemm(*args, **kwargs)
         lock_path = _quack_compile_lock_dir() / f"{_key_hash(key)}.lock"
-        with quack_cache_utils.FileLock(lock_path, exclusive=True, timeout=600):
+        with FileLock(lock_path, exclusive=True, timeout=600):
             return compile_gemm(*args, **kwargs)
 
     locked_compile_gemm_any = cast(Any, locked_compile_gemm)
