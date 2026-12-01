@@ -441,10 +441,18 @@ def test_packed_pricing_is_limited_to_grad_single_target_mixes():
     signatures = {
         "single": single,
         "multi_grad": replace(single, grad_modes=(True, True)),
-        "no_grad": replace(single, grad_modes=(False,)),
+        "bounded_multi": replace(single, request_mix=("target:(9,)",)),
+        "bounded_max": replace(single, request_mix=("target:(16,)",)),
+        "no_grad": replace(single, grad_enabled=False, grad_modes=(False,)),
+        "no_grad_logits": replace(
+            single,
+            grad_enabled=False,
+            grad_modes=(False,),
+            request_mix=("logits",),
+        ),
         "mixed_grad": replace(single, grad_modes=(False, True)),
         "hidden": replace(single, request_mix=("hidden",)),
-        "wide": replace(single, request_mix=("target:(2,)",)),
+        "wide": replace(single, request_mix=("target:(17,)",)),
     }
     for signature in signatures.values():
         rank._memory_profiles[signature] = profile
@@ -462,12 +470,18 @@ def test_packed_pricing_is_limited_to_grad_single_target_mixes():
     assert (
         estimate("single") == estimate("multi_grad") == int((100_000 * 8 + rows) * 1.1)
     )
+    rows_9 = (_PACKED_PRICED_LOGICAL_ROW_BYTES + 8 * 512) * 64
+    rows_16 = (_PACKED_PRICED_LOGICAL_ROW_BYTES + 15 * 512) * 64
+    assert estimate("bounded_multi") == int((100_000 * 8 + rows_9) * 1.1)
+    assert estimate("bounded_max") == int((100_000 * 8 + rows_16) * 1.1)
+    # Pure no_grad without dense logits scales with packed rows (16x sharing trust).
+    assert estimate("no_grad") == int(100_000 * 8 * 1.1)
     retained = rank._retained_memory_bytes(
         single, packed_tokens=8, logical_tokens=64, output_bytes=0, required=1 << 40
     )
     assert retained == int((50_000 * 8 + rows) * 1.1)
     # Others keep the logical/packed extrapolation: 64 / 2 profiled rows.
-    for name in ("no_grad", "mixed_grad", "hidden", "wide"):
+    for name in ("mixed_grad", "hidden", "wide", "no_grad_logits"):
         assert estimate(name) == int(100_000 * 32 * 1.1)
     # Beyond 8x the profile's sharing, packed rows are priced as if sharing
     # were 8x: 64 logical rows at ratio 2 x 8 = 16 is 4 rows, not 1.

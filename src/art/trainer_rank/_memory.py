@@ -326,8 +326,22 @@ def _rate_reference(
                 for p, _ in points
             ):
                 return None
+        # An anchored profile already bounds all shorter observations via its
+        # fitted fixed term plus its longest qualified rate (compute_slope).
+        # Using shorter ladder rungs (e.g. 512 tokens) as the borrowed slope
+        # would spread fixed CUDA workspace across 512 tokens and inflate
+        # borrowed predictions by 5x-7x. Unanchored profiles have no fitted
+        # slope yet and retain the steepest qualified point.
         rate = max(
-            (point for _, rows in points for point in rows),
+            (
+                rows[-1]
+                if rows[-1][0] >= _memory_model._MEMORY_SLOPE_MIN_TOKENS
+                else max(
+                    rows,
+                    key=lambda point: (Fraction(point[1], point[0]), point[0]),
+                )
+                for _, rows in points
+            ),
             key=lambda point: (Fraction(point[1], point[0]), point[0]),
         )
         return _MemoryRateReference(
@@ -356,6 +370,15 @@ def _rate_reference(
         and value.peak_model_version == 2
         and (not signature.grad_enabled or value.caller_plans > 0)
     ]
+    # A bounded multi-column target training request (e.g. stable_reinforce's
+    # target:(9,)) has the same decoder activation slope per packed token as
+    # target:single; allow borrowing an anchored target:single calibration root
+    # when one-layer recompute applies and CP coverage can be verified.
+    bounded_target_root_fallback = (
+        signature.grad_enabled
+        and _impl._packed_priced(signature, self._one_layer_recompute())
+        and (signature.topology[2] == 1 or caller_cp_workload is not None)
+    )
     roots = [
         value
         for key, value in compatible
@@ -366,7 +389,14 @@ def _rate_reference(
         )
         and key.checkpoint_partition is None
         and all(
-            getattr(key, name) == getattr(signature, name)
+            (
+                getattr(key, name) == getattr(signature, name)
+                or (
+                    name == "request_mix"
+                    and bounded_target_root_fallback
+                    and key.request_mix == ("target:single",)
+                )
+            )
             for name, field in _impl._MemorySignature.__dataclass_fields__.items()
             if field.compare
         )
@@ -2083,17 +2113,26 @@ def _retained_memory_bytes(
         > _retained_rate_extent(profile) * _impl._MEMORY_PROFILE_TRUST_GROWTH
     ):
         return required
+    grad_packed = _impl._packed_priced(signature, self._one_layer_recompute())
+    no_grad_packed = _impl._no_grad_packed_priced(signature)
+    ratio_trust = (
+        _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if no_grad_packed
+        else _impl._MEMORY_PROFILE_TRUST_GROWTH
+    )
     ratio = logical_tokens / max(1, packed_tokens)
-    if ratio > profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH:
+    if ratio > profile.logical_per_packed * ratio_trust:
         return required
     rate = profile.retained_compute_bytes_per_token
-    if _impl._packed_priced(signature, self._one_layer_recompute()):
+    if grad_packed:
         # Saved head indices, masks and caller saves stay live until
         # backward. The ratio window above bounds the sharing extrapolation.
         retained_compute = (
             rate * packed_tokens
-            + _impl._PACKED_PRICED_LOGICAL_ROW_BYTES * logical_tokens
+            + _impl._packed_priced_logical_row_bytes(signature) * logical_tokens
         )
+    elif no_grad_packed:
+        retained_compute = rate * packed_tokens
     else:
         retained_compute = rate * max(
             packed_tokens, logical_tokens / profile.logical_per_packed
@@ -2303,12 +2342,55 @@ def _estimate_flat_forward(
         )
 
 
+def _target_single_anchor_extent(
+    self: TrainerRank, signature: _impl._MemorySignature
+) -> int:
+    """Trusted token extent of a compatible anchored ``target:single`` v2 profile
+    for bounded multi-column target mixes (``target:(K,)``, 2 <= K <= 16)."""
+    width = _impl._packed_priced_target_width(signature)
+    if width is None or width < 2:
+        return 0
+    if signature.grad_enabled:
+        if not _impl._packed_priced(signature, self._one_layer_recompute()):
+            return 0
+    elif not _impl._no_grad_packed_priced(signature):
+        return 0
+    extent = 0
+    scope = _profile_scope(signature)
+    for key, value in self._memory_profiles.items():
+        if (
+            key.request_mix != ("target:single",)
+            or key.topology != signature.topology
+            or key.planner_coefficients != signature.planner_coefficients
+            or key.grad_enabled != signature.grad_enabled
+            or key.grad_modes != signature.grad_modes
+            or key.slot_shapes != signature.slot_shapes
+            or key.slot_group_count != signature.slot_group_count
+            or value.peak_model_version != 2
+            or _unanchored(value)
+            or (signature.grad_enabled and value.caller_plans <= 0)
+        ):
+            continue
+        if _profile_scope(key) == scope or (
+            signature.grad_enabled
+            and signature.topology[2] == 1
+            and isinstance(key, _ScopedMemorySignature)
+            and key.bounded_caller_peak
+            and key.checkpoint_partition is None
+        ):
+            extent = max(extent, _trusted_extent(value))
+    return extent
+
+
 def _rate_learning_eligible(self: TrainerRank, plan: _impl._FlatForwardPlan) -> bool:
-    # Borrowed profiles qualify admission, never learning. Their caller counters
-    # and interval validity can differ locally. Own token extents do not depend
-    # on peak hulls; caller profiles additionally require completed intervals.
+    # Borrowed profiles generally qualify admission, never learning. Bounded
+    # multi-column target mixes (2 <= K <= 16) share identical decoder
+    # activation slopes with an anchored target:single v2 profile and may learn
+    # their own exact profile within that anchor's trust window.
     profile = self._memory_profiles.get(plan.signature)
     extent = 0 if profile is None else _trusted_extent(profile)
+    if _fixed_slope_enabled(profile):
+        extent = max(extent, _target_single_anchor_extent(self, plan.signature))
     return plan.packed_tokens >= _rate_floor_tokens(plan.signature) and (
         (profile is not None and not _unanchored(profile))
         or plan.packed_tokens <= extent * _impl._MEMORY_PROFILE_TRUST_GROWTH
@@ -2567,7 +2649,10 @@ def _memory_signature_from_requests(
         grad_enabled=any(modes),
         grad_modes=modes,
         slot_shapes=shapes if any(any(shape) for _, shape in shapes) else (),
-        short_requests=any(_impl._short_request(request) for request in requests),
+        short_requests=any(
+            _impl._short_request(request, no_grad=not any(modes))
+            for request in requests
+        ),
     )
     bounded = (
         _BOUNDED_FORWARD_PEAKS.get()
@@ -3064,8 +3149,14 @@ def _estimate_required_memory_bytes_from_values(
     # usual trust growth. Normalize before multiplying: cancelling packed
     # tokens through two float operations can otherwise make a larger warm
     # layout cheaper.
-    packed_priced = profiled is not None and _impl._packed_priced(
-        signature, self._one_layer_recompute()
+    grad_packed_priced = _impl._packed_priced(signature, self._one_layer_recompute())
+    no_grad_packed_priced = _impl._no_grad_packed_priced(signature)
+    sharing_trust = (
+        _impl._MEMORY_PROFILE_TRUST_GROWTH
+        if grad_packed_priced
+        else _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if no_grad_packed_priced
+        else 1
     )
 
     def profiled_tokens(logical_per_packed: float) -> int | float:
@@ -3073,10 +3164,17 @@ def _estimate_required_memory_bytes_from_values(
             return packed_tokens
         return max(
             packed_tokens,
-            logical_tokens
-            / logical_per_packed
-            / (_impl._MEMORY_PROFILE_TRUST_GROWTH if packed_priced else 1),
+            logical_tokens / logical_per_packed / sharing_trust,
         )
+
+    packed_extra = (
+        _impl._packed_priced_logical_row_bytes(signature) * logical_tokens
+        # Branch states grow with segments, not packed rows;
+        # backward recomputes one layer at a time.
+        + gdn_segments * self._gdn_segment_layer_bytes()
+        if grad_packed_priced and logical_tokens is not None
+        else 0
+    )
 
     # The trust window limits calibration growth, not the empirical floor.
     # Dropping that floor beyond the window can admit a larger request that
@@ -3118,17 +3216,7 @@ def _estimate_required_memory_bytes_from_values(
                     profiled_tokens(profiled.warm_logical_per_packed),
                 ),
             )
-        return int(
-            profiled_bytes
-            + (
-                _impl._PACKED_PRICED_LOGICAL_ROW_BYTES * logical_tokens
-                # Branch states grow with segments, not packed rows;
-                # backward recomputes one layer at a time.
-                + gdn_segments * self._gdn_segment_layer_bytes()
-                if packed_priced and logical_tokens is not None
-                else 0
-            )
-        )
+        return int(profiled_bytes + packed_extra)
 
     compute = (
         static_compute if profiled is None else max(static_compute, empirical(profiled))
@@ -3156,7 +3244,12 @@ def _estimate_required_memory_bytes_from_values(
                 fixed += reference.fixed
                 tokens = max(tokens, reference.minimum)
             compute = max(
-                compute, fixed + _memory_model.predict(0, reference.rate, tokens)
+                compute,
+                int(
+                    fixed
+                    + _memory_model.predict(0, reference.rate, tokens)
+                    + packed_extra
+                ),
             )
     factor = (
         _cold_extrapolation_factor(profiled, packed_tokens)
@@ -3260,10 +3353,11 @@ def _all_ranks_have_memory_profile(
     signature: _impl._MemorySignature,
 ) -> bool:
     profile = self._memory_profiles.get(signature)
+    extent = 0 if profile is None else _trusted_extent(profile)
+    if _fixed_slope_enabled(profile):
+        extent = max(extent, _target_single_anchor_extent(self, signature))
     local = packed_tokens <= 0 or (
-        profile is not None
-        and _trusted_extent(profile) * _impl._MEMORY_PROFILE_TRUST_GROWTH
-        >= packed_tokens
+        extent * _impl._MEMORY_PROFILE_TRUST_GROWTH >= packed_tokens
     )
     return self._all_ranks_true(local)
 

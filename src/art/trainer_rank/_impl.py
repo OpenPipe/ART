@@ -2953,12 +2953,17 @@ class TrainerRank:
         """Yield admitted micro-batches; the caller runs its loss and backward.
 
         Admission learns each call's whole peak, including the caller's loss
-        and backward. For grad-enabled single-target requests of at least 64
-        tokens under one-layer full recompute, it prices model memory by packed
-        rows and charges 6 KiB per logical token for the head plus the caller's
-        loss saves and backward transients. A caller whose per-token head and
+        and backward. For grad-enabled single-target and bounded multi-column
+        target requests (1 <= K <= 16 columns) of at least 64 tokens under
+        one-layer full recompute, it prices model memory by packed rows and
+        charges 6 KiB plus 512 B per extra target column per logical token for
+        the head plus the caller's loss saves and backward transients. A caller
+        whose per-token head and
         loss memory peaks above that is unsupported: shared plans can exceed
-        their estimate. Backward is learned only when it runs inside the yield;
+        their estimate. For pure no-grad forwards without dense logits or wide
+        targets (K > 16), decoder activations scale with packed rows up to 16x
+        beyond the profile's observed sharing ratio while logical outputs are
+        priced separately. Backward is learned only when it runs inside the yield;
         a backward deferred past it is not. A wave with another TrainerRank
         forward inside its yield cannot lower later estimates below the
         signature's first wave.
@@ -5971,13 +5976,15 @@ def _active_logical_tokens(requests: Sequence[AnyForwardInput]) -> int:
     )
 
 
-# Grad-enabled single-target training measured flat per packed row across
-# sharing ratios. MoE routing replay (`target:single+routes`) shares the same
-# packed-row activation scaling because `prepare_routes` indexes packed rows and
-# `_estimate_group_request_output_bytes` accounts for the replay tensors
-# separately. Wide labels, dense or top-k outputs and no_grad forwards (whose
-# GDN branch states are uncharged) keep the logical/packed ratio extrapolation.
+# Grad-enabled single-target and bounded multi-column target training (1 <= K <=
+# 16, e.g. stable_reinforce's ``target:(9,)``) measured flat per packed row
+# across sharing ratios. MoE routing replay (``target:single+routes`` and
+# ``target:(K,)+routes``) shares the same packed-row activation scaling because
+# ``prepare_routes`` indexes packed rows and ``_estimate_group_request_output_bytes``
+# accounts for the replay tensors separately. Wide labels (K > 16), dense or
+# top-k grad outputs keep the logical/packed ratio extrapolation.
 _PACKED_PRICED_MIXES = frozenset({"target:single", "target:single+routes", "inactive"})
+_PACKED_PRICED_MAX_TARGET_COLUMNS = 16
 # Packed pricing charges head and caller memory per active logical row: label
 # copies, positions, row-match vectors, saved masks and the caller's loss saves
 # and backward transients. Each request's buffers are separate allocations
@@ -5985,9 +5992,82 @@ _PACKED_PRICED_MIXES = frozenset({"target:single", "target:single+routes", "inac
 # head peaked at eight blocks plus 22 B (4,118 B). Callers whose head and loss
 # memory peaks above this charge per token are unsupported.
 _PACKED_PRICED_LOGICAL_ROW_BYTES = 12 * 512
-# Shorter single-target requests keep the logical extrapolation, so each
+# Extra per-logical-row charge for each additional target column beyond 1 in a
+# bounded multi-column target mix (``target:(K,)``, 2 <= K <= 16): covers extra
+# int64 labels, checkpointed (row, label) pairs, target-logit/mask/gradient
+# buffers and caller per-column saves with conservative allocator margin.
+_PACKED_PRICED_TARGET_COLUMN_ROW_BYTES = 512
+# Shorter packed-priced requests keep the logical extrapolation, so each
 # packed-priced request brings at least 384 KiB for per-request constants.
 _PACKED_PRICED_MIN_REQUEST_TOKENS = 64
+# Pure no_grad forwards without dense logits or wide targets (K > 16) have no
+# caller backward graph or checkpointed head chunks; decoder activations scale
+# with packed rows. Bound unmeasured sharing extrapolation at 16x beyond the
+# profile's observed logical/packed ratio so 10x-16x compressed forward_only
+# batches anchored at R=1.0x are not inflated back up to logical_tokens.
+_NO_GRAD_PACKED_PRICED_TRUST_GROWTH = 16
+
+
+def _packed_priced_target_columns(mix_key: str) -> int | None:
+    """Target column count for a pure target(+routes)/inactive mix, or None if unsupported."""
+    if mix_key == "inactive":
+        return 0
+    base = mix_key[: -len("+routes")] if mix_key.endswith("+routes") else mix_key
+    if base == "target:single":
+        return 1
+    if base.startswith("target:(") and base.endswith(",)"):
+        body = base[len("target:(") : -2]
+        if body.isascii() and body.isdigit() and str(int(body)) == body:
+            width = int(body)
+            if 1 <= width <= _PACKED_PRICED_MAX_TARGET_COLUMNS:
+                return width
+    return None
+
+
+def _packed_priced_target_width(signature: "_MemorySignature") -> int | None:
+    """Max target width across ``signature.request_mix``, or None if unsupported."""
+    width = 0
+    for mix_key in signature.request_mix:
+        columns = _packed_priced_target_columns(mix_key)
+        if columns is None:
+            return None
+        width = max(width, columns)
+    return width
+
+
+def _packed_priced_logical_row_bytes(signature: "_MemorySignature") -> int:
+    """Per-logical-row head and caller charge for a grad packed-priced signature."""
+    width = _packed_priced_target_width(signature)
+    extra_columns = 0 if width is None or width <= 1 else width - 1
+    return (
+        _PACKED_PRICED_LOGICAL_ROW_BYTES
+        + extra_columns * _PACKED_PRICED_TARGET_COLUMN_ROW_BYTES
+    )
+
+
+def _no_grad_mix_packed_priced(mix_key: str) -> bool:
+    """Whether a no_grad request mix has packed-scaling decoder activations.
+
+    Dense full-vocab logits and wide multi-column targets (K > 16) stay on the
+    conservative logical/packed extrapolation.
+    """
+    if mix_key == "inactive":
+        return True
+    for part in mix_key.split("+"):
+        if part == "logits":
+            return False
+        if part.startswith("target:") and _packed_priced_target_columns(part) is None:
+            return False
+    return True
+
+
+def _no_grad_packed_priced(signature: "_MemorySignature") -> bool:
+    return (
+        bool(signature.grad_modes)
+        and all(not mode for mode in signature.grad_modes)
+        and all(_no_grad_mix_packed_priced(mix) for mix in signature.request_mix)
+        and not signature.short_requests
+    )
 
 
 def _packed_priced(signature: "_MemorySignature", one_layer_recompute: bool) -> bool:
@@ -5997,7 +6077,7 @@ def _packed_priced(signature: "_MemorySignature", one_layer_recompute: bool) -> 
         one_layer_recompute
         and bool(signature.grad_modes)
         and all(signature.grad_modes)
-        and _PACKED_PRICED_MIXES.issuperset(signature.request_mix)
+        and _packed_priced_target_width(signature) is not None
         and not signature.short_requests
     )
 
@@ -6027,11 +6107,18 @@ def _request_mix_key(request: AnyForwardInput) -> str:
     return "+".join(parts) if parts else "inactive"
 
 
-def _short_request(request: AnyForwardInput) -> bool:
+def _short_request(request: AnyForwardInput, *, no_grad: bool = False) -> bool:
     """Too short for packed pricing: a duplicate adds no packed row, and caller
-    memory per request can outgrow its few logical-row charges."""
+    or per-request buffer rounding can outgrow its few logical-row charges."""
+    mix_key = _request_mix_key(request)
+    if mix_key == "inactive":
+        return False
+    columns = _packed_priced_target_columns(mix_key)
+    eligible = (columns is not None and columns > 0) or (
+        (no_grad or request.no_grad is True) and _no_grad_mix_packed_priced(mix_key)
+    )
     return (
-        _request_mix_key(request) in ("target:single", "target:single+routes")
+        eligible
         and int(request.input_tokens.numel()) < _PACKED_PRICED_MIN_REQUEST_TOKENS
     )
 
