@@ -344,3 +344,308 @@ def test_tilelang_nope_mla_empty_cp_shard_short_circuits(
         assert q.grad is not None and q.grad.shape == q.shape
         assert kv.grad is not None and kv.grad.shape == kv.shape
         assert torch.count_nonzero(kv.grad) == 0
+
+
+def test_glm53_mhc_offload_layer_selection_and_env_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from art.megatron.glm53.offload import (
+        DEFAULT_GLM53_MHC_OFFLOAD_LAYERS,
+        DEFAULT_GLM53_MHC_OFFLOAD_LAYERS_COMPACT_HBM,
+        GLM53_MHC_OFFLOAD_LAYERS_ENV,
+        parse_glm53_mhc_offload_layers,
+        select_mhc_offload_layer_indices,
+    )
+
+    monkeypatch.delenv(GLM53_MHC_OFFLOAD_LAYERS_ENV, raising=False)
+    assert (
+        parse_glm53_mhc_offload_layers(
+            45, is_cuda=True, gpu_total_bytes=288 * (1024**3)
+        )
+        == DEFAULT_GLM53_MHC_OFFLOAD_LAYERS
+    )
+    assert (
+        parse_glm53_mhc_offload_layers(
+            45, is_cuda=True, gpu_total_bytes=141 * (1024**3)
+        )
+        == DEFAULT_GLM53_MHC_OFFLOAD_LAYERS_COMPACT_HBM
+    )
+    assert parse_glm53_mhc_offload_layers(45, is_cuda=False) == 0
+    assert parse_glm53_mhc_offload_layers(4, is_cuda=True) == 0
+    assert parse_glm53_mhc_offload_layers(1, is_cuda=True) == 0
+
+    for off_val in ("0", "false", "no", "off", "none"):
+        assert parse_glm53_mhc_offload_layers(45, raw=off_val, is_cuda=True) == 0
+
+    assert parse_glm53_mhc_offload_layers(45, raw="16", is_cuda=False) == 16
+    assert parse_glm53_mhc_offload_layers(45, raw="22", is_cuda=True) == 22
+    assert parse_glm53_mhc_offload_layers(45, raw="999", is_cuda=True) == 44
+
+    with pytest.raises(ValueError, match=GLM53_MHC_OFFLOAD_LAYERS_ENV):
+        parse_glm53_mhc_offload_layers(45, raw="-1", is_cuda=True)
+    with pytest.raises(ValueError, match=GLM53_MHC_OFFLOAD_LAYERS_ENV):
+        parse_glm53_mhc_offload_layers(45, raw="bogus", is_cuda=True)
+
+    # Prefix-optimal (1..K): layer 0 is never selected; final layer stays GPU-resident when K < N-1.
+    assert select_mhc_offload_layer_indices(45, 0) == frozenset()
+    sel16 = select_mhc_offload_layer_indices(45, 16)
+    assert sel16 == frozenset(range(1, 17))
+    assert 0 not in sel16 and 44 not in sel16
+
+    sel22 = select_mhc_offload_layer_indices(45, 22)
+    assert sel22 == frozenset(range(1, 23))
+    assert 0 not in sel22 and 44 not in sel22
+
+    sel_all = select_mhc_offload_layer_indices(45, 44)
+    assert sel_all == frozenset(range(1, 45))
+
+
+def test_glm53_mhc_offload_checkpoint_bitwise_exact_and_prefetch_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+
+    from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+    from art.megatron.glm53.mhc import Glm5NextFinalNorm, Glm5NextHyperConnection
+    from art.megatron.glm53.offload import (
+        GLM53_MHC_OFFLOAD_LAYERS_ENV,
+        install_glm53_mhc_offload,
+    )
+
+    class _FakeGlm53Layer(torch.nn.Module):
+        def __init__(self, hidden: int, hc_mult: int, layer_number: int) -> None:
+            super().__init__()
+            self.hc_mult = hc_mult
+            self.layer_number = layer_number
+            self.hc = Glm5NextHyperConnection(
+                hidden_size=hidden, hc_mult=hc_mult, hc_sinkhorn_iters=4
+            )
+            self.proj = torch.nn.Linear(hidden, hidden, bias=False)
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            controller = getattr(self, "_mhc_offload_controller", None)
+            if controller is not None and hidden_states.ndim == 4:
+                local_idx = getattr(
+                    self, "_mhc_offload_local_idx", self.layer_number - 1
+                )
+                controller.on_layer_enter(int(local_idx), hidden_states)
+            if hidden_states.ndim == 3:
+                hidden_states = Glm5NextHyperConnection.expand(
+                    hidden_states, self.hc_mult
+                )
+            post, comb, layer_in = self.hc.pre(hidden_states)
+            sub_out = self.proj(layer_in)
+            return Glm5NextHyperConnection.post(sub_out, hidden_states, post, comb)
+
+    class _FakeDecoder(torch.nn.Module):
+        def __init__(self, num_layers: int, hidden: int, hc_mult: int) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [_FakeGlm53Layer(hidden, hc_mult, i + 1) for i in range(num_layers)]
+            )
+            self.final_norm = Glm5NextFinalNorm(hidden)
+
+        def _checkpointed_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                hidden_states = torch_checkpoint(
+                    layer, hidden_states, use_reentrant=True
+                )
+            return hidden_states
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            if torch.is_grad_enabled():
+                hidden_states = self._checkpointed_forward(hidden_states)
+            else:
+                for layer in self.layers:
+                    hidden_states = layer(hidden_states)
+            return self.final_norm(hidden_states)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoder = _FakeDecoder(num_layers=6, hidden=32, hc_mult=4)
+
+    torch.manual_seed(1234)
+    model_ref = _FakeModel().to(torch.bfloat16)
+    for mod in model_ref.modules():
+        if isinstance(mod, Glm5NextHyperConnection):
+            mod.fn.data = mod.fn.data.float()
+            mod.base.data = mod.base.data.float()
+            mod.scale.data = mod.scale.data.float()
+
+    model_off = _FakeModel().to(torch.bfloat16)
+    for mod in model_off.modules():
+        if isinstance(mod, Glm5NextHyperConnection):
+            mod.fn.data = mod.fn.data.float()
+            mod.base.data = mod.base.data.float()
+            mod.scale.data = mod.scale.data.float()
+    model_off.load_state_dict(model_ref.state_dict())
+
+    controllers = install_glm53_mhc_offload([model_off])
+    assert len(controllers) == 1
+    ctrl = controllers[0]
+    # Idempotent install returns the same controller.
+    assert install_glm53_mhc_offload([model_off]) == [ctrl]
+
+    x_base = torch.randn(12, 1, 32, dtype=torch.bfloat16)
+    target_w = torch.randn(12, 1, 32, dtype=torch.bfloat16)
+
+    # 1. Reference (offload disabled)
+    monkeypatch.setenv(GLM53_MHC_OFFLOAD_LAYERS_ENV, "0")
+    x_ref = x_base.clone().requires_grad_(True)
+    y_ref = model_ref.decoder(x_ref)
+    loss_ref = (y_ref * target_w).sum()
+    loss_ref.backward()
+
+    # 2. Offloaded (3 of 5 four-stream layers offloaded -> layers {1, 2, 3} or {1, 2, 4})
+    monkeypatch.setenv(GLM53_MHC_OFFLOAD_LAYERS_ENV, "3")
+    x_off = x_base.clone().requires_grad_(True)
+    y_off = model_off.decoder(x_off)
+    loss_off = (y_off * target_w).sum()
+    loss_off.backward()
+
+    # Bitwise-exact forward & backward match (0.000000 diff)!
+    assert torch.equal(y_off, y_ref)
+    assert torch.equal(loss_off, loss_ref)
+    assert x_off.grad is not None and x_ref.grad is not None
+    assert torch.equal(x_off.grad, x_ref.grad)
+    for (name, p_ref), (_, p_off) in zip(
+        model_ref.named_parameters(), model_off.named_parameters(), strict=True
+    ):
+        assert p_off.grad is not None and p_ref.grad is not None
+        assert torch.equal(p_off.grad, p_ref.grad), f"Grad mismatch on {name}"
+
+    assert ctrl.stats.last_offloaded_layers == 3
+    assert ctrl.stats.total_packs == 3
+    assert ctrl.stats.total_unpacks == 3
+    assert ctrl.stats.prefetch_hits == 3
+    assert ctrl.stats.prefetch_misses == 0
+    assert ctrl.pool.free_count == 3
+
+    # 3. Second step reuses the exact same 3 pool slots with zero growth.
+    model_off.zero_grad()
+    x_off2 = x_base.clone().requires_grad_(True)
+    y_off2 = model_off.decoder(x_off2)
+    (y_off2 * target_w).sum().backward()
+    assert torch.equal(y_off2, y_ref)
+    assert ctrl.stats.total_packs == 6
+    assert ctrl.stats.total_unpacks == 6
+    assert ctrl.stats.prefetch_hits == 6
+    assert ctrl.pool.free_count == 3
+
+    # 4. Forward-only (no_grad) performs zero packs.
+    with torch.no_grad():
+        y_ng = model_off.decoder(x_base.clone())
+    assert torch.equal(y_ng, y_ref.detach())
+    assert ctrl.stats.total_packs == 6
+
+    # 5. Aborted forward (output dropped without backward) releases slots cleanly on GC.
+    x_abort = x_base.clone().requires_grad_(True)
+    y_abort = model_off.decoder(x_abort)
+    assert ctrl.pool.free_count == 0
+    del y_abort, x_abort
+    gc.collect()
+    assert ctrl.pool.free_count == 3
+
+
+def test_glm53_chunked_mhc_pre_and_kda_rms_norm_gated_parity() -> None:
+    pytest.importorskip("megatron.core")
+    from art.megatron.glm53.kda_cp import (
+        _kda_rms_norm_gated_eager,
+        _KdaRmsNormGatedChunked,
+    )
+    from art.megatron.glm53.layer import _mhc_pre_eager, _MhcPreChunked
+
+    torch.manual_seed(7)
+    # 1. Chunked _mhc_pre vs eager (non-multiple token count 45, chunk 16, both frozen & trainable params)
+    hs = torch.randn(45, 1, 4, 64, dtype=torch.bfloat16)
+    fn = torch.randn(24, 256, dtype=torch.float32) * 0.02
+    base = torch.randn(24, dtype=torch.float32) * 0.1
+    scale = torch.ones(3, dtype=torch.float32)
+    g_post = torch.randn(45, 1, 4, dtype=torch.float32)
+    g_comb = torch.randn(45, 1, 4, 4, dtype=torch.float32)
+    g_lin = torch.randn(45, 1, 64, dtype=torch.bfloat16)
+
+    for train_params in (False, True):
+        hs_e = hs.clone().requires_grad_(True)
+        fn_e = fn.clone().requires_grad_(train_params)
+        base_e = base.clone().requires_grad_(train_params)
+        scale_e = scale.clone().requires_grad_(train_params)
+        p_e, c_e, l_e = _mhc_pre_eager(
+            hs_e,
+            fn_e,
+            base_e,
+            scale_e,
+            hc_mult=4,
+            hidden_size=64,
+            hc_rms_norm_eps=1e-5,
+            hc_eps=1e-6,
+            hc_sinkhorn_iters=20,
+        )
+        ((p_e * g_post).sum() + (c_e * g_comb).sum() + (l_e * g_lin).sum()).backward()
+
+        hs_c = hs.clone().requires_grad_(True)
+        fn_c = fn.clone().requires_grad_(train_params)
+        base_c = base.clone().requires_grad_(train_params)
+        scale_c = scale.clone().requires_grad_(train_params)
+        p_c, c_c, l_c = _MhcPreChunked.apply(
+            hs_c, fn_c, base_c, scale_c, 4, 64, 1e-5, 1e-6, 20, 16
+        )
+        ((p_c * g_post).sum() + (c_c * g_comb).sum() + (l_c * g_lin).sum()).backward()
+
+        assert torch.allclose(p_c, p_e, atol=1e-6, rtol=1e-5)
+        assert torch.allclose(c_c, c_e, atol=1e-6, rtol=1e-5)
+        assert torch.equal(l_c, l_e)
+        assert hs_c.grad is not None and hs_e.grad is not None
+        assert torch.allclose(
+            hs_c.grad.float(), hs_e.grad.float(), atol=1e-5, rtol=1e-4
+        )
+        if train_params:
+            assert fn_c.grad is not None and fn_e.grad is not None
+            assert base_c.grad is not None and base_e.grad is not None
+            assert scale_c.grad is not None and scale_e.grad is not None
+            assert torch.allclose(fn_c.grad, fn_e.grad, atol=1e-5, rtol=1e-4)
+            assert torch.allclose(base_c.grad, base_e.grad, atol=1e-5, rtol=1e-4)
+            assert torch.allclose(scale_c.grad, scale_e.grad, atol=1e-5, rtol=1e-4)
+
+    # Empty shard (N=0) safety
+    hs_0 = torch.empty(0, 1, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+    p_0, c_0, l_0 = _MhcPreChunked.apply(
+        hs_0, fn, base, scale, 4, 64, 1e-5, 1e-6, 20, 16
+    )
+    assert (
+        p_0.shape == (0, 1, 4) and c_0.shape == (0, 1, 4, 4) and l_0.shape == (0, 1, 64)
+    )
+    (l_0.sum() + p_0.sum() + c_0.sum()).backward()
+    assert hs_0.grad is not None and hs_0.grad.shape == (0, 1, 4, 64)
+
+    # 2. Chunked Glm53KdaRmsNormGated vs eager
+    x = torch.randn(1, 45, 8, 32, dtype=torch.bfloat16)
+    gate = torch.randn(1, 45, 8, 32, dtype=torch.bfloat16)
+    w = torch.randn(32, dtype=torch.bfloat16)
+    go = torch.randn(1, 45, 8, 32, dtype=torch.bfloat16)
+
+    x_e, g_e, w_e = (
+        x.clone().requires_grad_(True),
+        gate.clone().requires_grad_(True),
+        w.clone().requires_grad_(True),
+    )
+    out_e = _kda_rms_norm_gated_eager(x_e, g_e, w_e, 1e-5)
+    (out_e * go).sum().backward()
+
+    x_c, g_c, w_c = (
+        x.clone().requires_grad_(True),
+        gate.clone().requires_grad_(True),
+        w.clone().requires_grad_(True),
+    )
+    out_c = _KdaRmsNormGatedChunked.apply(x_c, g_c, w_c, 1e-5, 16)
+    (out_c * go).sum().backward()
+
+    assert torch.equal(out_c, out_e)
+    assert x_c.grad is not None and x_e.grad is not None
+    assert g_c.grad is not None and g_e.grad is not None
+    assert w_c.grad is not None and w_e.grad is not None
+    assert torch.equal(x_c.grad, x_e.grad)
+    assert torch.equal(g_c.grad, g_e.grad)
+    assert torch.allclose(w_c.grad.float(), w_e.grad.float(), atol=1e-2, rtol=1e-2)
