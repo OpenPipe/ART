@@ -1,5 +1,6 @@
 """Utilities for supervised fine-tuning (SFT)."""
 
+import asyncio
 import itertools
 import json
 import math
@@ -341,22 +342,52 @@ def iterate_file(
                 yield traj
 
 
-def _download_jsonl(dataset_artifact: "str | Artifact") -> str:
-    from pathlib import Path
+def _resolve_dataset_artifact(
+    model: "TrainableModel", dataset_artifact: "str | Artifact"
+) -> "Artifact":
+    """Fetch an artifact path once, so the version downloaded is the one recorded."""
+    if not isinstance(dataset_artifact, str):
+        return dataset_artifact
 
+    from art.serverless.backend import ServerlessBackend
     from art.utils import wandb_sdk
 
-    artifact = (
-        wandb_sdk.api().artifact(wandb_sdk.artifact_path(dataset_artifact))
-        if isinstance(dataset_artifact, str)
-        else dataset_artifact
+    backend = getattr(model, "_backend", None)
+    api = wandb_sdk.api(
+        # ServerlessBackend may hold an API key that is not in the environment.
+        api_key=(
+            backend._client.api_key if isinstance(backend, ServerlessBackend) else None
+        ),
+        # Resolve short names in the model's project, as run.use_artifact does.
+        overrides={
+            key: value
+            for key, value in {"entity": model.entity, "project": model.project}.items()
+            if value
+        },
     )
-    jsonl_files = sorted(Path(artifact.download()).rglob("*.jsonl"))
+    return api.artifact(wandb_sdk.artifact_path(dataset_artifact))
+
+
+def _download_jsonl(artifact: "Artifact") -> str:
+    """Download an artifact and return its training .jsonl file."""
+    from pathlib import Path
+
+    download_dir = Path(artifact.download())
+    jsonl_files = sorted(download_dir.rglob("*.jsonl"))
+    if len(jsonl_files) > 1:
+        # Prefer the training split when the artifact also holds other splits.
+        jsonl_files = [
+            path for path in jsonl_files if path.name == "train.jsonl"
+        ] or jsonl_files
     if len(jsonl_files) != 1:
+        found = (
+            ", ".join(str(path.relative_to(download_dir)) for path in jsonl_files)
+            or "none"
+        )
         raise ValueError(
-            f"Expected one .jsonl file in artifact {artifact.name}, found "
-            f"{len(jsonl_files)}. Download it yourself and pass file_path along "
-            "with dataset_artifact."
+            f"Expected one .jsonl file, or one train.jsonl, in artifact "
+            f"{artifact.name}; found {found}. Download it yourself and pass "
+            "file_path along with dataset_artifact."
         )
     return str(jsonl_files[0])
 
@@ -409,7 +440,8 @@ async def train_sft_from_file(
             Artifact or a path such as "wandb-registry-<registry>/<collection>:latest".
             It is recorded as an input of the model's run so that checkpoints show
             the dataset in their lineage. If file_path is omitted, the artifact is
-            downloaded and its only .jsonl file is used.
+            downloaded, its .jsonl file is used (train.jsonl if it has several),
+            and the version downloaded is the version recorded.
 
     Example:
         await train_sft_from_file(
@@ -426,10 +458,15 @@ async def train_sft_from_file(
             dataset_artifact="wandb-registry-datasets/my-sft-data:latest",
         )
     """
+    input_artifact = dataset_artifact
     if file_path is None:
         if dataset_artifact is None:
             raise ValueError("Provide file_path or dataset_artifact")
-        file_path = _download_jsonl(dataset_artifact)
+        # Record the version that is downloaded, not one resolved again later.
+        input_artifact = await asyncio.to_thread(
+            _resolve_dataset_artifact, model, dataset_artifact
+        )
+        file_path = await asyncio.to_thread(_download_jsonl, input_artifact)
     from art.types import TrainSFTConfig
 
     row_count = get_file_row_count(file_path)
@@ -496,5 +533,5 @@ async def train_sft_from_file(
         _config=_config,
         verbose=verbose,
         log_metrics=log_metrics,
-        input_artifacts=[dataset_artifact] if dataset_artifact is not None else None,
+        input_artifacts=[input_artifact] if input_artifact is not None else None,
     )

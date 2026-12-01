@@ -126,9 +126,12 @@ context. If omitted, the helper trains on all assistant turns.
 ### Recording dataset lineage
 
 If your training data is a W&B artifact, pass it as `dataset_artifact`. ART
-records it as an input of the model's W&B run, so every checkpoint the run logs
-shows the dataset in its lineage. If you omit `file_path`, ART downloads the
-artifact and trains on its only `.jsonl` file.
+records it as an input of the model's W&B run. W&B lineage is per run, so every
+checkpoint the run logs shows the dataset, including checkpoints from other
+training calls on the same model. If you omit `file_path`, ART downloads the
+artifact, trains on its `.jsonl` file (`train.jsonl` if it has several), and
+records the version it downloaded. If you pass your own `file_path`, name the
+version the file came from, such as `:v3`, not a moving alias such as `:latest`.
 
 ```python
 await train_sft_from_file(

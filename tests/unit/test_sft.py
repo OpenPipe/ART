@@ -5,11 +5,12 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from art import TrainableModel
+from art import ServerlessBackend, TrainableModel
+from art.utils import wandb_sdk
 from art.utils.sft import (
     create_lr_schedule,
     create_sft_dataset_iterator,
@@ -117,11 +118,13 @@ async def test_train_sft_from_file_forwards_assistant_turns():
     assert config.assistant_turns == "last"
 
 
-def _mock_model() -> tuple[TrainableModel[Any, dict[str, Any]], AsyncMock]:
+def _mock_model(
+    **attributes: Any,
+) -> tuple[TrainableModel[Any, dict[str, Any]], AsyncMock]:
     train_sft = AsyncMock()
     model = cast(
         TrainableModel[Any, dict[str, Any]],
-        SimpleNamespace(train_sft=train_sft),
+        SimpleNamespace(train_sft=train_sft, **attributes),
     )
     return model, train_sft
 
@@ -191,9 +194,77 @@ async def test_train_sft_from_file_rejects_ambiguous_dataset_artifact(
     dataset = SimpleNamespace(name="sft-data:v0", download=lambda: str(tmp_path))
     model, train_sft = _mock_model()
 
-    with pytest.raises(ValueError, match="Expected one .jsonl file"):
+    with pytest.raises(ValueError, match="found a.jsonl, b.jsonl"):
         await train_sft_from_file(model=model, dataset_artifact=dataset)  # type: ignore[arg-type]
     train_sft.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_prefers_train_jsonl(tmp_path: Path):
+    create_temp_jsonl(4).rename(tmp_path / "train.jsonl")
+    create_temp_jsonl(2).rename(tmp_path / "val.jsonl")
+    dataset = SimpleNamespace(name="sft-data:v0", download=lambda: str(tmp_path))
+    model, train_sft = _mock_model()
+
+    await train_sft_from_file(
+        model=model,
+        dataset_artifact=dataset,  # type: ignore[arg-type]
+        batch_size=2,
+    )
+
+    await_args = train_sft.await_args
+    assert await_args is not None
+    assert len(list(await_args.args[0])) == 4
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_records_the_version_it_downloads(tmp_path: Path):
+    create_temp_jsonl(2).rename(tmp_path / "train.jsonl")
+    # "latest" resolves to v3 here; lineage must name v3 even if latest moves on.
+    resolved = SimpleNamespace(name="sft-data:v3", download=lambda: str(tmp_path))
+    api = MagicMock()
+    api.artifact.return_value = resolved
+    model, train_sft = _mock_model(entity="entity", project="project")
+
+    with patch("art.utils.wandb_sdk.api", return_value=api) as make_api:
+        await train_sft_from_file(
+            model=model,
+            dataset_artifact="wandb-artifact:///entity/project/sft-data:latest",
+        )
+
+    api.artifact.assert_called_once_with("entity/project/sft-data:latest")
+    assert make_api.call_args.kwargs == {
+        "api_key": None,
+        "overrides": {"entity": "entity", "project": "project"},
+    }
+    await_args = train_sft.await_args
+    assert await_args is not None
+    assert await_args.kwargs["input_artifacts"] == [resolved]
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_downloads_with_the_serverless_api_key(
+    tmp_path: Path,
+):
+    create_temp_jsonl(2).rename(tmp_path / "train.jsonl")
+    api = MagicMock()
+    api.artifact.return_value = SimpleNamespace(
+        name="sft-data:v0", download=lambda: str(tmp_path)
+    )
+    with patch("art.serverless.backend.Client") as client_cls:
+        client_cls.return_value = MagicMock(
+            api_key="backend-key", base_url="http://serverless.test/v1"
+        )
+        backend = ServerlessBackend(api_key="backend-key")
+    model, _ = _mock_model(entity=None, project="project", _backend=backend)
+
+    with patch("art.utils.wandb_sdk.api", return_value=api) as make_api:
+        await train_sft_from_file(model=model, dataset_artifact="sft-data:v0")
+
+    assert make_api.call_args.kwargs == {
+        "api_key": "backend-key",
+        "overrides": {"project": "project"},
+    }
 
 
 @pytest.mark.asyncio
@@ -203,6 +274,18 @@ async def test_train_sft_from_file_requires_a_data_source():
     with pytest.raises(ValueError, match="file_path or dataset_artifact"):
         await train_sft_from_file(model=model)
     train_sft.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("ref", "path"),
+    [
+        ("wandb-artifact:///entity/project/data:v0", "entity/project/data:v0"),
+        ("wandb-artifact://entity/project/data:v0", "entity/project/data:v0"),
+        ("wandb-registry-datasets/data:latest", "wandb-registry-datasets/data:latest"),
+    ],
+)
+def test_artifact_path_accepts_wandb_artifact_urls(ref: str, path: str):
+    assert wandb_sdk.artifact_path(ref) == path
 
 
 def test_lr_schedule_warmup_not_zero():

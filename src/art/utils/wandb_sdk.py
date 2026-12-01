@@ -40,8 +40,10 @@ def settings(*args: Any, **kwargs: Any) -> Settings:
 
 
 def artifact_path(ref: str) -> str:
-    """Convert a ``wandb-artifact:///`` URL to a path accepted by the W&B SDK."""
-    return ref.removeprefix("wandb-artifact:///")
+    """Convert a ``wandb-artifact://`` URL to a path accepted by the W&B SDK."""
+    if ref.startswith("wandb-artifact://"):
+        return ref.removeprefix("wandb-artifact://").lstrip("/")
+    return ref
 
 
 def comm_error_type() -> type[Exception]:
