@@ -45,6 +45,15 @@ _POINTER_TEMP_RE = re.compile(r"^\.committed\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _POLICY_TEMP_RE = re.compile(r"^\.policy\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _POINTER_UNSET = object()
+# V3 checkpoints retain the runtime digest but not its inputs. Qualify a directed
+# transition against an old-worker continuation with the same parameter layout.
+_VERIFIED_OPTIMIZER_TRANSITIONS = {
+    (  # Qwen3.5-4B, one rank, bf16 Adam, Bridge 0.5 to 0.7.1
+        "9c9c2a3f2bd654725af51e6e5edaa0b066949c4aeaa2d1d84f214abb563dc3f3",
+        "39f6152784d1dd3fc1907c0cf1c84a1ae04986aeea19be085a45e7e1f9d27d40",
+        ("74fa167ac11369b4fd619142606a0d568f66ce8acc041437baa9bd19ab98afd4",),
+    )
+}
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
     "batch_p2p_sync",
@@ -1162,7 +1171,9 @@ def pin_optimizer_generation(
     _, manifest, ordered = _validate_generation(
         optimizer_state_path, pointer, world_size, None
     )
-    if manifest.runtime_sha256 != runtime_sha256:
+    if manifest.runtime_sha256 != runtime_sha256 and (
+        manifest.runtime_sha256, runtime_sha256, layout_sha256_by_rank
+    ) not in _VERIFIED_OPTIMIZER_TRANSITIONS:
         raise RuntimeError(
             "Optimizer checkpoint model-runtime mismatch: "
             f"saved={manifest.runtime_sha256}, current={runtime_sha256}"
