@@ -6205,6 +6205,7 @@ class TrainerRank:
     # dispatch and per-instance overrides (tests monkeypatch these) behaving as
     # before.
     _forward_micro_batches = _micro_batch_planner._forward_micro_batches
+    _order_micro_batch_items = _micro_batch_planner._order_micro_batch_items
     _plan_admissible_forward = _micro_batch_planner._plan_admissible_forward
     _find_admissible_forward = _micro_batch_planner._find_admissible_forward
     _admit_split_rung = _micro_batch_planner._admit_split_rung

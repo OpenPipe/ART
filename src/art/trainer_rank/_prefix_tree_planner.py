@@ -259,6 +259,34 @@ class LayoutCandidate:
     effective_span_thresholds: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class CanonicalPrefixDFSOrder:
+    """Canonical DFS leaf permutation and sharing metadata for one group."""
+
+    order: tuple[int, ...]
+    has_shared_prefix: bool
+    has_proper_shared_subtree: bool
+
+
+def _terminal_sequence_indices(
+    sequence_count: int,
+    segments: Sequence[CanonicalSegment],
+) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    terminal_segment_indices: list[int | None] = [None] * sequence_count
+    for segment in segments:
+        for sequence_index in segment.sequence_indices:
+            terminal_segment_indices[sequence_index] = segment.index
+    if any(index is None for index in terminal_segment_indices):
+        raise AssertionError("canonical tree does not cover every sequence")
+    terminal_values = tuple(
+        int(index) for index in terminal_segment_indices if index is not None
+    )
+    sequences_by_terminal: list[list[int]] = [[] for _ in segments]
+    for sequence_index, terminal_index in enumerate(terminal_values):
+        sequences_by_terminal[terminal_index].append(sequence_index)
+    return terminal_values, tuple(tuple(indices) for indices in sequences_by_terminal)
+
+
 def _finalize_canonical_prefix_tree(
     *,
     sequence_lengths: tuple[int, ...],
@@ -291,25 +319,14 @@ def _finalize_canonical_prefix_tree(
             "structure": structure_fingerprint,
         }
     )
-    terminal_segment_indices: list[int | None] = [None] * len(sequence_lengths)
-    for segment in segments:
-        for sequence_index in segment.sequence_indices:
-            terminal_segment_indices[sequence_index] = segment.index
-    if any(index is None for index in terminal_segment_indices):
-        raise AssertionError("canonical tree does not cover every sequence")
-    terminal_values = tuple(
-        int(index) for index in terminal_segment_indices if index is not None
+    terminal_values, sequences_by_terminal = _terminal_sequence_indices(
+        len(sequence_lengths), segments
     )
-    sequences_by_terminal: list[list[int]] = [[] for _ in segments]
-    for sequence_index, terminal_index in enumerate(terminal_values):
-        sequences_by_terminal[terminal_index].append(sequence_index)
     return CanonicalPrefixTree(
         sequence_lengths=sequence_lengths,
         segments=segments,
         terminal_segment_indices=terminal_values,
-        sequence_indices_by_terminal=tuple(
-            tuple(indices) for indices in sequences_by_terminal
-        ),
+        sequence_indices_by_terminal=sequences_by_terminal,
         decision_indices=tuple(
             segment.index for segment in segments if segment.shareable
         ),
@@ -333,36 +350,15 @@ def canonical_prefix_tree_chunk_size(*, uses_gdn: bool, cp_size: int) -> int:
     return GDN_CP_PREFIX_TREE_CHUNK_SIZE if uses_gdn and cp_size > 1 else 1
 
 
-def build_canonical_prefix_tree(
+def _normalize_canonical_prefix_rows(
     sequences: Iterable[Sequence[int] | torch.Tensor],
     *,
-    chunk_size: int = 1,
     images: Sequence[Sequence[ImageInput]] | None = None,
-) -> CanonicalPrefixTree:
-    """Build a full radix tree iteratively, with no depth limit.
-
-    The input order is semantic: sequence indices and first-seen sibling order
-    are retained.  Parents are always emitted before children, which permits
-    all subsequent transforms to remain iterative as well.
-
-    When ``chunk_size > 1``, every multi-sequence internal shared prefix
-    segment length is floored to a multiple of ``chunk_size`` so downstream
-    chunked kernels (such as FLA's 64-token GDN WY chunks on ``CP > 1``) never
-    split a chunk mid-way across a shared-prefix boundary. Exact full-sequence
-    duplicate leaves have no continuing child segments and are deduplicated as
-    a single terminal shared leaf without splitting any chunk.
-
-    Token equality is the only thing the tree needs from the token values, so
-    each shared-segment scan is one vectorized comparison over the active
-    rows' candidate span rather than a per-position Python loop; the result is
-    identical to the scalar algorithm. When ``images`` is provided and non-empty,
-    image positions are mapped to image-hash-aware virtual keys so distinct
-    images of identical dimensions never share prefix-tree nodes.
-    """
-
-    if chunk_size <= 0:
-        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-
+) -> tuple[
+    tuple[torch.Tensor, ...],
+    tuple[torch.Tensor, ...],
+    tuple[tuple[ImageInput, ...], ...],
+]:
     raw_rows = tuple(_token_row(sequence) for sequence in sequences)
     if not raw_rows:
         raise ValueError("a canonical prefix tree requires at least one sequence")
@@ -377,7 +373,14 @@ def build_canonical_prefix_tree(
     else:
         images_by_seq = tuple(() for _ in raw_rows)
         rows = raw_rows
+    return raw_rows, rows, images_by_seq
 
+
+def _build_canonical_prefix_segments(
+    rows: Sequence[torch.Tensor],
+    *,
+    chunk_size: int = 1,
+) -> tuple[tuple[int, ...], tuple[CanonicalSegment, ...]]:
     lengths = tuple(int(row.numel()) for row in rows)
     row_views = tuple(memoryview(row.numpy()) for row in rows)
     segments: list[CanonicalSegment] = []
@@ -502,9 +505,93 @@ def build_canonical_prefix_tree(
                 tasks.append((tuple(groups[value]), start, parent_index))
 
     del row_views
+    return lengths, tuple(segments)
+
+
+def canonical_prefix_tree_dfs_order(
+    sequences: Iterable[Sequence[int] | torch.Tensor],
+    *,
+    chunk_size: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+) -> CanonicalPrefixDFSOrder:
+    """Compute canonical DFS leaf order without hashing row fingerprints.
+
+    Produces the exact same leaf permutation as iterating
+    ``build_canonical_prefix_tree(...).sequence_indices_by_terminal``,
+    preserving first-seen sibling order. When no two sequences share a prefix,
+    ``order`` is the identity ``(0, 1, ..., N - 1)`` and both sharing flags are
+    ``False``.
+    """
+
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    _raw_rows, rows, _images_by_seq = _normalize_canonical_prefix_rows(
+        sequences, images=images
+    )
+    sequence_count = len(rows)
+    if sequence_count == 1:
+        return CanonicalPrefixDFSOrder(
+            order=(0,),
+            has_shared_prefix=False,
+            has_proper_shared_subtree=False,
+        )
+    lengths, segments = _build_canonical_prefix_segments(rows, chunk_size=chunk_size)
+    _, sequences_by_terminal = _terminal_sequence_indices(len(lengths), segments)
+    order = tuple(
+        index
+        for terminal_indices in sequences_by_terminal
+        for index in terminal_indices
+    )
+    has_shared_prefix = False
+    has_proper_shared_subtree = False
+    for segment in segments:
+        count = len(segment.sequence_indices)
+        if count > 1:
+            has_shared_prefix = True
+            if count < sequence_count:
+                has_proper_shared_subtree = True
+                break
+    return CanonicalPrefixDFSOrder(
+        order=order,
+        has_shared_prefix=has_shared_prefix,
+        has_proper_shared_subtree=has_proper_shared_subtree,
+    )
+
+
+def build_canonical_prefix_tree(
+    sequences: Iterable[Sequence[int] | torch.Tensor],
+    *,
+    chunk_size: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+) -> CanonicalPrefixTree:
+    """Build a full radix tree iteratively, with no depth limit.
+
+    The input order is semantic: sequence indices and first-seen sibling order
+    are retained.  Parents are always emitted before children, which permits
+    all subsequent transforms to remain iterative as well.
+
+    When ``chunk_size > 1``, every multi-sequence internal shared prefix
+    segment length is floored to a multiple of ``chunk_size`` so downstream
+    chunked kernels (such as FLA's 64-token GDN WY chunks on ``CP > 1``) never
+    split a chunk mid-way across a shared-prefix boundary. Exact full-sequence
+    duplicate leaves have no continuing child segments and are deduplicated as
+    a single terminal shared leaf without splitting any chunk.
+
+    When ``images`` is provided and non-empty, image positions are mapped to
+    image-hash-aware virtual keys so distinct images of identical dimensions
+    never share prefix-tree nodes.
+    """
+
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+
+    raw_rows, rows, images_by_seq = _normalize_canonical_prefix_rows(
+        sequences, images=images
+    )
+    lengths, segments = _build_canonical_prefix_segments(rows, chunk_size=chunk_size)
     return _finalize_canonical_prefix_tree(
         sequence_lengths=lengths,
-        segments=tuple(segments),
+        segments=segments,
         row_fingerprints=tuple(
             canonical_token_row_fingerprint(row, images=seq_images)
             for row, seq_images in zip(raw_rows, images_by_seq, strict=True)
@@ -1064,6 +1151,7 @@ def select_prefix_tree_layout(
 
 
 __all__ = [
+    "CanonicalPrefixDFSOrder",
     "CanonicalPrefixTree",
     "CanonicalSegment",
     "DecisionSet",
@@ -1075,6 +1163,7 @@ __all__ = [
     "PrefixTreeLayout",
     "build_canonical_prefix_tree",
     "canonical_prefix_tree_chunk_size",
+    "canonical_prefix_tree_dfs_order",
     "effective_span_breakpoints",
     "effective_span_decisions",
     "iter_all_prefix_tree_layouts",

@@ -21,7 +21,7 @@ from dataclasses import (
     replace,
 )
 import hashlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from art.trainer_rank import _impl
 from art.trainer_rank._backward_work import region as _backward_region
@@ -30,6 +30,7 @@ from art.trainer_rank._planner_cost import COEFFICIENT_VERSION_FALLBACK
 from art.trainer_rank._prefix_tree_planner import (
     build_canonical_prefix_tree,
     canonical_prefix_tree_chunk_size,
+    canonical_prefix_tree_dfs_order,
     prefix_tree_layout_candidates,
     select_prefix_tree_layout,
 )
@@ -74,6 +75,119 @@ if TYPE_CHECKING:
     )
 
 
+def _order_micro_batch_items(
+    self: TrainerRank,
+    items: Sequence[ForwardInputs],
+    active_groups: Sequence[tuple[tuple[Any, bool], tuple[int, ...]]],
+) -> tuple[int, ...] | None:
+    """Return a prefix-local wave ordering over top-level items, or None.
+
+    Only flat sequences of more than two CPU ``ForwardInput`` items are
+    reordered: nested groups stay untouched so caller grouping is preserved,
+    and CUDA inputs are never inspected to avoid per-token D2H syncs.
+
+    Active requests are grouped in first-seen ``(checkpoint_slot_ref,
+    grad_enabled)`` order (matching ``_group_active_request_indices``) and
+    ordered within each group by canonical DFS radix leaf order (preserving
+    first-seen sibling order), with any inactive items appended in input order.
+    When no two sequences share a prefix within a single active group, returns
+    ``None`` (exact identity ``(0, 1, ..., N - 1)``).
+
+    When ``dp_size > 1`` and an active group contains proper shared subtrees
+    (shared segments covering strictly fewer than all items in that group),
+    its DFS order is partitioned into contiguous per-DP-rank chunks and
+    interleaved onto the strided lanes ``_local_wave_indices`` selects. This
+    keeps prefix subtrees intact on each DP rank while preserving wave-width
+    monotonicity, collective synchronization, and exact identity/strided
+    behavior for unshared batches.
+    """
+
+    item_count = len(items)
+    if item_count <= 2:
+        return None
+    if not all(_impl._is_forward_input(item) for item in items):
+        return None
+    flat_items = cast("Sequence[AnyForwardInput]", items)
+    if any(item.input_tokens.device.type != "cpu" for item in flat_items):
+        return None
+    if not active_groups:
+        return None
+
+    started = _impl.time.perf_counter()
+    try:
+        ordered_groups: list[tuple[tuple[int, ...], bool]] = []
+        any_shared_prefix = False
+        seen: set[int] = set()
+        for _group_key, group_indices in active_groups:
+            seen.update(group_indices)
+            if len(group_indices) == 1:
+                ordered_groups.append((group_indices, False))
+                continue
+            group_rows = tuple(
+                flat_items[index].input_tokens for index in group_indices
+            )
+            group_images = tuple(flat_items[index].images for index in group_indices)
+            summary = (
+                canonical_prefix_tree_dfs_order(group_rows, images=group_images)
+                if any(group_images)
+                else canonical_prefix_tree_dfs_order(group_rows)
+            )
+            any_shared_prefix = any_shared_prefix or summary.has_shared_prefix
+            ordered_groups.append(
+                (
+                    tuple(group_indices[pos] for pos in summary.order),
+                    summary.has_proper_shared_subtree,
+                )
+            )
+
+        if not any_shared_prefix and len(active_groups) <= 1:
+            return None
+
+        inactive = tuple(index for index in range(item_count) if index not in seen)
+        _, dp_size = self._dp_rank_and_size()
+
+        if dp_size <= 1:
+            order_list: list[int] = []
+            for group_order, _ in ordered_groups:
+                order_list.extend(group_order)
+            order_list.extend(inactive)
+            order = tuple(order_list)
+        else:
+            lanes: list[list[int]] = [[] for _ in range(dp_size)]
+            offset = 0
+            for group_order, has_proper_shared_subtree in ordered_groups:
+                group_len = len(group_order)
+                if has_proper_shared_subtree and group_len > 1:
+                    end = offset + group_len
+                    cursor = 0
+                    for dp_rank in range(dp_size):
+                        lane_count = (end - dp_rank + dp_size - 1) // dp_size - (
+                            offset - dp_rank + dp_size - 1
+                        ) // dp_size
+                        if lane_count > 0:
+                            lanes[dp_rank].extend(
+                                group_order[cursor : cursor + lane_count]
+                            )
+                            cursor += lane_count
+                    offset = end
+                else:
+                    for index in group_order:
+                        lanes[offset % dp_size].append(index)
+                        offset += 1
+            for index in inactive:
+                lanes[offset % dp_size].append(index)
+                offset += 1
+            order = tuple(
+                lanes[pos % dp_size][pos // dp_size] for pos in range(item_count)
+            )
+
+        if all(order[index] == index for index in range(item_count)):
+            return None
+        return order
+    finally:
+        self._planning_seconds_accum += _impl.time.perf_counter() - started
+
+
 def _forward_micro_batches(
     self: TrainerRank,
     inputs: Iterable[ForwardInputs],
@@ -87,20 +201,21 @@ def _forward_micro_batches(
     items = [_impl._materialize(item) for item in inputs]
     requests = list(_impl._flatten(items))
     self._validate_replicated_top_level_count(len(items), yield_empty=yield_empty)
-    for _, indices in self._group_active_request_indices(
-        requests, checkpoint=checkpoint
-    ):
+    active_groups = self._group_active_request_indices(requests, checkpoint=checkpoint)
+    for _, indices in active_groups:
         for index in indices:
             self._forward_item(requests[index])
     start = 0
     self._reset_planning_telemetry()
-    while start < len(items):
+    order = self._order_micro_batch_items(items, active_groups)
+    ordered_items = items if order is None else [items[index] for index in order]
+    while start < len(ordered_items):
         with _impl._telemetry_phase(
             "plan",
-            {"global_start": start, "global_remaining": len(items) - start},
+            {"global_start": start, "global_remaining": len(ordered_items) - start},
         ):
             candidate = self._select_next_micro_batch(
-                items, start, checkpoint=checkpoint
+                ordered_items, start, checkpoint=checkpoint
             )
         self._snapshot_planning_telemetry(candidate.plan, candidate.check)
         tracked_outputs: list[AnyForwardOutput] = []
@@ -142,7 +257,7 @@ def _forward_micro_batches(
         if backward is not None:
             backward.attach(tracked_outputs)
         stop = start + candidate.stats_global_count
-        if stop < len(items):
+        if stop < len(ordered_items):
             self._last_global_micro_batch_size = max(
                 self._last_global_micro_batch_size or 0,
                 candidate.stats_global_count,
@@ -150,7 +265,9 @@ def _forward_micro_batches(
             # Overlap next-wave planning with the caller's GPU time: the
             # width search seeds from the last wave's width, so pre-plan
             # that slice while this generator is suspended at the yield.
-            self._submit_speculative_wave_planning(items, stop, checkpoint=checkpoint)
+            self._submit_speculative_wave_planning(
+                ordered_items, stop, checkpoint=checkpoint
+            )
         self._snapshot_planning_telemetry(candidate.plan, candidate.check)
         try:
             with _impl._telemetry_phase(
@@ -161,7 +278,9 @@ def _forward_micro_batches(
                 yield _impl.MicroBatch(
                     inputs=candidate.inputs,
                     outputs=outputs,
-                    indices=candidate.indices,
+                    indices=candidate.indices
+                    if order is None
+                    else tuple(order[index] for index in candidate.indices),
                     stats=_impl.MicroBatchStats(
                         global_start=start,
                         global_stop=stop,
