@@ -49,7 +49,6 @@ from art.megatron.context_parallel.types import (
     TrainingStepWorkload,
 )
 from art.megatron.lora import LoRA, LoraLayout, apply_lora_adapters
-from art.megatron.megatron_patches import install_fast_frozen_output_backward
 from art.megatron.model_support.lora_disk import (
     load_adapter_config,
     load_lora_tensors_for_megatron,
@@ -438,7 +437,6 @@ def build_training_runtime(
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-    install_fast_frozen_output_backward()
     provider_bundle = prepare_provider_bundle(
         model_identifier
         or os.environ.get("MODEL_IDENTIFIER", DEFAULT_MODEL_IDENTIFIER),
