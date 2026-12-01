@@ -615,6 +615,40 @@ def test_no_grad_groups_keep_the_fallback_score_and_their_own_cache_key() -> Non
     )
 
 
+def test_calibrated_no_grad_groups_use_forward_only_table_and_distinct_cache_key() -> (
+    None
+):
+    """When a runtime has a certified forward-only table, no_grad groups use it
+    instead of falling back to version 1 and keep a distinct layout cache key."""
+
+    from art.trainer_rank._planner_cost import (
+        COEFFICIENT_VERSION,
+        GDN_MOE_H2048_FORWARD_ONLY_TABLE,
+        GDN_MOE_H2048_TABLE,
+    )
+
+    trainer = TrainerRank(_runtime())
+    trainer._coefficient_version = COEFFICIENT_VERSION
+    trainer._coefficient_table = GDN_MOE_H2048_TABLE.table_id
+    trainer._planner_coefficients = GDN_MOE_H2048_TABLE.coefficients_milli_us
+    trainer._forward_only_coefficient_version = COEFFICIENT_VERSION
+    trainer._forward_only_coefficient_table = GDN_MOE_H2048_FORWARD_ONLY_TABLE.table_id
+    trainer._forward_only_planner_coefficients = (
+        GDN_MOE_H2048_FORWARD_ONLY_TABLE.coefficients_milli_us
+    )
+
+    training = trainer._planner_topology_facts(grad_enabled=True)
+    inference = trainer._planner_topology_facts(grad_enabled=False)
+    assert training.coefficient_version == COEFFICIENT_VERSION
+    assert inference.coefficient_version == COEFFICIENT_VERSION
+    assert training.coefficient_table == GDN_MOE_H2048_TABLE.table_id
+    assert inference.coefficient_table == GDN_MOE_H2048_FORWARD_ONLY_TABLE.table_id
+    rows = (torch.arange(9), torch.arange(5))
+    assert trainer._layout_cache_key(rows, grad_enabled=True) != (
+        trainer._layout_cache_key(rows, grad_enabled=False)
+    )
+
+
 @pytest.mark.skipif(find_spec("megatron") is None, reason="requires Megatron")
 def test_hybridep_uses_maximum_cp_model_rows(
     monkeypatch: pytest.MonkeyPatch,
