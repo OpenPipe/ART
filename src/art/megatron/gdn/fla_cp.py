@@ -128,6 +128,115 @@ def chunk_gated_delta_rule_native_cp(
     )
 
 
+def chunk_gated_delta_rule_native_cp_with_snapshots(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor,
+    group: Any,
+    output_final_state: bool,
+    snapshot_slot_by_chunk: Tensor | None = None,
+    final_snapshot_slot_by_seq: Tensor | None = None,
+    num_snapshots: int = 0,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_cpu: Tensor | None = None,
+    lengths_by_rank_cpu: Tensor | None = None,
+    scale: float | None = None,
+    precomputed_local_initial: Tensor | None = None,
+    capture_local_initial: list[Tensor] | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor]:
+    """Run native FLA CP gated-delta recurrence with fused chunk-boundary FP32 snapshots."""
+    if group is None:
+        raise ValueError("native FLA CP GDN requires a process group")
+    if not dist.is_available() or not dist.is_initialized():  # ty: ignore[possibly-missing-attribute]
+        raise RuntimeError("torch.distributed must be initialized for native FLA CP")
+    if q.ndim != 4 or int(q.shape[0]) != 1:
+        raise ValueError(f"q must be [1, T, H, K], got {tuple(q.shape)}")
+    if tuple(k.shape) != tuple(q.shape):
+        raise ValueError(f"k shape must match q, got {tuple(k.shape)}")
+    if v.ndim != 4 or tuple(v.shape[:3]) != tuple(q.shape[:3]):
+        raise ValueError(f"v must be [1, T, H, V], got {tuple(v.shape)}")
+    if tuple(g.shape) != tuple(q.shape[:3]):
+        raise ValueError(f"g must be [1, T, H], got {tuple(g.shape)}")
+    if tuple(beta.shape) != tuple(q.shape[:3]):
+        raise ValueError(f"beta must be [1, T, H], got {tuple(beta.shape)}")
+    if int(q.shape[1]) <= 0:
+        raise ValueError("native FLA CP GDN currently requires non-empty rank shards")
+    if initial_state.ndim != 4:
+        raise ValueError(
+            f"initial_state must be [N, H, K, V], got {tuple(initial_state.shape)}"
+        )
+    if cu_seqlens is None and int(initial_state.shape[0]) != 1:
+        raise ValueError("single-chain native FLA CP requires one initial state")
+    if cu_seqlens is not None:
+        if cu_seqlens_cpu is None:
+            raise ValueError("native FLA CP varlen requires CPU cu_seqlens metadata")
+        if cu_seqlens.ndim != 1 or cu_seqlens_cpu.ndim != 1:
+            raise ValueError("cu_seqlens and cu_seqlens_cpu must be rank 1")
+        if cu_seqlens_cpu.device.type != "cpu":
+            raise ValueError("native FLA CP cu_seqlens_cpu must stay on CPU")
+        if int(cu_seqlens.numel()) != int(initial_state.shape[0]) + 1:
+            raise ValueError(
+                "cu_seqlens entries must equal initial_state batch + 1, got "
+                f"{int(cu_seqlens.numel())} and {int(initial_state.shape[0])}"
+            )
+        if int(cu_seqlens_cpu.numel()) != int(cu_seqlens.numel()):
+            raise ValueError(
+                "cu_seqlens_cpu entries must match cu_seqlens, got "
+                f"{int(cu_seqlens_cpu.numel())} and {int(cu_seqlens.numel())}"
+            )
+    if tuple(initial_state.shape[1:3]) != tuple(q.shape[2:4]):
+        raise ValueError(
+            "initial_state H/K must match q, got "
+            f"{tuple(initial_state.shape)} for q {tuple(q.shape)}"
+        )
+    if int(initial_state.shape[-1]) != int(v.shape[-1]):
+        raise ValueError(
+            "initial_state V must match v, got "
+            f"{tuple(initial_state.shape)} for v {tuple(v.shape)}"
+        )
+    if scale is None:
+        scale = float(k.shape[-1] ** -0.5)
+    if lengths_by_rank_cpu is None:
+        raise ValueError("native FLA CP requires static all-rank sequence lengths")
+    if lengths_by_rank_cpu.device.type != "cpu":
+        raise ValueError("native FLA CP lengths_by_rank_cpu must stay on CPU")
+    if tuple(lengths_by_rank_cpu.shape) != (
+        dist.get_world_size(group),  # ty: ignore[possibly-missing-attribute]
+        int(initial_state.shape[0]),
+    ):
+        raise ValueError(
+            "native FLA CP lengths_by_rank_cpu must be [world_size, segments], got "
+            f"{tuple(lengths_by_rank_cpu.shape)}"
+        )
+    if not _fla_chunk_boundaries_aligned_cpu(lengths_by_rank_cpu):
+        raise ValueError(
+            "native FLA CP GDN requires 64-token aligned non-final rank "
+            f"boundaries; lengths_by_rank={lengths_by_rank_cpu.tolist()}"
+        )
+    return _NativeCpChunkGatedDeltaRuleWithSnapshots.apply(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        group,
+        bool(output_final_state),
+        float(scale),
+        snapshot_slot_by_chunk,
+        final_snapshot_slot_by_seq,
+        int(num_snapshots),
+        precomputed_local_initial,
+        capture_local_initial,
+    )
+
+
 def _fla_chunk_boundaries_aligned_cpu(lengths_by_rank: Tensor) -> bool:
     if int(lengths_by_rank.shape[0]) <= 1:
         return True
@@ -378,6 +487,339 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             dg.to(g),
             db.to(beta),
             None if dh0 is None else dh0.to(local_initial),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        initial_state: Tensor,
+        cu_seqlens: Tensor | None,
+        cu_seqlens_cpu: Tensor | None,
+        group: Any,
+        output_final_state: bool,
+        scale: float,
+        snapshot_slot_by_chunk: Tensor | None,
+        final_snapshot_slot_by_seq: Tensor | None,
+        num_snapshots: int,
+        precomputed_local_initial: Tensor | None = None,
+        capture_local_initial: list[Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor | None, Tensor]:
+        ensure_blackwell_fwd_h_configs()
+        ensure_tilelang_varlen_bwd()
+        from fla.ops.common.chunk_o import chunk_fwd_o
+        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
+        from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+
+        from .fla_hld_kernels import chunk_gated_delta_rule_fwd_h_with_snapshots
+
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = g.contiguous()
+        beta = beta.contiguous()
+        initial_state = initial_state.contiguous()
+        if cu_seqlens is not None:
+            cu_seqlens = cu_seqlens.contiguous()
+
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        chunk_local_cumsum = cast(Any, chunk_local_cumsum)
+        chunk_fwd_o = cast(Any, chunk_fwd_o)
+        chunk_gated_delta_rule_fwd_intra = cast(Any, chunk_gated_delta_rule_fwd_intra)
+        g_cumsum = chunk_local_cumsum(
+            g,
+            chunk_size=64,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        w, u, a = chunk_gated_delta_rule_fwd_intra(
+            k=k,
+            v=v,
+            g=g_cumsum,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_exp2=False,
+        )
+        if (
+            precomputed_local_initial is not None
+            and tuple(precomputed_local_initial.shape) == tuple(initial_state.shape)
+            and precomputed_local_initial.device == initial_state.device
+        ):
+            local_initial = precomputed_local_initial.float().contiguous()
+        else:
+            summary = _fwd_summary(k=k, w=w, u=u, g=g_cumsum, cu_seqlens=cu_seqlens)
+            local_initial = _compute_fwd_local_initial(summary, initial_state, group)
+            if (
+                capture_local_initial is not None
+                and int(local_initial.numel()) * int(local_initial.element_size())
+                <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
+            ):
+                capture_local_initial.append(local_initial.detach())
+        h, v_new, local_final_state, snapshots = (
+            chunk_gated_delta_rule_fwd_h_with_snapshots(
+                k=k,
+                w=w,
+                u=u,
+                g=g_cumsum,
+                initial_state=local_initial,
+                output_final_state=output_final_state,
+                snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+                num_snapshots=int(num_snapshots),
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                use_exp2=False,
+            )
+        )
+        out = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v_new,
+            h=h,
+            g=g_cumsum,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_exp2=False,
+        )
+        final_state = (
+            _broadcast_chain_final_state(local_final_state, group)
+            if output_final_state
+            else None
+        )
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            g_cumsum,
+            beta,
+            a,
+            local_initial,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
+        )
+        ctx.cu_seqlens = cu_seqlens
+        ctx.chunk_indices = chunk_indices
+        ctx.group = group
+        ctx.scale = scale
+        ctx.output_final_state = output_final_state
+        return out.to(q.dtype), final_state, snapshots
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
+        ensure_blackwell_fwd_h_configs()
+        ensure_tilelang_varlen_bwd()
+        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+        from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local
+        from fla.ops.gated_delta_rule.wy_fast import (
+            prepare_wy_repr_bwd,
+            recompute_w_u_fwd,
+        )
+        from fla.ops.utils import chunk_local_cumsum
+
+        from .fla_hld_kernels import (
+            chunk_gated_delta_rule_bwd_dhu_with_snapshots,
+            pre_process_bwd_summary_with_snapshots,
+        )
+
+        (
+            q,
+            k,
+            v,
+            g,
+            beta,
+            a,
+            local_initial,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
+        ) = ctx.saved_tensors
+        do = grad_outputs[0]
+        if do is None:
+            do = v.new_zeros(v.shape)
+        else:
+            do = do.contiguous()
+        dht = grad_outputs[1]
+        d_snapshots = grad_outputs[2]
+        has_d_snapshots = (
+            d_snapshots is not None
+            and int(d_snapshots.shape[0]) > 0
+            and (
+                snapshot_slot_by_chunk is not None
+                or final_snapshot_slot_by_seq is not None
+            )
+        )
+        d_snapshots_f32 = (
+            d_snapshots.contiguous().float()
+            if has_d_snapshots and d_snapshots is not None
+            else None
+        )
+
+        do = cast(Tensor, do)
+        recompute_w_u_fwd_any = cast(Any, recompute_w_u_fwd)
+        chunk_bwd_dv_local_any = cast(Any, chunk_bwd_dv_local)
+        chunk_bwd_dqkwg_any = cast(Any, chunk_bwd_dqkwg)
+        prepare_wy_repr_bwd_any = cast(Any, prepare_wy_repr_bwd)
+        chunk_local_cumsum_any = cast(Any, chunk_local_cumsum)
+
+        w, u = recompute_w_u_fwd_any(
+            k=k,
+            v=v,
+            beta=beta,
+            A=a,
+            g=g,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dv_local = chunk_bwd_dv_local_any(
+            q=q,
+            k=k,
+            g=g,
+            do=do,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        external_dht = (
+            _external_final_state_grad(
+                dht,
+                local_initial,
+                group=ctx.group,
+                enabled=True,
+            )
+            if ctx.output_final_state
+            else None
+        )
+        if d_snapshots_f32 is not None:
+            bwd_summary = pre_process_bwd_summary_with_snapshots(
+                q=q,
+                k=k,
+                w=w,
+                g=g,
+                do=do,
+                dv=dv_local,
+                d_snapshots=d_snapshots_f32,
+                snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+                cu_seqlens=ctx.cu_seqlens,
+                scale=ctx.scale,
+            )
+        else:
+            bwd_summary = _bwd_summary(
+                q=q,
+                k=k,
+                w=w,
+                g=g,
+                do=do,
+                dv=dv_local,
+                scale=ctx.scale,
+                cu_seqlens=ctx.cu_seqlens,
+            )
+        need_dh0 = bool(ctx.needs_input_grad[5])
+        local_dht, dh0 = _compute_bwd_local_dht_and_dh0(
+            bwd_summary,
+            external_dht,
+            reference=local_initial,
+            group=ctx.group,
+            need_dh0=need_dh0,
+        )
+        if local_dht is None:
+            local_dht = local_initial.new_zeros(
+                local_initial.shape, dtype=torch.float32
+            )
+        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=local_initial,
+            output_final_state=False,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dh, _dh0, dv = chunk_gated_delta_rule_bwd_dhu_with_snapshots(
+            q=q,
+            k=k,
+            w=w,
+            g=g,
+            h0=local_initial,
+            dht=local_dht,
+            d_snapshots=d_snapshots_f32,
+            snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+            do=do,
+            dv=dv_local,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dq, dk, dw, dg = chunk_bwd_dqkwg_any(
+            q=q,
+            k=k,
+            v=v_new,
+            w=w,
+            g=g,
+            h=h,
+            dv=dv,
+            do=do,
+            dh=dh,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dk2, dv, db, dg2 = prepare_wy_repr_bwd_any(
+            k=k,
+            v=v,
+            beta=beta,
+            g=g,
+            A=a,
+            dw=dw,
+            du=dv,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=False,
+        )
+        dk.add_(dk2)
+        dg.add_(dg2)
+        dg = chunk_local_cumsum_any(
+            dg,
+            chunk_size=64,
+            reverse=True,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+        )
+        return (
+            dq.to(q),
+            dk.to(k),
+            dv.to(v),
+            dg.to(g),
+            db.to(beta),
+            None if dh0 is None else dh0.to(local_initial),
+            None,
+            None,
+            None,
             None,
             None,
             None,
