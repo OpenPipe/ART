@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import os
 import sys
 from typing import TYPE_CHECKING, Any
@@ -64,6 +65,21 @@ def install_te_cutlass_grouped_gemm_guard() -> None:
                     tensor.zero_()
             empty = [_torch().empty(0, device=out[0].device)] * len(A)
             return out, empty, empty
+        sm10x_result = _try_sm10x_torch_grouped_mm(
+            A=A,
+            B=B,
+            out=out,
+            quantization_params=quantization_params,
+            out_dtype=out_dtype,
+            layout=layout,
+            m_splits=m_splits,
+            gelu=gelu,
+            accumulate=accumulate,
+            use_bias=use_bias,
+            single_output=single_output,
+        )
+        if sm10x_result is not None:
+            return sm10x_result
         return original(
             A,
             B,
@@ -130,7 +146,11 @@ def _te_cutlass_grouped_gemm_fallback_reason(
     use_bias: bool,
 ) -> str | None:
     torch = _torch()
-    # TE 2.14 adds BF16 grouped GEMM through cuBLAS 13.2 on SM100 and newer.
+    # On Hopper (SM90), TE dispatches CUTLASS grouped GEMM directly. On Blackwell
+    # SM100/SM103, TE's `general_grouped_gemm` loops per-expert cuBLASLt calls,
+    # so `_try_sm10x_torch_grouped_mm` routes eligible BF16 TN/NN calls through
+    # PyTorch's single-launch CUTLASS 3.x SM10x `torch._grouped_mm` kernel while
+    # cuBLAS 13.3+ also unlocks TE's `nvte_grouped_gemm` GroupedTensor path.
     if not A or not B or not out:
         return "A, B, and out must all be non-empty"
     if len(layout) < 2:
@@ -160,7 +180,7 @@ def _te_cutlass_grouped_gemm_fallback_reason(
     return _uniform_b_k128_reason(B, transb=layout[1] == "T")
 
 
-def _grouped_gemm_device_reason(tensor: torch.Tensor) -> str | None:
+def _grouped_gemm_device_capability(tensor: torch.Tensor) -> tuple[int, int]:
     torch = _torch()
     device = getattr(tensor, "device", None)
     device_index = torch.cuda.current_device()
@@ -170,12 +190,224 @@ def _grouped_gemm_device_reason(tensor: torch.Tensor) -> str | None:
     if capability is None:
         capability = torch.cuda.get_device_capability(device_index)
         _DEVICE_CAPABILITIES[device_index] = capability
+    return capability
+
+
+def _grouped_gemm_device_reason(tensor: torch.Tensor) -> str | None:
+    capability = _grouped_gemm_device_capability(tensor)
     if capability != (9, 0) and capability < (10, 0):
+        device = getattr(tensor, "device", None)
+        device_index = (
+            (0 if device.index is None else device.index)
+            if isinstance(device, _torch().device) and device.type == "cuda"
+            else _torch().cuda.current_device()
+        )
         return (
             f"CUDA device {device_index} has capability {capability}, "
             "not SM90 or SM100+"
         )
     return None
+
+
+def _is_plain_tensor_or_param(tensor: Any) -> bool:
+    torch = _torch()
+    return type(tensor) in (torch.Tensor, torch.nn.Parameter)
+
+
+def _as_contiguous_3d_view(tensors: list[torch.Tensor]) -> torch.Tensor | None:
+    """Return a zero-copy `[E, R, C]` view if `tensors` share one contiguous backing storage."""
+    if not tensors:
+        return None
+    t0 = tensors[0]
+    if not _is_plain_tensor_or_param(t0) or t0.ndim != 2 or not t0.is_contiguous():
+        return None
+    rows, cols = int(t0.shape[0]), int(t0.shape[1])
+    elem_stride = rows * cols
+    storage = t0.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    base_ptr = t0.data_ptr()
+    elem_size = t0.element_size()
+    step_bytes = elem_stride * elem_size
+    if (
+        storage.nbytes()
+        < (t0.storage_offset() + len(tensors) * elem_stride) * elem_size
+    ):
+        return None
+    for idx, tensor in enumerate(tensors):
+        if (
+            not _is_plain_tensor_or_param(tensor)
+            or tensor.ndim != 2
+            or tensor.shape[0] != rows
+            or tensor.shape[1] != cols
+            or tensor.dtype is not t0.dtype
+            or tensor.device != t0.device
+            or not tensor.is_contiguous()
+            or tensor.untyped_storage().data_ptr() != storage_ptr
+            or tensor.data_ptr() != base_ptr + idx * step_bytes
+        ):
+            return None
+    return _torch().as_strided(
+        t0,
+        size=(len(tensors), rows, cols),
+        stride=(elem_stride, cols, 1),
+        storage_offset=t0.storage_offset(),
+    )
+
+
+def _resolve_contiguous_3d_weights(
+    tensors: list[torch.Tensor],
+) -> torch.Tensor | None:
+    """Return a contiguous `[E, R, C]` weight tensor, packing frozen Parameters once in-place."""
+    view = _as_contiguous_3d_view(tensors)
+    if view is not None:
+        return view
+    torch = _torch()
+    if not tensors or not all(
+        type(t) is torch.nn.Parameter and not t.requires_grad for t in tensors
+    ):
+        return None
+    t0 = tensors[0]
+    if t0.ndim != 2:
+        return None
+    rows, cols = int(t0.shape[0]), int(t0.shape[1])
+    if any(
+        t.ndim != 2
+        or t.shape[0] != rows
+        or t.shape[1] != cols
+        or t.dtype is not t0.dtype
+        or t.device != t0.device
+        for t in tensors
+    ):
+        return None
+    packed = torch.stack([t.contiguous() for t in tensors], dim=0).contiguous()
+    for idx, tensor in enumerate(tensors):
+        tensor.data = packed[idx]
+    return packed
+
+
+def _as_contiguous_2d_view(tensors: list[torch.Tensor]) -> torch.Tensor | None:
+    """Return a zero-copy `[total_rows, C]` view across contiguous non-empty 2D slices."""
+    non_empty = [t for t in tensors if t.numel() > 0]
+    if not non_empty:
+        return None
+    t0 = non_empty[0]
+    if not _is_plain_tensor_or_param(t0) or t0.ndim != 2 or not t0.is_contiguous():
+        return None
+    cols = int(t0.shape[1])
+    storage = t0.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    expected_ptr = t0.data_ptr()
+    elem_size = t0.element_size()
+    total_rows = 0
+    for tensor in non_empty:
+        if (
+            not _is_plain_tensor_or_param(tensor)
+            or tensor.ndim != 2
+            or tensor.shape[1] != cols
+            or tensor.dtype is not t0.dtype
+            or tensor.device != t0.device
+            or not tensor.is_contiguous()
+            or tensor.untyped_storage().data_ptr() != storage_ptr
+            or tensor.data_ptr() != expected_ptr
+        ):
+            return None
+        rows = int(tensor.shape[0])
+        total_rows += rows
+        expected_ptr += rows * cols * elem_size
+    if storage.nbytes() < (t0.storage_offset() + total_rows * cols) * elem_size:
+        return None
+    return _torch().as_strided(
+        t0,
+        size=(total_rows, cols),
+        stride=(cols, 1),
+        storage_offset=t0.storage_offset(),
+    )
+
+
+def _try_sm10x_torch_grouped_mm(
+    *,
+    A: list[torch.Tensor],
+    B: list[torch.Tensor],
+    out: list[torch.Tensor],
+    quantization_params: list[Any | None],
+    out_dtype: torch.dtype,
+    layout: str,
+    m_splits: list[int] | None,
+    gelu: bool,
+    accumulate: bool,
+    use_bias: bool,
+    single_output: bool,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]] | None:
+    """Dispatch SM100/SM103 BF16 TN/NN grouped GEMMs via single-launch `torch._grouped_mm`."""
+    torch = _torch()
+    grouped_mm = getattr(torch, "_grouped_mm", None)
+    if grouped_mm is None or gelu or use_bias or layout not in ("TN", "NN"):
+        return None
+    if not A or not B or not out or len(A) != len(B):
+        return None
+    if any(q is not None for q in quantization_params):
+        return None
+    if out_dtype is not torch.bfloat16 or A[0].dtype is not torch.bfloat16:
+        return None
+    if not A[0].is_cuda:
+        return None
+    if _grouped_gemm_device_capability(A[0])[0] != 10:
+        return None
+    splits = (
+        [int(s) for s in m_splits]
+        if m_splits is not None
+        else [int(b.shape[0]) for b in B]
+    )
+    if len(splits) != len(A) or any(s < 0 for s in splits) or not any(splits):
+        return None
+    if int(A[0].shape[0]) % 8 != 0 or int(A[0].shape[1]) % 8 != 0:
+        return None
+
+    with torch.no_grad():
+        w_3d = _resolve_contiguous_3d_weights(A)
+        if w_3d is None:
+            return None
+        x_2d = _as_contiguous_2d_view(B)
+        if x_2d is None or x_2d.dtype is not torch.bfloat16:
+            return None
+        out_2d = (
+            out[0] if (single_output and len(out) == 1) else _as_contiguous_2d_view(out)
+        )
+        if (
+            out_2d is None
+            or not _is_plain_tensor_or_param(out_2d)
+            or not out_2d.is_contiguous()
+            or out_2d.dtype is not torch.bfloat16
+        ):
+            return None
+
+        expected_k = int(w_3d.shape[2]) if layout == "TN" else int(w_3d.shape[1])
+        expected_n = int(w_3d.shape[1]) if layout == "TN" else int(w_3d.shape[2])
+        total_rows = sum(splits)
+        if (
+            x_2d.device != w_3d.device
+            or out_2d.device != w_3d.device
+            or int(x_2d.shape[0]) != total_rows
+            or int(x_2d.shape[1]) != expected_k
+            or int(out_2d.shape[0]) != total_rows
+            or int(out_2d.shape[1]) != expected_n
+        ):
+            return None
+
+        offs = torch.tensor(
+            list(itertools.accumulate(splits)),
+            dtype=torch.int32,
+            device=x_2d.device,
+        )
+        rhs = w_3d.transpose(1, 2) if layout == "TN" else w_3d
+        res = grouped_mm(x_2d, rhs, offs=offs)
+        if accumulate:
+            out_2d.add_(res)
+        else:
+            out_2d.copy_(res)
+
+    empty = [torch.empty(0, device=out_2d.device)] * len(A)
+    return out, empty, empty
 
 
 def _tensor_dtype(tensor: torch.Tensor, name: str) -> torch.dtype | str:

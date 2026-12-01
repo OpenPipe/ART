@@ -275,7 +275,7 @@ conflicts = [
 override-dependencies = [
     "click==8.2.0",
     "numpy<2",
-    "nvidia-cublas==13.2.2.2 ; sys_platform == 'linux'",
+    "nvidia-cublas==13.4.3.11 ; sys_platform == 'linux'",
     "nvidia-resiliency-ext<0.5",
 ]
 

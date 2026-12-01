@@ -148,3 +148,214 @@ def test_fallback_refusal_is_unchanged(te_gemm, monkeypatch, m_splits) -> None:
     with pytest.raises(RuntimeError, match="fallback path: test reason"):
         _run(m_splits)
     assert te_gemm == []
+
+
+def _fake_grouped_mm_cpu(
+    x_2d: torch.Tensor, rhs_3d: torch.Tensor, *, offs: torch.Tensor
+) -> torch.Tensor:
+    """Reference CPU implementation matching `torch._grouped_mm(x, rhs, offs=offs)`."""
+    ends = [int(v) for v in offs.tolist()]
+    starts = [0, *ends[:-1]]
+    parts = []
+    for idx, (s, e) in enumerate(zip(starts, ends, strict=True)):
+        if e > s:
+            parts.append(x_2d[s:e] @ rhs_3d[idx])
+    return torch.cat(parts, dim=0)
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("single_output", [True, False])
+def test_sm10x_torch_grouped_mm_packs_frozen_params_and_matches_exact_matmul(
+    te_gemm,
+    monkeypatch: pytest.MonkeyPatch,
+    capability: tuple[int, int],
+    single_output: bool,
+) -> None:
+    """SM100/SM103 BF16 TN/NN calls coalesce frozen expert Parameters once in-place
+    and dispatch through single-launch `torch._grouped_mm`, handling zero-token experts."""
+    torch.manual_seed(0)
+    experts, k_dim, n_dim = 4, 16, 8
+    m_splits = [0, 3, 0, 5]
+    total_m = sum(m_splits)
+
+    # Separately allocated frozen nn.Parameters (mirrors te.GroupedLinear in LoRA mode).
+    weights = [
+        torch.nn.Parameter(
+            torch.randn(n_dim, k_dim, dtype=torch.bfloat16) * 0.1, requires_grad=False
+        )
+        for _ in range(experts)
+    ]
+    storage_ptrs_before = {w.untyped_storage().data_ptr() for w in weights}
+    assert len(storage_ptrs_before) == experts
+
+    x = torch.randn(total_m, k_dim, dtype=torch.bfloat16)
+    dy = torch.randn(total_m, n_dim, dtype=torch.bfloat16)
+    y_buf = torch.empty(total_m, n_dim, dtype=torch.bfloat16)
+    dx_buf = torch.empty(total_m, k_dim, dtype=torch.bfloat16)
+
+    gmm_calls: list[tuple[tuple[int, ...], tuple[int, ...], list[int]]] = []
+
+    def _recording_grouped_mm(
+        x_2d: torch.Tensor, rhs_3d: torch.Tensor, *, offs: torch.Tensor
+    ) -> torch.Tensor:
+        gmm_calls.append((tuple(x_2d.shape), tuple(rhs_3d.shape), offs.tolist()))
+        return _fake_grouped_mm_cpu(x_2d, rhs_3d, offs=offs)
+
+    monkeypatch.setattr(torch, "_grouped_mm", _recording_grouped_mm, raising=False)
+    monkeypatch.setattr(guard, "_grouped_gemm_device_capability", lambda _t: capability)
+    # Bypass CUDA device check so the SM10x dispatch logic is exercised on CPU CI.
+    orig_is_cuda = torch.Tensor.is_cuda
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    try:
+        gemm = sys.modules["transformer_engine.pytorch.cpp_extensions.gemm"]
+        x_list = list(torch.split(x, m_splits, dim=0))
+        y_arg = [y_buf] if single_output else list(torch.split(y_buf, m_splits, dim=0))
+        gemm.general_grouped_gemm(
+            weights,
+            x_list,
+            y_arg,
+            [None] * experts,
+            torch.bfloat16,
+            layout="TN",
+            m_splits=m_splits,
+            single_output=single_output,
+        )
+
+        # Frozen expert Parameters were packed in-place into one shared storage.
+        storage_ptrs_after = {w.untyped_storage().data_ptr() for w in weights}
+        assert len(storage_ptrs_after) == 1
+
+        # Backward dgrad (layout="NN") reuses the exact packed storage with zero copy.
+        dy_list = list(torch.split(dy, m_splits, dim=0))
+        dx_arg = (
+            [dx_buf] if single_output else list(torch.split(dx_buf, m_splits, dim=0))
+        )
+        gemm.general_grouped_gemm(
+            weights,
+            dy_list,
+            dx_arg,
+            [None] * experts,
+            torch.bfloat16,
+            layout="NN",
+            m_splits=m_splits,
+            grad=True,
+            single_output=single_output,
+        )
+    finally:
+        monkeypatch.setattr(torch.Tensor, "is_cuda", orig_is_cuda)
+
+    assert te_gemm == []
+    assert gmm_calls == [
+        ((total_m, k_dim), (experts, k_dim, n_dim), [0, 3, 3, 8]),
+        ((total_m, n_dim), (experts, n_dim, k_dim), [0, 3, 3, 8]),
+    ]
+    ref_y = torch.cat(
+        [x_list[i] @ weights[i].T for i in range(experts) if m_splits[i] > 0], dim=0
+    )
+    ref_dx = torch.cat(
+        [dy_list[i] @ weights[i] for i in range(experts) if m_splits[i] > 0], dim=0
+    )
+    assert torch.equal(y_buf, ref_y)
+    assert torch.equal(dx_buf, ref_dx)
+
+
+def test_sm10x_torch_grouped_mm_skips_non_sm10_and_trainable_fragmented_weights(
+    te_gemm,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM90/SM120 and trainable non-contiguous weights must fall through to TE untouched."""
+    experts, k_dim, n_dim = 4, 16, 8
+    m_splits = [2, 2, 2, 2]
+    total_m = sum(m_splits)
+    x = torch.randn(total_m, k_dim, dtype=torch.bfloat16)
+    out = torch.empty(total_m, n_dim, dtype=torch.bfloat16)
+
+    gmm_called = False
+
+    def _fail_grouped_mm(*_args, **_kwargs):
+        nonlocal gmm_called
+        gmm_called = True
+        raise AssertionError("should not invoke torch._grouped_mm")
+
+    monkeypatch.setattr(torch, "_grouped_mm", _fail_grouped_mm, raising=False)
+    orig_is_cuda = torch.Tensor.is_cuda
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    try:
+        gemm = sys.modules["transformer_engine.pytorch.cpp_extensions.gemm"]
+        # 1. Non-SM10x (Hopper SM90, SM120) stays on TE even with contiguous 3D weights.
+        w_contig = torch.randn(experts, n_dim, k_dim, dtype=torch.bfloat16)
+        for cap in ((9, 0), (12, 0)):
+            monkeypatch.setattr(
+                guard, "_grouped_gemm_device_capability", lambda _t, _c=cap: _c
+            )
+            gemm.general_grouped_gemm(
+                list(w_contig.unbind(0)),
+                list(torch.split(x, m_splits, dim=0)),
+                [out],
+                [None] * experts,
+                torch.bfloat16,
+                layout="TN",
+                m_splits=m_splits,
+                single_output=True,
+            )
+
+        # 2. Trainable separately allocated Parameters on SM103 are NEVER mutated in-place.
+        monkeypatch.setattr(
+            guard, "_grouped_gemm_device_capability", lambda _t: (10, 3)
+        )
+        trainable_w = [
+            torch.nn.Parameter(
+                torch.randn(n_dim, k_dim, dtype=torch.bfloat16), requires_grad=True
+            )
+            for _ in range(experts)
+        ]
+        ptrs_before = [w.untyped_storage().data_ptr() for w in trainable_w]
+        gemm.general_grouped_gemm(
+            trainable_w,
+            list(torch.split(x, m_splits, dim=0)),
+            [out],
+            [None] * experts,
+            torch.bfloat16,
+            layout="TN",
+            m_splits=m_splits,
+            single_output=True,
+        )
+        assert [w.untyped_storage().data_ptr() for w in trainable_w] == ptrs_before
+    finally:
+        monkeypatch.setattr(torch.Tensor, "is_cuda", orig_is_cuda)
+
+    assert gmm_called is False
+    assert len(te_gemm) == 3
+
+
+def test_as_contiguous_3d_view_rejects_distinct_storages_and_accepts_unbound_3d() -> (
+    None
+):
+    w3d = torch.randn(4, 8, 16, dtype=torch.bfloat16)
+    view = guard._as_contiguous_3d_view(list(w3d.unbind(0)))
+    assert view is not None
+    assert view.shape == (4, 8, 16)
+    assert view.data_ptr() == w3d.data_ptr()
+
+    separate = [torch.randn(8, 16, dtype=torch.bfloat16) for _ in range(4)]
+    assert guard._as_contiguous_3d_view(separate) is None
+
+
+def test_cuda13_cublas_pin_meets_te_214_grouped_gemm_requirement() -> None:
+    """TE 2.14.1 `nvte_grouped_gemm` requires cuBLAS >= 13.3 (`130300`)."""
+    from pathlib import Path
+    import re
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in ("pyproject.toml", "megatron_runtime/pyproject.toml"):
+        data = tomllib.loads((repo_root / rel).read_text(encoding="utf-8"))
+        overrides = data["tool"]["uv"]["override-dependencies"]
+        matches = [o for o in overrides if o.startswith("nvidia-cublas==")]
+        assert len(matches) == 1, (
+            f"{rel}: expected one nvidia-cublas override, got {matches}"
+        )
+        m = re.match(r"nvidia-cublas==(\d+)\.(\d+)\.", matches[0])
+        assert m is not None, matches[0]
+        major, minor = int(m.group(1)), int(m.group(2))
+        assert (major, minor) >= (13, 3), f"{rel} pins {matches[0]} (< 13.3)"
