@@ -13,7 +13,7 @@ also lets the circular import resolve lazily.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -3284,6 +3284,48 @@ def _gdn_segment_layer_bytes(self: TrainerRank) -> float:
     )
 
 
+_EXPANDABLE_REUSABLE_FACTOR = 0.95
+_EXPANDABLE_REUSABLE_CACHE_ENV = "ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE"
+
+
+def _is_expandable_segments_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when PyTorch's CUDA allocator config enables expandable_segments.
+
+    Matches PyTorch precedence (``PYTORCH_CUDA_ALLOC_CONF`` over
+    ``PYTORCH_ALLOC_CONF``) and honors the last ``expandable_segments:<bool>``
+    entry in a comma-separated list. Can be disabled via
+    ``ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE=0``.
+    """
+    source = _impl.os.environ if env is None else env
+    if source.get(_EXPANDABLE_REUSABLE_CACHE_ENV, "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+    raw = (
+        source["PYTORCH_CUDA_ALLOC_CONF"]
+        if "PYTORCH_CUDA_ALLOC_CONF" in source
+        else source.get("PYTORCH_ALLOC_CONF", "")
+    )
+    enabled = False
+    for token in str(raw).split(","):
+        item = token.strip()
+        if not item or ":" not in item:
+            continue
+        key, val = item.split(":", 1)
+        if key.strip().lower() == "expandable_segments":
+            enabled = val.strip().lower() in {"true", "1", "yes", "on"}
+    return enabled
+
+
+def _valid_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _available_memory_bytes(
     self: TrainerRank, sample: dict[str, Any] | None = None
 ) -> int:
@@ -3291,24 +3333,62 @@ def _available_memory_bytes(
         return 1 << 60
     free, total = _impl.torch.cuda.mem_get_info(self.device)
     allocator = _impl.torch.cuda.get_allocator_backend()
+    reserve = int(total * _impl._MEMORY_RESERVE_FRACTION)
     stats = None
+    reserved = 0
     if allocator == "native":
-        # Cached bytes are not physical free memory. This sample does not
-        # reserve memory for execution or the caller's later backward.
-        if sample is None:
+        # Without expandable_segments, cached native slabs can suffer fixed-block
+        # fragmentation and are not credited as physical free memory. Under
+        # expandable_segments:True (CUDA VMM 2 MiB chunks), credit unfragmented,
+        # non-pending cached blocks once physical free memory covers the reserve.
+        expandable = _is_expandable_segments_enabled()
+        mem_stats_fn = getattr(_impl.torch.cuda, "memory_stats", None)
+        if sample is None and (not expandable or not callable(mem_stats_fn)):
             allocated = int(_impl.torch.cuda.memory_allocated(self.device))
+            reusable_reserved = 0
         else:
             # memory_allocated uses this same stats read. Retain its other
             # already-returned fields without another allocator query.
-            stats = _impl.torch.cuda.memory_stats(self.device)
-            allocated = int(stats.get("allocated_bytes.all.current", 0))
-        reusable_reserved = 0
+            stats = (
+                mem_stats_fn(self.device)
+                if callable(mem_stats_fn)
+                else _impl.torch.cuda.memory_stats(self.device)
+            )
+            allocated_raw = _valid_non_negative_int(
+                stats.get("allocated_bytes.all.current")
+            )
+            allocated = (
+                int(_impl.torch.cuda.memory_allocated(self.device))
+                if allocated_raw is None
+                else allocated_raw
+            )
+            reusable_reserved = 0
+            if expandable and int(free) >= reserve:
+                active_raw = _valid_non_negative_int(
+                    stats.get("active_bytes.all.current")
+                )
+                reserved_raw = _valid_non_negative_int(
+                    stats.get("reserved_bytes.all.current")
+                )
+                inactive_split_raw = _valid_non_negative_int(
+                    stats.get("inactive_split_bytes.all.current")
+                )
+                if (
+                    allocated_raw is not None
+                    and active_raw is not None
+                    and reserved_raw is not None
+                    and inactive_split_raw is not None
+                    and allocated_raw <= active_raw <= reserved_raw
+                ):
+                    reusable_reserved = int(
+                        _EXPANDABLE_REUSABLE_FACTOR
+                        * max(0, reserved_raw - active_raw - inactive_split_raw)
+                    )
     else:
         # Preserve the previous, unqualified policy for other backends.
         allocated = int(_impl.torch.cuda.memory_allocated(self.device))
         reserved = int(_impl.torch.cuda.memory_reserved(self.device))
         reusable_reserved = max(0, reserved - allocated)
-    reserve = int(total * _impl._MEMORY_RESERVE_FRACTION)
     available = max(0, int(free) + reusable_reserved - reserve)
     test_cap = None
     if _impl.os.environ.get(_impl._TEST_HOOKS_ENV) == "1":

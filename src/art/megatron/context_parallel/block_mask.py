@@ -90,6 +90,36 @@ def _build_interval_mask_mod(
         delta = q_pos_tensor[query_idx] - k_pos_tensor[kv_idx]
         return allowed & (delta >= 0) & (delta < int(sliding_window))
 
+    if sliding_window is None:
+        setattr(
+            mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+            ),
+        )
+        setattr(mask_mod, "_art_sliding_window", None)
+    else:
+        assert q_pos_tensor is not None and k_pos_tensor is not None
+        setattr(
+            mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+                q_pos_tensor,
+                k_pos_tensor,
+            ),
+        )
+        setattr(mask_mod, "_art_sliding_window", int(sliding_window))
+
     return mask_mod
 
 
