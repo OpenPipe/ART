@@ -94,16 +94,19 @@ def _group_preorder_intervals(
     post_order: dict[int, int] = {}
     next_order = 0
 
-    def visit(group_id: int) -> None:
-        nonlocal next_order
+    stack: list[tuple[int, bool]] = [
+        (root_group_id, False) for root_group_id in reversed(roots)
+    ]
+    while stack:
+        group_id, exiting = stack.pop()
+        if exiting:
+            post_order[group_id] = next_order
+            continue
         pre_order[group_id] = next_order
         next_order += 1
-        for child_group_id in children_by_group[group_id]:
-            visit(child_group_id)
-        post_order[group_id] = next_order
-
-    for root_group_id in roots:
-        visit(root_group_id)
+        stack.append((group_id, True))
+        for child_group_id in reversed(children_by_group[group_id]):
+            stack.append((child_group_id, False))
     return pre_order, post_order
 
 

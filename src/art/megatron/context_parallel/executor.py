@@ -41,6 +41,7 @@ from .types import (
     DkvReducePlan,
     ExactMaskMetadata,
     FlexMaskSpec,
+    LazyAttnSlices,
     StageExecutionSpec,
     StagePlan,
     TokenRange,
@@ -1212,7 +1213,23 @@ def _build_stage_execution_spec(
                 f"{mask_meta.cache_key}:kalign:q{int(target_q_len)}:k{int(target_k_len)}"
             ),
         )
-        aligned_slices = _remap_slices_for_k_alignment(stage_plan.slices, dst_indices)
+        if isinstance(stage_plan.slices, LazyAttnSlices):
+            base_slices = stage_plan.slices
+            row_idx, min_q, max_q, _min_k, _max_k = base_slices.bounds_metadata
+            aligned_slices: Sequence[AttnSlice] = LazyAttnSlices(
+                lambda: _remap_slices_for_k_alignment(base_slices, dst_indices),
+                non_empty=bool(base_slices),
+                mask_kinds=base_slices.mask_kinds,
+                row_index=row_idx,
+                min_q_start=min_q,
+                max_q_end=max_q,
+                min_k_start=0,
+                max_k_end=int(aligned_k_len),
+            )
+        else:
+            aligned_slices = _remap_slices_for_k_alignment(
+                stage_plan.slices, dst_indices
+            )
         return StageExecutionSpec(
             q_len=int(target_q_len),
             k_len=int(target_k_len),

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import torch
 
-from art.megatron.prefix_tree import parse_prefix_tree
+from art.megatron.prefix_tree import PrefixTreeRow, parse_prefix_tree
 
 from .types import (
     AttnMaskKind,
     AttnSlice,
+    LazyAttnSlices,
     PackedBatchAttentionSpec,
     PackedRowAttentionSpec,
     TokenRange,
@@ -45,6 +46,34 @@ def _sort_and_dedupe_slices(slices: list[AttnSlice]) -> tuple[AttnSlice, ...]:
     return tuple(deduped)
 
 
+def _materialize_row_slices(row: PrefixTreeRow) -> tuple[AttnSlice, ...]:
+    segment_by_group_id = {segment.group_id: segment for segment in row.segments}
+    row_slices: list[AttnSlice] = []
+    for segment in row.segments:
+        q_range = TokenRange(start=segment.start, end=segment.end)
+        for ancestor_group_id in segment.ancestors:
+            ancestor = segment_by_group_id[ancestor_group_id]
+            row_slices.append(
+                AttnSlice(
+                    q_range=q_range,
+                    k_range=TokenRange(start=ancestor.start, end=ancestor.end),
+                    mask_kind=AttnMaskKind.FULL,
+                    row_index=row.row_index,
+                    family_index=segment.family_index,
+                )
+            )
+        row_slices.append(
+            AttnSlice(
+                q_range=q_range,
+                k_range=q_range,
+                mask_kind=AttnMaskKind.CAUSAL,
+                row_index=row.row_index,
+                family_index=segment.family_index,
+            )
+        )
+    return _sort_and_dedupe_slices(row_slices)
+
+
 def build_prefix_tree_attention_spec(
     *,
     group_ids: torch.Tensor,
@@ -70,41 +99,43 @@ def build_prefix_tree_attention_spec(
         if row.valid_tokens == 0:
             rows.append(
                 PackedRowAttentionSpec(
-                    row_index=row.row_index, valid_tokens=0, slices=()
+                    row_index=row.row_index,
+                    valid_tokens=0,
+                    slices=(),
+                    tree_row=row,
                 )
             )
             continue
 
-        segment_by_group_id = {segment.group_id: segment for segment in row.segments}
-        row_slices: list[AttnSlice] = []
-        for segment in row.segments:
-            q_range = TokenRange(start=segment.start, end=segment.end)
-            for ancestor_group_id in segment.ancestors:
-                ancestor = segment_by_group_id[ancestor_group_id]
-                row_slices.append(
-                    AttnSlice(
-                        q_range=q_range,
-                        k_range=TokenRange(start=ancestor.start, end=ancestor.end),
-                        mask_kind=AttnMaskKind.FULL,
-                        row_index=row.row_index,
-                        family_index=segment.family_index,
-                    )
-                )
-            row_slices.append(
-                AttnSlice(
-                    q_range=q_range,
-                    k_range=q_range,
-                    mask_kind=AttnMaskKind.CAUSAL,
-                    row_index=row.row_index,
-                    family_index=segment.family_index,
-                )
-            )
+        has_full = any(bool(segment.ancestors) for segment in row.segments)
+        slice_count = sum(len(segment.ancestors) + 1 for segment in row.segments)
+        mask_kinds = (
+            (AttnMaskKind.CAUSAL.value, AttnMaskKind.FULL.value)
+            if has_full
+            else (AttnMaskKind.CAUSAL.value,)
+        )
+        min_start = min(int(segment.start) for segment in row.segments)
+        max_end = max(int(segment.end) for segment in row.segments)
+
+        def _make_materializer(tree_row: PrefixTreeRow):
+            return lambda: _materialize_row_slices(tree_row)
 
         rows.append(
             PackedRowAttentionSpec(
                 row_index=row.row_index,
                 valid_tokens=row.valid_tokens,
-                slices=_sort_and_dedupe_slices(row_slices),
+                slices=LazyAttnSlices(
+                    _make_materializer(row),
+                    non_empty=bool(row.segments),
+                    length=slice_count,
+                    mask_kinds=mask_kinds,
+                    row_index=int(row.row_index),
+                    min_q_start=min_start,
+                    max_q_end=max_end,
+                    min_k_start=min_start,
+                    max_k_end=max_end,
+                ),
+                tree_row=row,
             )
         )
 

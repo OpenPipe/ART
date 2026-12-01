@@ -151,18 +151,19 @@ def _build_conv_buckets(
 ) -> tuple[MambaConvBucket, ...]:
     buckets = []
     state_rows: dict[int, int] = {}
+    segments_by_depth_length: dict[int, dict[int, list]] = {}
+    for segment in tree.segments:
+        segments_by_depth_length.setdefault(segment.depth, {}).setdefault(
+            segment.length, []
+        ).append(segment)
     for depth in range(
         max((segment.depth for segment in tree.segments), default=-1) + 1
     ):
-        lengths = sorted(
-            {segment.length for segment in tree.segments if segment.depth == depth}
-        )
-        for length in lengths:
-            segments = tuple(
-                segment
-                for segment in tree.segments
-                if segment.depth == depth and segment.length == length
-            )
+        by_length = segments_by_depth_length.get(depth)
+        if not by_length:
+            continue
+        for length in sorted(by_length):
+            segments = tuple(by_length[length])
             segment_indices = tuple(segment.index for segment in segments)
             parent_indices = tuple(segment.parent_index for segment in segments)
             buckets.append(
@@ -230,13 +231,19 @@ def _build_scan_phases(
         )
         return state_index
 
-    def visit(
-        segment_index: int,
-        inherited_positions: tuple[int, ...],
-        inherited_output_mask: tuple[bool, ...],
-        parent_state_index: int,
-        phase: int,
-    ) -> None:
+    stack: list[tuple[int, tuple[int, ...], tuple[bool, ...], int, int]] = [
+        (segment.index, (), (), -1, 0)
+        for segment in reversed(tree.segments)
+        if segment.parent_index < 0
+    ]
+    while stack:
+        (
+            segment_index,
+            inherited_positions,
+            inherited_output_mask,
+            parent_state_index,
+            phase,
+        ) = stack.pop()
         segment = tree.segments[segment_index]
         positions = inherited_positions + tuple(range(segment.start, segment.end))
         output_mask = inherited_output_mask + (True,) * segment.length
@@ -254,20 +261,20 @@ def _build_scan_phases(
             output_mask = output_mask[complete_length:]
             phase += 1
         if segment_children:
-            for child_offset, child in enumerate(segment_children):
-                visit(
-                    child,
-                    positions,
-                    output_mask if child_offset == 0 else (False,) * len(output_mask),
-                    parent_state_index,
-                    phase,
+            false_mask = (False,) * len(output_mask)
+            for child_offset in range(len(segment_children) - 1, -1, -1):
+                child = segment_children[child_offset]
+                stack.append(
+                    (
+                        child,
+                        positions,
+                        output_mask if child_offset == 0 else false_mask,
+                        parent_state_index,
+                        phase,
+                    )
                 )
         else:
             emit(positions, output_mask, parent_state_index, phase, False)
-
-    for segment in tree.segments:
-        if segment.parent_index < 0:
-            visit(segment.index, (), (), -1, 0)
 
     materialized = []
     state_rows: dict[int, int] = {}

@@ -112,6 +112,7 @@ def prefix_tree_pack(
     has_images = any(images_by_seq)
 
     device = tensors[0].device
+    cpu_tensors: tuple[torch.Tensor, ...] | None = None
     if has_images:
         from art.megatron.vision import encode_image_aware_token_rows
 
@@ -119,15 +120,27 @@ def prefix_tree_pack(
             tuple(tensor.detach().cpu() for tensor in tensors),
             images_by_seq,
         )
-        rows = tuple(tuple(tensor.tolist()) for tensor in key_tensors)
+        cpu_tensors = tuple(
+            tensor.to(dtype=torch.int64).contiguous() for tensor in key_tensors
+        )
+        rows: tuple[Sequence[int], ...] = tuple(
+            cast(Sequence[int], memoryview(tensor.numpy())) for tensor in cpu_tensors
+        )
     else:
-        rows = tuple(tuple(tensor.detach().cpu().tolist()) for tensor in tensors)
+        cpu_tensors = tuple(
+            tensor.detach().to(device="cpu", dtype=torch.int64).contiguous()
+            for tensor in tensors
+        )
+        rows = tuple(
+            cast(Sequence[int], memoryview(tensor.numpy())) for tensor in cpu_tensors
+        )
     segments = prefix_tree_pack_segments(
         rows,
         max_depth=max_depth,
         shareable_lengths=share_limits,
         min_shared_segment_length=min_shared_segment_length,
     )
+    del cpu_tensors
     if not segments:
         return _empty_pack(len(tensors), device=device, uses_mrope=uses_mrope)
 
@@ -193,20 +206,33 @@ def prefix_tree_pack_segments(
         raise ValueError("max_depth must be >= 0")
     if min_shared_segment_length < 0:
         raise ValueError("min_shared_segment_length must be >= 0")
-    rows = tuple(
-        sequence if isinstance(sequence, (array, tuple)) else tuple(sequence)
+    rows: tuple[Sequence[int], ...] = tuple(
+        sequence
+        if isinstance(sequence, (array, tuple, memoryview))
+        else tuple(sequence)
         for sequence in sequences
     )
     if not rows:
         return ()
+    key_tensors: tuple[torch.Tensor, ...] | None = None
     if images is not None and any(images):
         from art.megatron.vision import encode_image_aware_token_rows
 
-        key_tensors = encode_image_aware_token_rows(
-            tuple(torch.tensor(row, dtype=torch.int64) for row in rows),
-            images,
+        key_tensors = tuple(
+            tensor.to(dtype=torch.int64).contiguous()
+            for tensor in encode_image_aware_token_rows(
+                tuple(
+                    torch.from_numpy(row.obj).clone()
+                    if isinstance(row, memoryview) and hasattr(row.obj, "__array__")
+                    else torch.tensor(list(row), dtype=torch.int64)
+                    for row in rows
+                ),
+                images,
+            )
         )
-        rows = tuple(tuple(tensor.tolist()) for tensor in key_tensors)
+        rows = tuple(
+            cast(Sequence[int], memoryview(tensor.numpy())) for tensor in key_tensors
+        )
     share_limits = _shareable_row_lengths(rows, shareable_lengths)
     cursor = 0
     segments: list[PrefixTreePackSegment] = []
@@ -227,6 +253,7 @@ def prefix_tree_pack_segments(
             )
         )
         cursor += segment.end - segment.start
+    del key_tensors
     return tuple(segments)
 
 
@@ -250,13 +277,13 @@ def estimate_prefix_tree_packed_tokens(
         raise ValueError("min_shared_segment_length must be >= 0")
 
     tensors: list[torch.Tensor] = []
-    rows: list[list[int]] = []
+    rows: list[Sequence[int]] = []
     for sequence in sequences:
         tensor = _sequence_tensor(sequence)
         if tensor.device.type != "cpu":
             return None
         tensors.append(tensor)
-        rows.append(tensor.tolist())
+        rows.append(cast(Sequence[int], memoryview(tensor.numpy())))
     share_limits = _shareable_lengths(tuple(tensors), shareable_lengths)
 
     return sum(
@@ -317,19 +344,52 @@ def _prefix_segments(
         return group_id
 
     def shared_end(indices: tuple[int, ...], start: int) -> int:
-        end = min(min(lengths[index], shareable_lengths[index]) for index in indices)
-        low = high = rows[indices[0]]
+        limit = min(min(lengths[index], shareable_lengths[index]) for index in indices)
+        if start >= limit:
+            return start
+        ref = rows[indices[0]]
+        first_token = ref[start]
+        for index in indices[1:]:
+            if rows[index][start] != first_token:
+                return start
+        ref_type = type(ref)
+        fast_slice = isinstance(ref, (tuple, list, array, memoryview))
         for index in indices[1:]:
             row = rows[index]
-            if cast(Any, row) < low:
-                low = row
-            elif cast(Any, row) > high:
-                high = row
-        while start < end:
-            if low[start] != high[start]:
+            if fast_slice and type(row) is ref_type:
+                if (
+                    limit - start <= 256
+                    and row[start + 1 : limit] == ref[start + 1 : limit]
+                ):
+                    continue
+                lo = start + 1
+                hi = limit
+                step = 1
+                while lo < hi:
+                    probe = lo + step
+                    if probe > hi:
+                        probe = hi
+                    if row[lo:probe] == ref[lo:probe]:
+                        lo = probe
+                        step <<= 1
+                    else:
+                        hi = probe
+                        break
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if row[lo : mid + 1] == ref[lo : mid + 1]:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                limit = lo
+            else:
+                lo = start + 1
+                while lo < limit and row[lo] == ref[lo]:
+                    lo += 1
+                limit = lo
+            if limit == start + 1:
                 break
-            start += 1
-        return start
+        return limit
 
     def branch_groups(indices: tuple[int, ...], start: int) -> list[tuple[int, ...]]:
         groups: dict[int, list[int]] = {}
@@ -342,41 +402,23 @@ def _prefix_segments(
             groups[token].append(index)
         return [tuple(groups[token]) for token in order]
 
-    def emit_unshared_or_rebranch(
-        indices: tuple[int, ...],
-        *,
-        start: int,
-        branch_start: int,
-        parent_group_id: int | None,
-        depth: int,
-    ) -> None:
-        branchable: list[int] = []
-        for index in indices:
-            if (
-                lengths[index] > branch_start
-                and shareable_lengths[index] > branch_start
-            ):
-                branchable.append(index)
-            else:
-                emit((index,), start, lengths[index], parent_group_id)
-        for group in branch_groups(tuple(branchable), branch_start):
-            walk(group, start, parent_group_id, depth)
-
-    def walk(
-        indices: tuple[int, ...],
-        start: int,
-        parent_group_id: int | None,
-        depth: int,
-    ) -> None:
+    stack: list[tuple[tuple[int, ...], int, int | None, int]] = [
+        (tuple(range(len(rows))), 0, None, 0)
+    ]
+    while stack:
+        indices, start, parent_group_id, depth = stack.pop()
         active = tuple(index for index in indices if lengths[index] > start)
         if not active:
-            return
-        shareable = tuple(index for index in active if shareable_lengths[index] > start)
+            continue
+        shareable_list: list[int] = []
         for index in active:
-            if index not in shareable:
+            if shareable_lengths[index] > start:
+                shareable_list.append(index)
+            else:
                 emit((index,), start, lengths[index], parent_group_id)
-        if not shareable:
-            return
+        if not shareable_list:
+            continue
+        shareable = tuple(shareable_list)
         if (
             max_depth == 0
             or len(shareable) == 1
@@ -384,30 +426,26 @@ def _prefix_segments(
         ):
             for index in shareable:
                 emit((index,), start, lengths[index], parent_group_id)
-            return
+            continue
 
         end = shared_end(shareable, start)
         if end > start:
             if end - start >= min_shared_segment_length:
-                walk(
-                    shareable,
-                    end,
-                    emit(shareable, start, end, parent_group_id),
-                    depth + 1,
-                )
+                child_parent_group_id = emit(shareable, start, end, parent_group_id)
+                stack.append((shareable, end, child_parent_group_id, depth + 1))
             else:
-                emit_unshared_or_rebranch(
-                    shareable,
-                    start=start,
-                    branch_start=end,
-                    parent_group_id=parent_group_id,
-                    depth=depth,
-                )
-            return
-        for group in branch_groups(shareable, start):
-            walk(group, start, parent_group_id, depth)
+                branchable: list[int] = []
+                for index in shareable:
+                    if lengths[index] > end and shareable_lengths[index] > end:
+                        branchable.append(index)
+                    else:
+                        emit((index,), start, lengths[index], parent_group_id)
+                for group in reversed(branch_groups(tuple(branchable), end)):
+                    stack.append((group, start, parent_group_id, depth))
+            continue
+        for group in reversed(branch_groups(shareable, start)):
+            stack.append((group, start, parent_group_id, depth))
 
-    walk(tuple(range(len(rows))), 0, None, 0)
     return tuple(segments)
 
 

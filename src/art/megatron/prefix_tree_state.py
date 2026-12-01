@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import gc
 from typing import Any
 
@@ -15,7 +14,6 @@ from art.megatron.context_parallel.block_mask import (
     build_block_mask_from_context,
     prepare_block_mask_context,
 )
-from art.megatron.context_parallel.builder import build_prefix_tree_attention_spec
 from art.megatron.context_parallel.layout_index import TokenLayoutIndex
 from art.megatron.context_parallel.types import (
     AttnMaskKind,
@@ -183,49 +181,53 @@ def _build_sparse_prefix_tree_block_mask(
     device: torch.device,
     block_size: tuple[int, int],
 ):
-    batch_spec = build_prefix_tree_attention_spec(
-        group_ids=group_ids_cpu,
-        parent_ids=parent_ids_cpu,
-    )
+    if group_ids_cpu.shape != parent_ids_cpu.shape:
+        raise RuntimeError(
+            "group_ids and parent_ids must share shape, got "
+            f"{tuple(group_ids_cpu.shape)} vs {tuple(parent_ids_cpu.shape)}"
+        )
+    if group_ids_cpu.ndim != 2:
+        raise RuntimeError(
+            "group_ids and parent_ids must be rank-2 packed tensors, got "
+            f"{group_ids_cpu.ndim}"
+        )
+    batch_size = int(group_ids_cpu.shape[0])
     seq_len = int(group_ids_cpu.shape[1])
+    if batch_size == 0 or seq_len == 0:
+        return _empty_block_mask(seq_len=seq_len, block_size=block_size, device=device)
+
     row_masks = []
     token_indices = torch.arange(seq_len, dtype=torch.int64)
-    for row_spec in batch_spec.rows:
-        row_index = int(row_spec.row_index)
-        slices = tuple(replace(slice_, row_index=0) for slice_ in row_spec.slices)
-        if int(row_spec.valid_tokens) < seq_len:
-            padding_range = TokenRange(start=int(row_spec.valid_tokens), end=seq_len)
-            slices = (
-                *slices,
-                AttnSlice(
-                    q_range=padding_range,
-                    k_range=padding_range,
-                    mask_kind=AttnMaskKind.CAUSAL,
-                    row_index=0,
-                    family_index=None,
-                ),
-            )
-        if not slices:
-            row_masks.append(
-                _empty_block_mask(seq_len=seq_len, block_size=block_size, device=device)
-            )
-            continue
+    full_range = TokenRange(start=0, end=seq_len)
+    row_slices = (
+        AttnSlice(
+            q_range=full_range,
+            k_range=full_range,
+            mask_kind=AttnMaskKind.CAUSAL,
+            row_index=0,
+            family_index=None,
+        ),
+    )
+    cache_key = (
+        f"identity:{seq_len}"
+        if sliding_window is None
+        else f"identity:{seq_len}:sliding:{int(sliding_window)}"
+    )
+    exact_mask = ExactMaskMetadata(
+        q_token_indices=token_indices,
+        k_token_indices=token_indices,
+        cache_key=cache_key,
+    )
+    flex_spec = FlexMaskSpec(
+        q_len=seq_len,
+        k_len=seq_len,
+        block_size=block_size,
+        slices=row_slices,
+        exact_mask=exact_mask,
+    )
+    for row_index in range(batch_size):
         row_mask = build_block_mask_from_context(
-            FlexMaskSpec(
-                q_len=seq_len,
-                k_len=seq_len,
-                block_size=block_size,
-                slices=slices,
-                exact_mask=ExactMaskMetadata(
-                    q_token_indices=token_indices,
-                    k_token_indices=token_indices,
-                    cache_key=(
-                        f"identity:{seq_len}"
-                        if sliding_window is None
-                        else f"identity:{seq_len}:sliding:{int(sliding_window)}"
-                    ),
-                ),
-            ),
+            flex_spec,
             context=prepare_block_mask_context(
                 group_ids=group_ids_cpu[row_index],
                 parent_ids=parent_ids_cpu[row_index],
@@ -233,14 +235,13 @@ def _build_sparse_prefix_tree_block_mask(
             ),
             sliding_window=sliding_window,
             device=device,
+            validate=False,
         )
         if row_mask is None:
             row_mask = _empty_block_mask(
                 seq_len=seq_len, block_size=block_size, device=device
             )
         row_masks.append(row_mask)
-    if not row_masks:
-        return _empty_block_mask(seq_len=seq_len, block_size=block_size, device=device)
     return _stack_row_block_masks(
         row_masks,
         seq_len=seq_len,
