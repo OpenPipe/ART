@@ -51,6 +51,7 @@ fail-verified) before the implementation and must pass on the landed tree.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import functools
 import inspect
 import json
@@ -2064,6 +2065,152 @@ def _hetero_requests(seed: int, cell: str = "cal-hetero") -> list[Any]:
     return requests
 
 
+def _wrap_calibration_tokens(token_list: Sequence[Any]) -> list[Any]:
+    import torch
+
+    from art.trainer_rank import ForwardInput
+
+    requests: list[Any] = []
+    for tokens in token_list:
+        labels = torch.roll(tokens, shifts=-1).clone()
+        labels[-1] = -100
+        requests.append(ForwardInput(input_tokens=tokens, target_tokens=labels))
+    return requests
+
+
+def _seeded_tokens(seed: int, count: int) -> Any:
+    import torch
+
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randint(low=10, high=64_000, size=(count,), generator=generator)
+
+
+def _grpo_flat_requests(
+    *,
+    group_size: int = 16,
+    prompt_len: int = 4_096,
+    comp_len: int = 512,
+    seed: int = 9_001,
+) -> list[Any]:
+    import torch
+
+    prompt = _seeded_tokens(seed, prompt_len)
+    rows = [
+        torch.cat((prompt, _seeded_tokens(seed + 100 + i, comp_len)))
+        for i in range(group_size)
+    ]
+    return _wrap_calibration_tokens(rows)
+
+
+def _balanced_tree_requests(
+    *,
+    depth_levels: int,
+    root_len: int,
+    branch_len: int,
+    leaf_len: int,
+    seed: int,
+) -> list[Any]:
+    import torch
+
+    nodes = [_seeded_tokens(seed, root_len)]
+    counter = 1
+    for level in range(depth_levels):
+        next_nodes = []
+        seg_len = branch_len if level + 1 < depth_levels else leaf_len
+        for parent in nodes:
+            for _ in range(2):
+                seg = _seeded_tokens(seed + 1_000 * (level + 1) + counter, seg_len)
+                counter += 1
+                next_nodes.append(torch.cat((parent, seg)))
+        nodes = next_nodes
+    return _wrap_calibration_tokens(nodes)
+
+
+def _agent_comb_requests(
+    *,
+    turns: int,
+    root_len: int,
+    step_len: int,
+    leaf_len: int,
+    seed: int,
+) -> list[Any]:
+    import torch
+
+    prefix = _seeded_tokens(seed, root_len)
+    rows = []
+    for turn in range(turns):
+        rows.append(torch.cat((prefix, _seeded_tokens(seed + 1_000 + turn, leaf_len))))
+        if turn + 1 < turns:
+            prefix = torch.cat((prefix, _seeded_tokens(seed + 2_000 + turn, step_len)))
+    return _wrap_calibration_tokens(rows)
+
+
+def _tree_mixed_requests(group: int) -> list[Any]:
+    """Deterministic asymmetric multi-depth trees with varied segment lengths.
+
+    Groups 0 and 2 serve as training structures; odd groups 1 and 3 serve as
+    pre-registered holdout structures (multi-turn combs with forks and tiny tails).
+    """
+
+    import torch
+
+    seed = 9_700 + group * 1_000
+    rows = []
+    if group == 0:
+        prefix = _seeded_tokens(seed + 1, 1_536)
+        for i, (step, leaf) in enumerate(
+            [(768, 256), (768, 384), (768, 256), (768, 256)]
+        ):
+            rows.append(torch.cat((prefix, _seeded_tokens(seed + 100 + i, leaf))))
+            prefix = torch.cat((prefix, _seeded_tokens(seed + 200 + i, step)))
+        rows.append(torch.cat((prefix, _seeded_tokens(seed + 199, 256))))
+        r2 = _seeded_tokens(seed + 2, 2_048)
+        for j in range(3):
+            rows.append(torch.cat((r2, _seeded_tokens(seed + 300 + j, 512 + 128 * j))))
+        for s in range(2):
+            rows.append(_seeded_tokens(seed + 500 + s, 1_024 + 512 * s))
+    elif group == 1:
+        prefix = _seeded_tokens(seed + 1, 2_048)
+        for i, (step, leaf) in enumerate(
+            [(1_024, 384), (512, 256), (1_024, 512), (512, 192), (1_024, 256)]
+        ):
+            rows.append(torch.cat((prefix, _seeded_tokens(seed + 100 + i, leaf))))
+            prefix = torch.cat((prefix, _seeded_tokens(seed + 200 + i, step)))
+        for k in range(4):
+            rows.append(
+                torch.cat((prefix, _seeded_tokens(seed + 300 + k, 320 + 64 * k)))
+            )
+    elif group == 2:
+        sys_tok = _seeded_tokens(seed + 1, 1_024)
+        for b, (plen, n_sub) in enumerate([(1_536, 3), (2_048, 2), (1_024, 4)]):
+            pr = torch.cat((sys_tok, _seeded_tokens(seed + 100 + b, plen)))
+            for j in range(n_sub):
+                sub = torch.cat((pr, _seeded_tokens(seed + 200 + b * 20 + j, 512)))
+                for k in range(2):
+                    rows.append(
+                        torch.cat(
+                            (sub, _seeded_tokens(seed + 400 + b * 50 + j * 5 + k, 256))
+                        )
+                    )
+    elif group == 3:
+        prefix = _seeded_tokens(seed + 1, 1_536)
+        for i in range(7):
+            rows.append(
+                torch.cat((prefix, _seeded_tokens(seed + 100 + i, 192 + 64 * (i % 3))))
+            )
+            if i in (2, 5):
+                fork = torch.cat((prefix, _seeded_tokens(seed + 500 + i, 512)))
+                for k in range(2):
+                    rows.append(
+                        torch.cat((fork, _seeded_tokens(seed + 600 + i * 5 + k, 256)))
+                    )
+            prefix = torch.cat((prefix, _seeded_tokens(seed + 200 + i, 768)))
+        rows.append(torch.cat((prefix, _seeded_tokens(seed + 199, 512))))
+    else:
+        raise ValueError(f"unknown cal-tree-mixed group {group!r}")
+    return _wrap_calibration_tokens(rows)
+
+
 def _calibration_requests(
     cell: str, *, group: int
 ) -> tuple[list[Any], dict[str, object]]:
@@ -2085,6 +2232,49 @@ def _calibration_requests(
         shape = (4, 4, 1_023, 3_072, 511)
         requests = [r for g in _grpo_groups(6_501, shape) for r in g]
         return requests, {"kind": "grpo", "shape": list(shape), "seed": 6_501}
+    if cell == "cal-grpo-flat":
+        return _grpo_flat_requests(), {
+            "kind": "grpo-flat",
+            "shape": [16, 4_096, 512],
+            "seed": 9_001,
+        }
+    if cell == "cal-bal4":
+        return (
+            _balanced_tree_requests(
+                depth_levels=4, root_len=1_024, branch_len=512, leaf_len=256, seed=9_302
+            ),
+            {"kind": "bal4", "shape": [4, 1_024, 512, 256], "seed": 9_302},
+        )
+    if cell == "cal-bal5":
+        return (
+            _balanced_tree_requests(
+                depth_levels=5, root_len=1_024, branch_len=512, leaf_len=512, seed=9_301
+            ),
+            {"kind": "bal5", "shape": [5, 1_024, 512, 512], "seed": 9_301},
+        )
+    if cell == "cal-agent8":
+        return (
+            _agent_comb_requests(
+                turns=9, root_len=1_024, step_len=1_024, leaf_len=256, seed=9_108
+            ),
+            {"kind": "agent8", "shape": [9, 1_024, 1_024, 256], "seed": 9_108},
+        )
+    if cell == "cal-agent16":
+        return (
+            _agent_comb_requests(
+                turns=17, root_len=2_048, step_len=1_024, leaf_len=512, seed=9_101
+            ),
+            {"kind": "agent16", "shape": [17, 2_048, 1_024, 512], "seed": 9_101},
+        )
+    if cell == "cal-agent32":
+        return (
+            _agent_comb_requests(
+                turns=32, root_len=1_024, step_len=512, leaf_len=256, seed=9_201
+            ),
+            {"kind": "agent32", "shape": [32, 1_024, 512, 256], "seed": 9_201},
+        )
+    if cell == "cal-tree-mixed":
+        return _tree_mixed_requests(group), {"kind": "tree-mixed", "group": group}
     if cell in HETERO_FAMILIES:
         seed = {"cal-hetero": 7_777, "cal-hetero2": 7_778, "cal-hetero3": 7_779}[cell]
         return _hetero_requests(seed, cell), {"kind": cell, "seed": seed}
@@ -2350,17 +2540,21 @@ def phase_cost_calibrate(
     planner_ab: bool = False,
     gdn_ab: bool = False,
     gdn_legacy_ab: bool = False,
+    no_grad: bool = False,
+    cells: Sequence[tuple[str, int]] | None = None,
+    evidence_no_grad: str = "",
     evidence: str,
 ) -> None:
-    """Time every mandatory candidate layout of one cell (GPU).
+    """Time every mandatory candidate layout of one or more cells (GPU).
 
     Per candidate: warm up until a forward is compile-free on every rank
     (bounded; the decision is taken from world-wide compile telemetry so all
     ranks run the same layout sequence), then ``repeat`` measured rounds in a
-    rotating candidate order so drift is balanced across candidates. Each measured row records max-rank forward +
-    backward wall time, compile status, plan-cache planning time, peak memory,
-    subforward count (split rows are excluded from fitting), the candidate's
-    layout features and labels, and the topology and model facts.
+    rotating candidate order so drift is balanced across candidates. Each
+    measured row records max-rank forward + backward (or forward-only when
+    ``no_grad`` is set) wall time, compile status, plan-cache planning time,
+    peak memory, subforward count (split rows are excluded from fitting), the
+    candidate's layout features and labels, and the topology and model facts.
     """
 
     phase_contract()
@@ -2384,20 +2578,24 @@ def phase_cost_calibrate(
     )
     from art.trainer_rank._prefix_tree_planner import (
         build_canonical_prefix_tree,
+        canonical_prefix_tree_chunk_size,
         prefix_tree_layout_candidates,
     )
 
     sys.path.insert(0, str(REPO_ROOT / "dev"))
     from trainer_rank_support import load_random_checkpoints
 
-    rows: list[dict[str, object]] = []
     world_rank = dist.get_rank()
-
-    def emit(row: dict[str, object]) -> None:
-        rows.append(row)
-        if world_rank == 0:
-            with open(evidence, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, sort_keys=True, default=str) + "\n")
+    cell_specs = list(cells) if cells else [(cell, group)]
+    mode_targets: list[tuple[bool, str]] = (
+        [(True, evidence)]
+        if no_grad
+        else (
+            [(False, evidence), (True, evidence_no_grad)]
+            if evidence_no_grad
+            else [(False, evidence)]
+        )
+    )
 
     try:
         torch.manual_seed(1234)
@@ -2412,359 +2610,444 @@ def phase_cost_calibrate(
         )
         for chunk in runtime.model:
             chunk.train()
-        rank = TrainerRank(runtime)
-        [slot] = load_random_checkpoints(runtime, rank, 1, base_model=model)
         watch = _install_compile_watch()
-        requests, workload = _calibration_requests(cell, group=group)
-        tokenizer_check = (
-            _check_corpus_tokenizer(
-                _load_corpus(CALIBRATION_CORPUS_BY_CELL[cell]), model
-            )
-            if cell in CALIBRATION_CORPUS_BY_CELL
-            else None
-        )
-        shape = rank._parallel_shape
-        topology = {
-            "tp": int(ps.get_tensor_model_parallel_world_size()),
-            "cp": int(ps.get_context_parallel_world_size()),
-            "dp": int(ps.get_data_parallel_world_size()),
-            "ep": int(shape.ep),
-            "etp": int(shape.etp),
-            "world_size": dist.get_world_size(),
-        }
-        device_memory = int(
-            torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        )
-        model_facts = {
-            "model": model,
-            "layers": int(rank._num_layers),
-            "gdn_layers": _gdn_layer_count(runtime.model[0]),
-            "moe_layers": int(rank._moe_layers),
-            "planner_gdn_layers": rank._planner_topology_facts().gdn_layers,
-            "uses_gdn": bool(
-                getattr(
-                    runtime.model_support_handler, "build_gdn_execution_spec", False
-                )
-            ),
-            "is_moe": bool(rank._geometry.moe_experts),
-            "hidden_size": int(rank._hidden_size),
-            # The execution class the planner admits on (Megatron config
-            # geometry; layer counts are facts, not identity).
-            "geometry": rank._geometry.as_dict(),
-            "param_dtype": str(next(runtime.model[0].parameters()).dtype),
-            "device": torch.cuda.get_device_name(),
-            "device_capability": list(torch.cuda.get_device_capability()),
-            "device_total_memory_bytes": device_memory,
-            "device_memory_class": DeviceClass.memory_class_for(device_memory),
-            "tokenizer_check": tokenizer_check,
-        }
-        tree = build_canonical_prefix_tree(
-            tuple(r.input_tokens.reshape(-1).to(torch.long) for r in requests)
-        )
-        candidates = prefix_tree_layout_candidates(tree)
-        facts = rank._planner_topology_facts()
-        candidate_rows = []
-        scoring_facts = ScoringFacts(
-            cp_size=facts.cp_size,
-            tp_size=facts.tp_size,
-            layers=facts.layers,
-            gdn_layers=facts.gdn_layers,
-        )
+        ab_installed = False
 
-        def current_score(features: Any) -> float | None:
-            # The runtime's own table; None when it runs the version-1 fallback.
-            if rank._planner_coefficients is None:
-                return None
-            return predicted_us(features, scoring_facts, rank._planner_coefficients)
+        for cell_name, cell_group in cell_specs:
+            for run_no_grad, target_evidence in mode_targets:
+                grad_enabled = not run_no_grad
+                rows: list[dict[str, object]] = []
 
-        rows_for_plan = tuple(
-            r.input_tokens.reshape(-1).to(torch.long) for r in requests
-        )
-        if planner_ab or gdn_ab or gdn_legacy_ab:
-            # Installed before the candidate rows so the legacy plan structure
-            # recorded next to the current one is the legacy planner's.
-            _install_planner_ab(rank)
-        for candidate in candidates:
-            features = layout_features(candidate.layout)
-            current_us = current_score(features)
-            # The CP plan structure the layout produces (what the two-stage
-            # re-ranker prices) and what deriving it costs on this host.
-            started = time.perf_counter()
-            if facts.cp_size > 1:
-                wave_count, max_rank_tokens = rank._plan_structure(
-                    rows_for_plan, tree, candidate.layout
+                def emit(
+                    row: dict[str, object],
+                    *,
+                    _rows: list[dict[str, object]] = rows,
+                    _target: str = target_evidence,
+                ) -> None:
+                    _rows.append(row)
+                    if world_rank == 0:
+                        with open(_target, "a", encoding="utf-8") as handle:
+                            handle.write(
+                                json.dumps(row, sort_keys=True, default=str) + "\n"
+                            )
+
+                rank = TrainerRank(runtime)
+                [slot] = load_random_checkpoints(runtime, rank, 1, base_model=model)
+                requests, workload = _calibration_requests(cell_name, group=cell_group)
+                tokenizer_check = (
+                    _check_corpus_tokenizer(
+                        _load_corpus(CALIBRATION_CORPUS_BY_CELL[cell_name]), model
+                    )
+                    if cell_name in CALIBRATION_CORPUS_BY_CELL
+                    else None
                 )
-            else:
-                wave_count, max_rank_tokens = 0, int(candidate.layout.packed_tokens)
-            # The current planner's cost only; the legacy arm below is timed
-            # separately so the paired run does not inflate it.
-            summary_ms = (time.perf_counter() - started) * 1_000.0
-            legacy_plan: dict[str, float] | None = None
-            if planner_ab and facts.cp_size > 1:
-                _set_planner_variant("legacy")
-                legacy_started = time.perf_counter()
-                legacy_waves, legacy_max = rank._plan_structure(
-                    rows_for_plan, tree, candidate.layout
-                )
-                legacy_plan = {
-                    "wave_count": int(legacy_waves),
-                    "max_rank_tokens": int(legacy_max),
-                    "summary_ms": (time.perf_counter() - legacy_started) * 1_000.0,
+                shape = rank._parallel_shape
+                topology = {
+                    "tp": int(ps.get_tensor_model_parallel_world_size()),
+                    "cp": int(ps.get_context_parallel_world_size()),
+                    "dp": int(ps.get_data_parallel_world_size()),
+                    "ep": int(shape.ep),
+                    "etp": int(shape.etp),
+                    "world_size": dist.get_world_size(),
                 }
-                _set_planner_variant("current")
-            gdn_plans: dict[str, Any] = {}
-            if gdn_ab and facts.cp_size > 1:
-                packed_for_gdn = materialize_prefix_tree_layout(
-                    rows_for_plan, tree, candidate.layout, verify_shared_tokens=False
+                device_memory = int(
+                    torch.cuda.get_device_properties(
+                        torch.cuda.current_device()
+                    ).total_memory
                 )
-                for gdn_variant in _GDN_VARIANTS:
-                    _set_planner_variant(gdn_variant)
-                    summary = _gdn_plan_summary(rank, packed_for_gdn)
-                    if summary is not None:
-                        gdn_plans[gdn_variant] = summary
-                _set_planner_variant("current")
-            candidate_rows.append(
-                {
-                    "label": candidate.labels[0],
-                    "labels": list(candidate.labels),
-                    "features": features.as_dict(),
-                    "current_score_us": current_us,
-                    "cp_plan": {
-                        "wave_count": int(wave_count),
-                        "max_rank_tokens": int(max_rank_tokens),
-                        "summary_ms": summary_ms,
-                    },
-                    **({"cp_plan_legacy": legacy_plan} if legacy_plan else {}),
-                    **({"gdn_plans": gdn_plans} if gdn_plans else {}),
-                    # The version-1 score: the fallback the two-stage
-                    # certification must not regress against.
-                    "fallback_work": int(
-                        prefix_tree_layout_score(
-                            candidate.layout,
-                            cp_size=facts.cp_size,
-                            layers=facts.layers,
-                            uses_gdn=facts.uses_gdn,
-                            tp_size=facts.tp_size,
-                            gdn_layers=facts.gdn_layers,
-                            coefficient_version=COEFFICIENT_VERSION_FALLBACK,
-                        )[0]
+                facts = rank._planner_topology_facts(grad_enabled=grad_enabled)
+                model_facts = {
+                    "model": model,
+                    "layers": int(rank._num_layers),
+                    "gdn_layers": _gdn_layer_count(runtime.model[0]),
+                    "moe_layers": int(rank._moe_layers),
+                    "planner_gdn_layers": facts.gdn_layers,
+                    "uses_gdn": bool(
+                        getattr(
+                            runtime.model_support_handler,
+                            "build_gdn_execution_spec",
+                            False,
+                        )
                     ),
+                    "is_moe": bool(rank._geometry.moe_experts),
+                    "hidden_size": int(rank._hidden_size),
+                    # The execution class the planner admits on (Megatron config
+                    # geometry; layer counts are facts, not identity).
+                    "geometry": rank._geometry.as_dict(),
+                    "param_dtype": str(next(runtime.model[0].parameters()).dtype),
+                    "device": torch.cuda.get_device_name(),
+                    "device_capability": list(torch.cuda.get_device_capability()),
+                    "device_total_memory_bytes": device_memory,
+                    "device_memory_class": DeviceClass.memory_class_for(device_memory),
+                    "grad_enabled": grad_enabled,
+                    "tokenizer_check": tokenizer_check,
                 }
-            )
-        # The production selector's own choice, timed like every other
-        # candidate: the prospective regret of the shipped score. Its label is
-        # "automatic"; the layout it matches in the family (if any) is recorded.
-        _anchor_env("automatic")
-        _tree, automatic_layout = rank._select_group_layout(
-            tuple(r.input_tokens.reshape(-1).to(torch.long) for r in requests)
-        )
-        automatic_features = layout_features(automatic_layout)
+                tree_chunk_size = canonical_prefix_tree_chunk_size(
+                    uses_gdn=facts.uses_gdn,
+                    cp_size=facts.cp_size,
+                )
+                rows_for_plan = tuple(
+                    r.input_tokens.reshape(-1).to(torch.long) for r in requests
+                )
+                tree = build_canonical_prefix_tree(
+                    rows_for_plan,
+                    chunk_size=tree_chunk_size,
+                )
+                candidates = prefix_tree_layout_candidates(tree)
+                candidate_rows = []
+                scoring_facts = ScoringFacts(
+                    cp_size=facts.cp_size,
+                    tp_size=facts.tp_size,
+                    layers=facts.layers,
+                    gdn_layers=facts.gdn_layers,
+                )
+                active_coefficients = (
+                    rank._planner_coefficients
+                    if grad_enabled
+                    else getattr(rank, "_forward_only_planner_coefficients", None)
+                )
 
-        def _matching(features: Any) -> list[str]:
-            return [
-                row["label"]
-                for row in candidate_rows
-                if row["features"] == features.as_dict()
-            ]
+                def current_score(
+                    features: Any,
+                    *,
+                    _coeffs: Any = active_coefficients,
+                    _sf: Any = scoring_facts,
+                ) -> float | None:
+                    # The runtime's own table; None when it runs the version-1 fallback.
+                    if _coeffs is None:
+                        return None
+                    return predicted_us(features, _sf, _coeffs)
 
-        automatic_row: dict[str, Any] = {
-            "label": "automatic",
-            "labels": ["automatic"],
-            "features": automatic_features.as_dict(),
-            "current_score_us": current_score(automatic_features),
-            "matches": _matching(automatic_features),
-        }
-        if planner_ab:
-            # The legacy arm's production selection is made under the legacy
-            # planner (the variant switch clears the layout cache), so its
-            # timed rows are main's actual choice, not the current one's.
-            _set_planner_variant("legacy")
-            _tree, legacy_layout = rank._select_group_layout(
-                tuple(r.input_tokens.reshape(-1).to(torch.long) for r in requests)
-            )
-            _set_planner_variant("current")
-            legacy_features = layout_features(legacy_layout)
-            automatic_row["features_legacy"] = legacy_features.as_dict()
-            automatic_row["matches_legacy"] = _matching(legacy_features)
-        candidate_rows.append(automatic_row)
-        logical_tokens = sum(int(r.input_tokens.numel()) for r in requests)
-        base = {
-            "schema": CALIBRATION_SCHEMA,
-            "cell": cell,
-            "workload": workload,
-            "logical_tokens": logical_tokens,
-            "request_count": len(requests),
-            "requests_sha256": _workload_fingerprint(requests)["requests_sha256"],
-            **topology,
-            **model_facts,
-            # The score this runtime actually used (a table id when inside a
-            # calibrated execution class, else the version-1 fallback).
-            "coefficient_version": int(rank._coefficient_version),
-            "coefficient_table": rank._coefficient_table,
-            "source": _source_fingerprint(),
-            "driver": _driver_fingerprint(),
-        }
-        emit(
-            {
-                **base,
-                "record_type": "calibration_cell",
-                "candidates": candidate_rows,
-                "tree_decisions": len(tree.decision_indices),
-                "tree_segments": len(tree.segments),
-            }
-        )
-
-        def run(label: str) -> dict[str, object]:
-            _anchor_env(label)
-            watch.take()
-            rank.zero_grad()
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            failed = 0
-            try:
-                outputs = rank.dp_rank_forward(requests, checkpoint=slot)
-                loss = _output_loss(outputs)
-                loss.backward()
-            except TrainerRankMemoryError as error:
-                failed = 1
-                message = str(error)
-            except ValueError as error:
-                # The unsplit forward did not fit and admission tried a split
-                # rung; the forced candidate label names a layout of the whole
-                # tree, so it has no match in a sub-forward's family. A split
-                # run is not a comparable measurement anyway (the fitter drops
-                # subforward_count > 1), so record it as an admission failure.
-                if "unknown forced layout anchor" not in str(error):
-                    raise
-                failed = 1
-                message = f"forced layout has no match under a split rung: {error}"
-            end.record()
-            torch.cuda.synchronize()
-            flags = torch.tensor([float(failed)], device="cuda")
-            dist.all_reduce(flags, op=dist.ReduceOp.MAX)
-            if flags.item() > 0:
+                if (planner_ab or gdn_ab or gdn_legacy_ab) and not ab_installed:
+                    # Installed before the candidate rows so the legacy plan structure
+                    # recorded next to the current one is the legacy planner's.
+                    _install_planner_ab(rank)
+                    ab_installed = True
+                elif (
+                    planner_ab or gdn_ab or gdn_legacy_ab
+                ) and rank not in _PLANNER_AB_RANKS:
+                    _PLANNER_AB_RANKS.append(rank)
+                for candidate in candidates:
+                    features = layout_features(candidate.layout)
+                    current_us = current_score(features)
+                    # The CP plan structure the layout produces (what the two-stage
+                    # re-ranker prices) and what deriving it costs on this host.
+                    started = time.perf_counter()
+                    if facts.cp_size > 1:
+                        wave_count, max_rank_tokens = rank._plan_structure(
+                            rows_for_plan, tree, candidate.layout
+                        )
+                    else:
+                        wave_count, max_rank_tokens = (
+                            0,
+                            int(candidate.layout.packed_tokens),
+                        )
+                    # The current planner's cost only; the legacy arm below is timed
+                    # separately so the paired run does not inflate it.
+                    summary_ms = (time.perf_counter() - started) * 1_000.0
+                    legacy_plan: dict[str, float] | None = None
+                    if planner_ab and facts.cp_size > 1:
+                        _set_planner_variant("legacy")
+                        legacy_started = time.perf_counter()
+                        legacy_waves, legacy_max = rank._plan_structure(
+                            rows_for_plan, tree, candidate.layout
+                        )
+                        legacy_plan = {
+                            "wave_count": int(legacy_waves),
+                            "max_rank_tokens": int(legacy_max),
+                            "summary_ms": (time.perf_counter() - legacy_started)
+                            * 1_000.0,
+                        }
+                        _set_planner_variant("current")
+                    gdn_plans: dict[str, Any] = {}
+                    if gdn_ab and facts.cp_size > 1:
+                        packed_for_gdn = materialize_prefix_tree_layout(
+                            rows_for_plan,
+                            tree,
+                            candidate.layout,
+                            verify_shared_tokens=False,
+                        )
+                        for gdn_variant in _GDN_VARIANTS:
+                            _set_planner_variant(gdn_variant)
+                            summary = _gdn_plan_summary(rank, packed_for_gdn)
+                            if summary is not None:
+                                gdn_plans[gdn_variant] = summary
+                        _set_planner_variant("current")
+                    candidate_rows.append(
+                        {
+                            "label": candidate.labels[0],
+                            "labels": list(candidate.labels),
+                            "features": features.as_dict(),
+                            "current_score_us": current_us,
+                            "cp_plan": {
+                                "wave_count": int(wave_count),
+                                "max_rank_tokens": int(max_rank_tokens),
+                                "summary_ms": summary_ms,
+                            },
+                            **({"cp_plan_legacy": legacy_plan} if legacy_plan else {}),
+                            **({"gdn_plans": gdn_plans} if gdn_plans else {}),
+                            # The version-1 score: the fallback the two-stage
+                            # certification must not regress against.
+                            "fallback_work": int(
+                                prefix_tree_layout_score(
+                                    candidate.layout,
+                                    cp_size=facts.cp_size,
+                                    layers=facts.layers,
+                                    uses_gdn=facts.uses_gdn,
+                                    tp_size=facts.tp_size,
+                                    gdn_layers=facts.gdn_layers,
+                                    coefficient_version=COEFFICIENT_VERSION_FALLBACK,
+                                )[0]
+                            ),
+                        }
+                    )
+                # The production selector's own choice, timed like every other
+                # candidate: the prospective regret of the shipped score. Its label is
+                # "automatic"; the layout it matches in the family (if any) is recorded.
                 _anchor_env("automatic")
-                rank.zero_grad()
-                return {"admission_failed": True, "message": message if failed else ""}
-            local_ms = float(start.elapsed_time(end))
-            ms = torch.tensor([local_ms], device="cuda")
-            dist.all_reduce(ms, op=dist.ReduceOp.MAX)
-            telemetry = rank.last_forward_telemetry()
-            result = {
-                "admission_failed": False,
-                "ms_max_rank": float(ms.item()),
-                "ms_local": local_ms,
-                "compile_statuses": _world_compile_statuses(watch),
-                "planning_ms": float(telemetry["planning_ms"]),
-                "selected_max_depth": int(telemetry["selected_max_depth"]),
-                "subforward_count": int(telemetry["subforward_count"]),
-                "peak_allocated_bytes": int(torch.cuda.max_memory_allocated()),
-                "loss": float(loss.detach().float().item()),
-                **_hybridep_telemetry(rank),
-            }
-            del outputs, loss
-            rank.zero_grad()
-            _anchor_env("automatic")
-            return result
+                _tree, automatic_layout = rank._select_group_layout(
+                    rows_for_plan, grad_enabled=grad_enabled
+                )
+                automatic_features = layout_features(automatic_layout)
 
-        # Warm-ups per candidate (and planner variant) until compile-free
-        # (bounded): a different CP plan can mean new kernel shapes.
-        variants: tuple[str, ...] = ("current",)
-        if planner_ab:
-            variants += ("legacy",)
-        if gdn_ab:
-            variants += ("gdn-local", "gdn-chain")
-        if gdn_legacy_ab:
-            variants += ("gdn-legacy",)
-        live: list[tuple[str, str]] = []
-        for candidate in candidate_rows:
-            label = str(candidate["label"])
-            for variant in variants:
-                _set_planner_variant(variant)
-                for attempt in range(CALIBRATION_MAX_WARMUPS):
-                    result = run(label)
-                    emit(
-                        {
-                            **base,
-                            "record_type": "calibration_sample",
-                            "role": "warmup",
-                            "candidate_label": label,
-                            "planner_variant": variant,
-                            "attempt": attempt,
-                            **result,
-                        }
+                def _matching(
+                    features: Any, *, _crows: list[dict[str, Any]] = candidate_rows
+                ) -> list[str]:
+                    return [
+                        row["label"]
+                        for row in _crows
+                        if row["features"] == features.as_dict()
+                    ]
+
+                automatic_row: dict[str, Any] = {
+                    "label": "automatic",
+                    "labels": ["automatic"],
+                    "features": automatic_features.as_dict(),
+                    "current_score_us": current_score(automatic_features),
+                    "matches": _matching(automatic_features),
+                }
+                if planner_ab:
+                    # The legacy arm's production selection is made under the legacy
+                    # planner (the variant switch clears the layout cache), so its
+                    # timed rows are main's actual choice, not the current one's.
+                    _set_planner_variant("legacy")
+                    _tree, legacy_layout = rank._select_group_layout(
+                        rows_for_plan, grad_enabled=grad_enabled
                     )
-                    if result.get("admission_failed"):
-                        break
-                    if _warmup_complete(
-                        attempt, cast(list, result["compile_statuses"])
-                    ):
-                        live.append((label, variant))
-                        break
-                else:
-                    emit(
-                        {
-                            **base,
-                            "record_type": "calibration_note",
-                            "candidate_label": label,
-                            "planner_variant": variant,
-                            "note": "never compile-free within warm-up budget; excluded",
-                        }
-                    )
-        _set_planner_variant("current")
-        # Measured rounds in rotating order; with --planner-ab the two variants
-        # of every layout alternate within each round.
-        for round_index in range(repeat):
-            order = (
-                live[round_index % max(1, len(live)) :]
-                + live[: round_index % max(1, len(live))]
-            )
-            for label, variant in order:
-                _set_planner_variant(variant)
-                result = run(label)
+                    _set_planner_variant("current")
+                    legacy_features = layout_features(legacy_layout)
+                    automatic_row["features_legacy"] = legacy_features.as_dict()
+                    automatic_row["matches_legacy"] = _matching(legacy_features)
+                candidate_rows.append(automatic_row)
+                logical_tokens = sum(int(r.input_tokens.numel()) for r in requests)
+                base = {
+                    "schema": CALIBRATION_SCHEMA,
+                    "cell": cell_name,
+                    "workload": workload,
+                    "logical_tokens": logical_tokens,
+                    "request_count": len(requests),
+                    "requests_sha256": _workload_fingerprint(requests)[
+                        "requests_sha256"
+                    ],
+                    **topology,
+                    **model_facts,
+                    # The score this runtime actually used (a table id when inside a
+                    # calibrated execution class, else the version-1 fallback).
+                    "coefficient_version": int(facts.coefficient_version),
+                    "coefficient_table": facts.coefficient_table,
+                    "source": _source_fingerprint(),
+                    "driver": _driver_fingerprint(),
+                }
                 emit(
                     {
                         **base,
-                        "record_type": "calibration_sample",
-                        "role": "measured",
-                        "candidate_label": label,
-                        "planner_variant": variant,
-                        "round": round_index,
-                        **result,
+                        "record_type": "calibration_cell",
+                        "candidates": candidate_rows,
+                        "tree_decisions": len(tree.decision_indices),
+                        "tree_segments": len(tree.segments),
                     }
                 )
-        _set_planner_variant("current")
-        if world_rank == 0:
-            measured = [
-                r
-                for r in rows
-                if r.get("record_type") == "calibration_sample"
-                and r.get("role") == "measured"
-            ]
-            summary: dict[str, list[float]] = {}
-            for r in measured:
-                if not r.get("admission_failed") and all(
-                    s == "none" for s in cast(list, r["compile_statuses"])
-                ):
-                    variant = str(r.get("planner_variant", "current"))
-                    key = str(r["candidate_label"]) + (
-                        f"@{variant}" if variant != "current" else ""
-                    )
-                    summary.setdefault(key, []).append(
-                        float(cast(float, r["ms_max_rank"]))
-                    )
-            import statistics
 
-            print(
-                f"cost-calibrate {cell} tp{topology['tp']} cp{topology['cp']} layers={model_facts['layers']}: "
-                + ", ".join(
-                    f"{label}={statistics.median(values):.1f}ms(n={len(values)})"
-                    for label, values in summary.items()
-                )
-            )
+                def run(
+                    label: str,
+                    *,
+                    _rank: Any = rank,
+                    _slot: Any = slot,
+                    _reqs: Any = requests,
+                    _no_grad: bool = run_no_grad,
+                ) -> dict[str, object]:
+                    _anchor_env(label)
+                    watch.take()
+                    _rank.zero_grad()
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    failed = 0
+                    loss = None
+                    try:
+                        if _no_grad:
+                            with torch.no_grad():
+                                outputs = _rank.dp_rank_forward(
+                                    _reqs, checkpoint=_slot, no_grad=True
+                                )
+                        else:
+                            outputs = _rank.dp_rank_forward(_reqs, checkpoint=_slot)
+                            loss = _output_loss(outputs)
+                            loss.backward()
+                    except TrainerRankMemoryError as error:
+                        failed = 1
+                        message = str(error)
+                    except ValueError as error:
+                        # The unsplit forward did not fit and admission tried a split
+                        # rung; the forced candidate label names a layout of the whole
+                        # tree, so it has no match in a sub-forward's family. A split
+                        # run is not a comparable measurement anyway (the fitter drops
+                        # subforward_count > 1), so record it as an admission failure.
+                        if "unknown forced layout anchor" not in str(error):
+                            raise
+                        failed = 1
+                        message = (
+                            f"forced layout has no match under a split rung: {error}"
+                        )
+                    end.record()
+                    torch.cuda.synchronize()
+                    flags = torch.tensor([float(failed)], device="cuda")
+                    dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+                    if flags.item() > 0:
+                        _anchor_env("automatic")
+                        _rank.zero_grad()
+                        return {
+                            "admission_failed": True,
+                            "message": message if failed else "",
+                        }
+                    local_ms = float(start.elapsed_time(end))
+                    ms = torch.tensor([local_ms], device="cuda")
+                    dist.all_reduce(ms, op=dist.ReduceOp.MAX)
+                    telemetry = _rank.last_forward_telemetry()
+                    result = {
+                        "admission_failed": False,
+                        "ms_max_rank": float(ms.item()),
+                        "ms_local": local_ms,
+                        "compile_statuses": _world_compile_statuses(watch),
+                        "planning_ms": float(telemetry["planning_ms"]),
+                        "selected_max_depth": int(telemetry["selected_max_depth"]),
+                        "subforward_count": int(telemetry["subforward_count"]),
+                        "peak_allocated_bytes": int(torch.cuda.max_memory_allocated()),
+                        "loss": (
+                            float(loss.detach().float().item())
+                            if loss is not None
+                            else None
+                        ),
+                        **_hybridep_telemetry(_rank),
+                    }
+                    del outputs, loss
+                    _rank.zero_grad()
+                    _anchor_env("automatic")
+                    return result
+
+                # Warm-ups per candidate (and planner variant) until compile-free
+                # (bounded): a different CP plan can mean new kernel shapes.
+                variants: tuple[str, ...] = ("current",)
+                if planner_ab:
+                    variants += ("legacy",)
+                if gdn_ab:
+                    variants += ("gdn-local", "gdn-chain")
+                if gdn_legacy_ab:
+                    variants += ("gdn-legacy",)
+                live: list[tuple[str, str]] = []
+                for candidate in candidate_rows:
+                    label = str(candidate["label"])
+                    for variant in variants:
+                        _set_planner_variant(variant)
+                        for attempt in range(CALIBRATION_MAX_WARMUPS):
+                            result = run(label)
+                            emit(
+                                {
+                                    **base,
+                                    "record_type": "calibration_sample",
+                                    "role": "warmup",
+                                    "candidate_label": label,
+                                    "planner_variant": variant,
+                                    "attempt": attempt,
+                                    **result,
+                                }
+                            )
+                            if result.get("admission_failed"):
+                                break
+                            if _warmup_complete(
+                                attempt, cast(list, result["compile_statuses"])
+                            ):
+                                live.append((label, variant))
+                                break
+                        else:
+                            emit(
+                                {
+                                    **base,
+                                    "record_type": "calibration_note",
+                                    "candidate_label": label,
+                                    "planner_variant": variant,
+                                    "note": "never compile-free within warm-up budget; excluded",
+                                }
+                            )
+                _set_planner_variant("current")
+                # Measured rounds in rotating order; with --planner-ab the two variants
+                # of every layout alternate within each round.
+                for round_index in range(repeat):
+                    order = (
+                        live[round_index % max(1, len(live)) :]
+                        + live[: round_index % max(1, len(live))]
+                    )
+                    for label, variant in order:
+                        _set_planner_variant(variant)
+                        result = run(label)
+                        emit(
+                            {
+                                **base,
+                                "record_type": "calibration_sample",
+                                "role": "measured",
+                                "candidate_label": label,
+                                "planner_variant": variant,
+                                "round": round_index,
+                                **result,
+                            }
+                        )
+                _set_planner_variant("current")
+                if world_rank == 0:
+                    measured = [
+                        r
+                        for r in rows
+                        if r.get("record_type") == "calibration_sample"
+                        and r.get("role") == "measured"
+                    ]
+                    summary: dict[str, list[float]] = {}
+                    for r in measured:
+                        if not r.get("admission_failed") and all(
+                            s == "none" for s in cast(list, r["compile_statuses"])
+                        ):
+                            variant = str(r.get("planner_variant", "current"))
+                            key = str(r["candidate_label"]) + (
+                                f"@{variant}" if variant != "current" else ""
+                            )
+                            summary.setdefault(key, []).append(
+                                float(cast(float, r["ms_max_rank"]))
+                            )
+                    import statistics
+
+                    mode_tag = "no_grad" if run_no_grad else "train"
+                    print(
+                        f"cost-calibrate {cell_name}(g{cell_group}) [{mode_tag}] "
+                        f"tp{topology['tp']} cp{topology['cp']} ep{topology['ep']} "
+                        f"layers={model_facts['layers']}: "
+                        + ", ".join(
+                            f"{label}={statistics.median(values):.1f}ms(n={len(values)})"
+                            for label, values in summary.items()
+                        ),
+                        flush=True,
+                    )
+                del rank, slot
+                torch.cuda.empty_cache()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -2853,6 +3136,27 @@ def main() -> None:
         help="cost-calibrate cal-ellavox: corpus group index",
     )
     parser.add_argument(
+        "--no-grad",
+        action="store_true",
+        help="cost-calibrate: run forward-only (no_grad=True) instead of forward+backward",
+    )
+    parser.add_argument(
+        "--cells",
+        default="",
+        help=(
+            "cost-calibrate: comma-separated cell[:group] specs to run sequentially "
+            "on one loaded model runtime (overrides --cell/--group)"
+        ),
+    )
+    parser.add_argument(
+        "--evidence-no-grad",
+        default="",
+        help=(
+            "cost-calibrate: when set without --no-grad, also time each cell in "
+            "forward-only (no_grad=True) mode and append those rows here"
+        ),
+    )
+    parser.add_argument(
         "--control-dump", default="", help="tp-compare: TP1 control dump (.pt)"
     )
     parser.add_argument("--dump", default="", help="tp-compare: TP>1 dump (.pt)")
@@ -2890,6 +3194,15 @@ def main() -> None:
     elif arguments.phase == "cost-calibrate":
         if not arguments.evidence:
             _fail("--evidence output path is required for cost-calibrate")
+        parsed_cells: list[tuple[str, int]] | None = None
+        if arguments.cells:
+            parsed_cells = []
+            for spec in arguments.cells.split(","):
+                spec = spec.strip()
+                if not spec:
+                    continue
+                parts = spec.split(":")
+                parsed_cells.append((parts[0], int(parts[1]) if len(parts) > 1 else 0))
         phase_cost_calibrate(
             cell=arguments.cell,
             model=arguments.model,
@@ -2900,6 +3213,9 @@ def main() -> None:
             planner_ab=arguments.planner_ab,
             gdn_ab=arguments.gdn_ab,
             gdn_legacy_ab=arguments.gdn_legacy_ab,
+            no_grad=arguments.no_grad,
+            cells=parsed_cells,
+            evidence_no_grad=arguments.evidence_no_grad,
         )
     else:
         if not arguments.evidence:

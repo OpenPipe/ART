@@ -381,6 +381,11 @@ def export_certificate(
                     "hidden_size": row.get("hidden_size"),
                     "geometry": row.get("geometry"),
                     "shape": list(_shape(row)),
+                    **(
+                        {"grad_enabled": bool(row["grad_enabled"])}
+                        if "grad_enabled" in row
+                        else {}
+                    ),
                 }
     for record in carried:
         fingerprints[record["cell"]] = {
@@ -399,6 +404,8 @@ def export_certificate(
                 "shape",
             )
         }
+        if "grad_enabled" in record:
+            fingerprints[record["cell"]]["grad_enabled"] = bool(record["grad_enabled"])
     by_cell: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in [*candidates, *(reranked or [])]:
         by_cell[candidate.cell].append(candidate)
@@ -443,6 +450,7 @@ def export_certificate(
             for v in sorted({json.dumps(x, sort_keys=True) for x in values})
         ]
 
+    grad_modes = sorted({bool(c.get("grad_enabled", True)) for c in cells})
     admitted = {
         "device_classes": unique(
             {
@@ -454,6 +462,7 @@ def export_certificate(
         "param_dtypes": envelope["param_dtypes"],
         "geometries": unique(c.get("geometry") for c in cells),
         "shapes": unique(c.get("shape") for c in cells),
+        **({"grad_enabled": grad_modes[0]} if grad_modes == [False] else {}),
     }
     payload = {
         "schema": CERTIFICATE_SCHEMA,
@@ -671,6 +680,7 @@ def selector_check(candidates: list[Candidate]) -> dict[str, dict[str, Any]]:
     from art.trainer_rank._planner_cost import layout_features
     from art.trainer_rank._prefix_tree_planner import (
         build_canonical_prefix_tree,
+        canonical_prefix_tree_chunk_size,
         select_prefix_tree_layout,
     )
 
@@ -682,10 +692,14 @@ def selector_check(candidates: list[Candidate]) -> dict[str, dict[str, Any]]:
         name, rest = cell.split("|", 1)
         group = int(cell.rsplit("|g", 1)[1]) if "|g" in cell else 0
         requests, _ = _calibration_requests(name, group=group)
-        tree = build_canonical_prefix_tree(
-            tuple(r.input_tokens.reshape(-1).to(torch.long) for r in requests)
-        )
         facts = members[0].facts
+        tree = build_canonical_prefix_tree(
+            tuple(r.input_tokens.reshape(-1).to(torch.long) for r in requests),
+            chunk_size=canonical_prefix_tree_chunk_size(
+                uses_gdn=bool(facts["uses_gdn"]),
+                cp_size=int(facts["cp"]),
+            ),
+        )
         selected = select_prefix_tree_layout(
             tree,
             cp_size=int(facts["cp"]),
@@ -1722,11 +1736,15 @@ def main() -> None:
                 "shortlist_size": arguments.shortlist_size,
                 "incumbent": arguments.incumbent,
             },
-            # Every production term, zero when it was not fitted, so the
-            # certificate equals the shipped table (bound by the certificate test).
+            # Every fitted term (all production terms when using the extended
+            # term set, or the original 10-term basis when fitting on those),
+            # so the certificate equals the shipped table (bound by the
+            # certificate test).
             integer_table={
                 name: int(report["integer_terms_milli_us"].get(name, 0))
-                for name in TERMS
+                for name in (
+                    TERMS if set(terms) - set(list(TERMS)[:10]) else list(TERMS)[:10]
+                )
             },
             report=report,
             manifest=manifest_record,

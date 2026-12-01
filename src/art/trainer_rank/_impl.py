@@ -1396,10 +1396,9 @@ class _PlannerFacts(NamedTuple):
     etp_size: int
     # Score for this runtime: a fitted table inside its calibrated execution
     # class (version 2, identified by table id), the fallback outside it
-    # (version 1); see select_scoring. The tables were calibrated on training
-    # forwards (forward + backward); groups that run without gradients keep
-    # the fallback until forward-only execution is validated separately, so
-    # the grad mode is part of the identity.
+    # (version 1); see select_scoring. Training (grad_enabled=True) and
+    # forward-only (grad_enabled=False) groups are calibrated separately and
+    # cached under their own identity.
     coefficient_version: int
     coefficient_table: str | None
     grad_enabled: bool = True
@@ -2306,6 +2305,14 @@ class TrainerRank:
         self._moe_gradient_stages = (
             tuple(gradient_stages) if self._moe_checkpoint_grad_bytes_per_token else ()
         )
+        forward_only_selection = select_scoring(
+            device_capability=capability,
+            device_memory_bytes=device_memory,
+            param_dtype=str(parameter.dtype),
+            geometry=self._geometry,
+            shape=self._parallel_shape,
+            grad_enabled=False,
+        )
         selection = select_scoring(
             device_capability=capability,
             device_memory_bytes=device_memory,
@@ -2315,6 +2322,7 @@ class TrainerRank:
         )
         self._validate_planner_cohort(
             selection,
+            forward_only_selection=forward_only_selection,
             device_capability=capability,
             device_memory_bytes=device_memory,
             param_dtype=str(parameter.dtype),
@@ -2324,6 +2332,10 @@ class TrainerRank:
         self._planner_coefficients = selection.coefficients
         # Two-stage selection on re-ranked shapes (part of the table identity).
         self._planner_reranker = selection.reranker
+        self._forward_only_coefficient_version = forward_only_selection.version
+        self._forward_only_coefficient_table = forward_only_selection.table_id
+        self._forward_only_planner_coefficients = forward_only_selection.coefficients
+        self._forward_only_planner_reranker = forward_only_selection.reranker
         if selection.table_id is None:
             logger.warning(
                 "TrainerRank layout cost model: runtime (capability=%s, device "
@@ -2570,6 +2582,7 @@ class TrainerRank:
         self,
         selection: ScoringSelection,
         *,
+        forward_only_selection: ScoringSelection | None = None,
         device_capability: tuple[int, int] | None,
         device_memory_bytes: int | None,
         param_dtype: str,
@@ -2588,15 +2601,18 @@ class TrainerRank:
             )
             or None
         )
+        identity_payload: dict[str, Any] = {
+            "scoring": asdict(selection),
+            "device_capability": device_capability,
+            "device_memory_bytes": device_memory_bytes,
+            "param_dtype": param_dtype,
+            "geometry": asdict(self._geometry),
+            "shape": asdict(self._parallel_shape),
+        }
+        if forward_only_selection is not None:
+            identity_payload["forward_only_scoring"] = asdict(forward_only_selection)
         identity = json.dumps(
-            {
-                "scoring": asdict(selection),
-                "device_capability": device_capability,
-                "device_memory_bytes": device_memory_bytes,
-                "param_dtype": param_dtype,
-                "geometry": asdict(self._geometry),
-                "shape": asdict(self._parallel_shape),
-            },
+            identity_payload,
             sort_keys=True,
             separators=(",", ":"),
         )

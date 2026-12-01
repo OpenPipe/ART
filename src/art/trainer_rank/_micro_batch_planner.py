@@ -1368,6 +1368,14 @@ def _planner_topology_facts(
     uses_gdn = bool(
         getattr(self.runtime.model_support_handler, "build_gdn_execution_spec", False)
     )
+    if grad_enabled:
+        coefficient_version = self._coefficient_version
+        coefficient_table = self._coefficient_table
+    else:
+        coefficient_version = getattr(
+            self, "_forward_only_coefficient_version", COEFFICIENT_VERSION_FALLBACK
+        )
+        coefficient_table = getattr(self, "_forward_only_coefficient_table", None)
     return _impl._PlannerFacts(
         cp_size=cp_size,
         tp_size=tp_size,
@@ -1376,10 +1384,8 @@ def _planner_topology_facts(
         uses_gdn=uses_gdn,
         ep_size=self._parallel_shape.ep,
         etp_size=self._parallel_shape.etp,
-        coefficient_version=(
-            self._coefficient_version if grad_enabled else COEFFICIENT_VERSION_FALLBACK
-        ),
-        coefficient_table=self._coefficient_table if grad_enabled else None,
+        coefficient_version=coefficient_version,
+        coefficient_table=coefficient_table,
         grad_enabled=grad_enabled,
     )
 
@@ -1485,6 +1491,16 @@ def _compute_group_layout(
             raise ValueError(f"unknown forced layout anchor {anchor!r}")
         layout = matching[0].layout
     else:
+        planner_coefficients = (
+            self._planner_coefficients
+            if facts.grad_enabled
+            else getattr(self, "_forward_only_planner_coefficients", None)
+        )
+        planner_reranker = (
+            self._planner_reranker
+            if facts.grad_enabled
+            else getattr(self, "_forward_only_planner_reranker", None)
+        )
         layout = select_prefix_tree_layout(
             tree,
             cp_size=facts.cp_size,
@@ -1494,17 +1510,15 @@ def _compute_group_layout(
             gdn_layers=facts.gdn_layers,
             coefficient_version=facts.coefficient_version,
             coefficients=(
-                self._planner_coefficients
-                if facts.coefficient_table is not None
-                else None
+                planner_coefficients if facts.coefficient_table is not None else None
             ),
             refinement_work_budget=_impl._PLANNER_REFINEMENT_BUDGET,
             reranker=(
-                self._planner_reranker if facts.coefficient_table is not None else None
+                planner_reranker if facts.coefficient_table is not None else None
             ),
             plan_structure=(
                 None
-                if self._planner_reranker is None or facts.coefficient_table is None
+                if planner_reranker is None or facts.coefficient_table is None
                 else lambda candidate: self._plan_structure(input_ids, tree, candidate)
             ),
         ).layout
