@@ -577,6 +577,50 @@ def _copy_lora_param_metadata(
     setattr(target, "_art_dynamic_lora_slot", True)
 
 
+def _same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when ``a`` and ``b`` alias the exact same strided tensor view."""
+    if a is b:
+        return True
+    if (
+        type(a) not in (torch.Tensor, torch.nn.Parameter)
+        or type(b) not in (torch.Tensor, torch.nn.Parameter)
+        or a.layout != torch.strided
+        or b.layout != torch.strided
+        or a.is_meta
+        or b.is_meta
+        or a.shape != b.shape
+        or a.dtype != b.dtype
+        or a.device != b.device
+        or a.stride() != b.stride()
+        or a.is_conj() != b.is_conj()
+        or a.is_neg() != b.is_neg()
+    ):
+        return False
+    return a.numel() == 0 or a.data_ptr() == b.data_ptr()
+
+
+def _all_shared_weights_equal(
+    first: torch.Tensor, others: Sequence[torch.Tensor]
+) -> bool:
+    distinct = [weight for weight in others if not _same_tensor_view(first, weight)]
+    if not distinct:
+        return True
+    if (
+        len(distinct) > 1
+        and first.device.type != "cpu"
+        and not first.is_meta
+        and all(
+            weight.shape == first.shape
+            and weight.dtype == first.dtype
+            and weight.device == first.device
+            for weight in distinct
+        )
+    ):
+        # One batched comparison avoids N synchronous device->host stalls.
+        return bool(torch.stack(distinct).eq(first).all().item())
+    return all(torch.equal(first, weight) for weight in distinct)
+
+
 class LoRASlot(torch.nn.Module):
     def __init__(
         self,
@@ -588,12 +632,16 @@ class LoRASlot(torch.nn.Module):
         a_template: torch.nn.Parameter,
         b_template: torch.nn.Parameter,
         requires_grad: bool,
+        clone_a: bool = True,
+        clone_b: bool = True,
     ) -> None:
         super().__init__()
         self.ref = ref
         self.alpha = float(alpha)
-        self.A_T = torch.nn.Parameter(a_t.detach().clone(), requires_grad=requires_grad)
-        self.B_T = torch.nn.Parameter(b_t.detach().clone(), requires_grad=requires_grad)
+        a_data = a_t.detach().clone() if clone_a else a_t.detach()
+        b_data = b_t.detach().clone() if clone_b else b_t.detach()
+        self.A_T = torch.nn.Parameter(a_data, requires_grad=requires_grad)
+        self.B_T = torch.nn.Parameter(b_data, requires_grad=requires_grad)
         _copy_lora_param_metadata(a_template, self.A_T)
         _copy_lora_param_metadata(b_template, self.B_T)
 
@@ -799,14 +847,58 @@ class LoRA(torch.nn.Module):
         self._broadcast_if_replicated(self.A_T)
         self._broadcast_if_replicated(self.B_T)
 
-    def _expected_weight_keys(self, suffix: str) -> list[str]:
-        if self.is_expert:
-            return [
-                f"{self.adapter_model_prefix.format(expert=expert)}.{suffix}.weight"
-                for expert in self.expert_ids
+    def _expected_weight_keys_tuple(self, suffix: str) -> tuple[str, ...]:
+        prefix = self._adapter_model_prefix
+        expert_ids = (
+            (
+                self._expert_ids
+                if isinstance(self._expert_ids, tuple)
+                else tuple(self._expert_ids)
+            )
+            if self._is_expert
+            else ()
+        )
+        cache = getattr(self, "_expected_weight_keys_cache", None)
+        if cache is None or cache[0] != prefix or cache[1] != expert_ids:
+            cache = (prefix, expert_ids, {})
+            self._expected_weight_keys_cache = cache
+        cached = cache[2].get(suffix)
+        if cached is not None:
+            return cached
+        if self._is_expert:
+            keys = tuple(
+                f"{prefix.format(expert=expert)}.{suffix}.weight"
+                for expert in expert_ids
                 if expert is not None
-            ]
-        return [f"{self.adapter_model_prefix}.{suffix}.weight"]
+            )
+        else:
+            keys = (f"{prefix}.{suffix}.weight",)
+        cache[2][suffix] = keys
+        return keys
+
+    def _expected_weight_keys(self, suffix: str) -> list[str]:
+        return list(self._expected_weight_keys_tuple(suffix))
+
+    def _is_fresh_slot_tensor(
+        self,
+        assembled: torch.Tensor,
+        localized: torch.Tensor,
+        *,
+        into: torch.nn.Parameter,
+        suffix: str,
+    ) -> bool:
+        if localized.numel() == 0 or localized.is_meta:
+            return False
+        if (
+            self.is_expert
+            and self.shared_factor != suffix.removeprefix("lora_")
+            and not getattr(into, "lora_tp_sharded", False)
+        ):
+            return True
+        return (
+            localized.untyped_storage().data_ptr()
+            != assembled.untyped_storage().data_ptr()
+        )
 
     def load_lora_slot(
         self,
@@ -821,8 +913,15 @@ class LoRA(torch.nn.Module):
         weights = self._adapter_weights(adapter_model, require=False)
         if weights is None:
             return False
-        a_t = self._localized_weight(weights[0], into=self.A_T)
-        b_t = self._localized_weight(weights[1], into=self.B_T)
+        a_weight, b_weight = weights
+        a_t = self._localized_weight(a_weight, into=self.A_T)
+        b_t = self._localized_weight(b_weight, into=self.B_T)
+        a_fresh = self._is_fresh_slot_tensor(
+            a_weight, a_t, into=self.A_T, suffix="lora_A"
+        )
+        b_fresh = self._is_fresh_slot_tensor(
+            b_weight, b_t, into=self.B_T, suffix="lora_B"
+        )
         slot_key = self._slot_keys.get(ref)
         if slot_key is None:
             slot_key = self._next_slot_key()
@@ -840,6 +939,8 @@ class LoRA(torch.nn.Module):
             a_template=self.A_T,
             b_template=self.B_T,
             requires_grad=requires_grad,
+            clone_a=not a_fresh,
+            clone_b=not b_fresh,
         )
         return True
 
@@ -909,15 +1010,15 @@ class LoRA(torch.nn.Module):
         *,
         require: bool,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        all_keys = [
-            key
-            for suffix in ("lora_A", "lora_B")
-            for key in self._expected_weight_keys(suffix)
-        ]
-        if not all_keys:
+        keys_a = self._expected_weight_keys_tuple("lora_A")
+        keys_b = self._expected_weight_keys_tuple("lora_B")
+        if not keys_a and not keys_b:
             return torch.zeros_like(self.A_T), torch.zeros_like(self.B_T)
-        missing = [key for key in all_keys if key not in adapter_model]
-        if len(missing) == len(all_keys) and not require:
+        missing = [
+            key for keys in (keys_a, keys_b) for key in keys if key not in adapter_model
+        ]
+        total_keys = len(keys_a) + len(keys_b)
+        if len(missing) == total_keys and not require:
             return None
         if missing:
             state = "Missing" if require else "Incomplete"
@@ -936,17 +1037,21 @@ class LoRA(torch.nn.Module):
         *,
         suffix: str,
     ) -> torch.Tensor:
-        keys = self._expected_weight_keys(suffix)
+        keys = self._expected_weight_keys_tuple(suffix)
         if self.is_expert:
-            loaded = [adapter_model[key].T for key in keys]
-            first = loaded[0]
+            raw = [adapter_model[key] for key in keys]
+            raw_first = raw[0]
             if self.shared_factor == suffix.removeprefix("lora_"):
-                if any(not torch.equal(first, weight) for weight in loaded[1:]):
+                if not _all_shared_weights_equal(raw_first, raw[1:]):
                     raise ValueError(
                         f"{self.adapter_model_prefix}: cannot load independent {suffix} "
                         "weights into a shared-outer factor"
                     )
-                return first.unsqueeze(0)
+                return raw_first.T.unsqueeze(0)
+            loaded = [weight.T for weight in raw]
+            if len(loaded) == len(self.expert_ids):
+                return torch.stack(loaded)
+            first = loaded[0]
             real_weights = iter(loaded)
             return torch.stack(
                 [
