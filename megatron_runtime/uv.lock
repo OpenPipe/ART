@@ -17,7 +17,7 @@ overrides = [
     { name = "numpy", specifier = "<2" },
     { name = "nvidia-cublas", marker = "sys_platform == 'linux'", specifier = "==13.2.2.2" },
     { name = "nvidia-resiliency-ext", specifier = "<0.5" },
-    { name = "quack-kernels", specifier = "==0.3.9" },
+    { name = "quack-kernels", specifier = "==0.6.4" },
     { name = "tilelang", specifier = "==0.1.10" },
 ]
 excludes = [
@@ -339,7 +339,7 @@ requires-dist = [
     { name = "apex", marker = "extra == 'cuda12'", git = "https://github.com/NVIDIA/apex.git?rev=25.09" },
     { name = "causal-conv1d", git = "https://github.com/Dao-AILab/causal-conv1d.git?rev=c8a268d69712776c7184083e6f158ae20a8961f9" },
     { name = "fast-hadamard-transform", git = "https://github.com/Dao-AILab/fast-hadamard-transform.git?rev=1cc807efbd6cc001df359822d60bf6052dd66859" },
-    { name = "flash-attn-4", url = "https://files.pythonhosted.org/packages/24/f7/01ee2576ce41f9884d291ee21861ef194afc0b2b1ce3bd175fc7a6e1b133/flash_attn_4-4.0.0b5-py3-none-any.whl" },
+    { name = "flash-attn-4", specifier = "==4.0.0b34" },
     { name = "flash-linear-attention", specifier = "==0.5.0" },
     { name = "flashinfer-cubin", specifier = "==0.6.18.post1", index = "https://flashinfer.ai/whl" },
     { name = "flashinfer-python", specifier = "==0.6.18.post1" },
@@ -367,7 +367,7 @@ requires-dist = [
     { name = "pybind11", specifier = ">=2.13.6" },
     { name = "pydantic", specifier = ">=2.12" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
-    { name = "quack-kernels", specifier = "==0.3.9" },
+    { name = "quack-kernels", specifier = "==0.6.4" },
     { name = "requests", specifier = ">=2.32.0" },
     { name = "scipy", specifier = ">=1.17.0,<1.18" },
     { name = "setproctitle", specifier = ">=1.3.6" },
@@ -1279,8 +1279,8 @@ wheels = [
 
 [[package]]
 name = "flash-attn-4"
-version = "4.0.0b5"
-source = { url = "https://files.pythonhosted.org/packages/24/f7/01ee2576ce41f9884d291ee21861ef194afc0b2b1ce3bd175fc7a6e1b133/flash_attn_4-4.0.0b5-py3-none-any.whl" }
+version = "4.0.0b34"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "einops" },
@@ -1292,23 +1292,10 @@ dependencies = [
     { name = "torch-c-dlpack-ext" },
     { name = "typing-extensions" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/77/4b/846fc5e941f4116185e268c6eb77c3d430736558239dd23bd941a6a293c1/flash_attn_4-4.0.0b34.tar.gz", hash = "sha256:93118237c0d2e80b76bedd4e3c8b21a780d3119a42868ea26b974ae88d36b277", size = 481444, upload-time = "2026-10-07T08:23:16.882Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/f7/01ee2576ce41f9884d291ee21861ef194afc0b2b1ce3bd175fc7a6e1b133/flash_attn_4-4.0.0b5-py3-none-any.whl", hash = "sha256:5239d748700ed7cf08d5703b4bb8ccb3fe26d23d12bb34fc67b694d53f8c2ecc" },
+    { url = "https://files.pythonhosted.org/packages/ea/8d/013d95d7dfa0231e0bb9d1515a8c9634245270244dc3d0b5bd64b3b942ca/flash_attn_4-4.0.0b34-py3-none-any.whl", hash = "sha256:776bd6f187f9b116811e450caaa59ae331c6a3d50970c1f226e41438cdec9f95", size = 509530, upload-time = "2026-10-07T08:23:15.462Z" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "apache-tvm-ffi", specifier = ">=0.1.5,<0.2" },
-    { name = "einops" },
-    { name = "nvidia-cutlass-dsl", specifier = ">=4.4.2" },
-    { name = "pytest", marker = "extra == 'dev'" },
-    { name = "quack-kernels", specifier = ">=0.3.3" },
-    { name = "ruff", marker = "extra == 'dev'" },
-    { name = "torch" },
-    { name = "torch-c-dlpack-ext" },
-    { name = "typing-extensions" },
-]
-provides-extras = ["dev"]
 
 [[package]]
 name = "flash-linear-attention"
@@ -3868,19 +3855,20 @@ wheels = [
 
 [[package]]
 name = "quack-kernels"
-version = "0.3.9"
+version = "0.6.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
+    { name = "einops" },
     { name = "nvidia-cutlass-dsl" },
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "extra == 'extra-20-art-megatron-runtime-cuda12'" },
     { name = "torch", version = "2.11.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-20-art-megatron-runtime-cuda13'" },
     { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-20-art-megatron-runtime-cuda12' and extra == 'extra-20-art-megatron-runtime-cuda13') or (extra != 'extra-20-art-megatron-runtime-cuda12' and extra != 'extra-20-art-megatron-runtime-cuda13')" },
     { name = "torch-c-dlpack-ext" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7b/db/d2e480fd71c38b88ffcbf40298d604400c64e0ffcaa06d6aa61a87b2673a/quack_kernels-0.3.9.tar.gz", hash = "sha256:4fd272f52142e408a591b94be7c6a0261e222e034e599bce6da827eeae8ad04d", size = 212760, upload-time = "2026-04-05T06:34:58.642Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/5c/67c4a0d54cbb8d4d05af73132d620d1900a193b33e0d5ea6a25829b941d2/quack_kernels-0.6.4.tar.gz", hash = "sha256:8bf08a0e1a85aecc892ce84f4b6ed7abb6a44ec7c68b83040abe174bc8c2b936", size = 845485, upload-time = "2026-08-07T23:25:31.94Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/a8/eea5885361143c19505a8e86890a681c363ac0f9ac6ba02b5c2c82ebe44b/quack_kernels-0.3.9-py3-none-any.whl", hash = "sha256:160364a32fd72df6e934adb2bb2ae324843ddccffc88aaa6f5de4c9a00ec7ac8", size = 216038, upload-time = "2026-04-05T06:34:57.426Z" },
+    { url = "https://files.pythonhosted.org/packages/28/f5/36ec7e075e90bd92bdf30fee0606f189348c2bbb0af6aebaf7382927c622/quack_kernels-0.6.4-py3-none-any.whl", hash = "sha256:e77c5d1f1299b0b38487fe8737df6c6975daa16bca7f7eb883bd1a74d09e7e78", size = 728458, upload-time = "2026-08-07T23:25:30.549Z" },
 ]
 
 [[package]]
