@@ -445,6 +445,7 @@ async def test_group_tool_availability_follows_each_trajectory(monkeypatch, name
     monkeypatch.setattr(ruler_module, "acompletion", judge)
     monkeypatch.setattr(ruler_module, "ModelResponse", _FakeResponse)
     result = await ruler_module.ruler_score_group(group, judge_model="offline")
+    assert result is not None
     assert [traj.reward for traj in result.trajectories] == [
         float(name == "lookup") for name in names
     ]
