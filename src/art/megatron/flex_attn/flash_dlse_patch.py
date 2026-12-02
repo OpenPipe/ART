@@ -102,9 +102,9 @@ def _apply_flash_flex_block_sparse_tile_patch() -> None:
         head_dim_v,
         is_causal,
         is_local,
-        use_block_sparsity,
+        sparse_block_size_q=None,
     ):
-        if use_block_sparsity:
+        if sparse_block_size_q is not None:
             return _sm90_block_sparse_fwd_config(
                 cute_interface,
                 int(head_dim),
@@ -115,7 +115,7 @@ def _apply_flash_flex_block_sparse_tile_patch() -> None:
             head_dim_v,
             is_causal,
             is_local,
-            use_block_sparsity,
+            sparse_block_size_q=sparse_block_size_q,
         )
 
     cute_interface_any._tile_size_fwd_sm90 = tile_size_fwd_sm90_art
@@ -170,6 +170,11 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
         swap_ab,
         use_2cta_instrs=False,
         cluster_size=1,
+        cu_total_m_blocks=None,
+        sink_tensors=None,
+        hdim_multiple_of=32,
+        *,
+        fake_mode,
     ):
         atom_layout = _sm90_block_sparse_dq_postprocess_atom_layout(
             arch=int(arch),
@@ -193,6 +198,10 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
             swap_ab,
             use_2cta_instrs=use_2cta_instrs,
             cluster_size=cluster_size,
+            cu_total_m_blocks=cu_total_m_blocks,
+            sink_tensors=sink_tensors,
+            hdim_multiple_of=hdim_multiple_of,
+            fake_mode=fake_mode,
         )
 
     setattr(

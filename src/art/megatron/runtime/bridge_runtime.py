@@ -1116,10 +1116,19 @@ def _patch_bias_swiglu_empty_input() -> None:
         bias: torch.Tensor | None,
         fp8_input_store: bool = False,
         cpu_offload_input: bool = False,
+        clamp_value: float | None = None,
+        gate_clamp_scale: float | None = None,
+        linear_clamp_scale: float | None = None,
     ) -> torch.Tensor:
         if int(input.numel()) != 0:
             return original_bias_swiglu_impl(
-                input, bias, fp8_input_store, cpu_offload_input
+                input,
+                bias,
+                fp8_input_store,
+                cpu_offload_input,
+                clamp_value,
+                gate_clamp_scale,
+                linear_clamp_scale,
             )
         return _empty_swiglu_output(input, bias=bias)
 
@@ -1128,10 +1137,19 @@ def _patch_bias_swiglu_empty_input() -> None:
         bias: torch.Tensor | None,
         weights: torch.Tensor,
         fp8_input_store: bool = False,
+        clamp_value: float | None = None,
+        gate_clamp_scale: float | None = None,
+        linear_clamp_scale: float | None = None,
     ) -> torch.Tensor:
         if int(input.numel()) != 0:
             return original_weighted_bias_swiglu_impl(
-                input, bias, weights, fp8_input_store
+                input,
+                bias,
+                weights,
+                fp8_input_store,
+                clamp_value,
+                gate_clamp_scale,
+                linear_clamp_scale,
             )
         return _empty_swiglu_output(input, bias=bias, weights=weights)
 
@@ -1166,6 +1184,7 @@ def _patch_moe_unpermute_empty_input() -> None:
         fused: bool = False,
         drop_and_pad: bool = False,
         pad_offsets: torch.Tensor | None = None,
+        batch_invariant_inverse_map: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if int(permuted_tokens.numel()) != 0:
             return original_unpermute(
@@ -1177,6 +1196,7 @@ def _patch_moe_unpermute_empty_input() -> None:
                 fused=fused,
                 drop_and_pad=drop_and_pad,
                 pad_offsets=pad_offsets,
+                batch_invariant_inverse_map=batch_invariant_inverse_map,
             )
         zero = (
             permuted_tokens.sum() * 0.0 + sorted_indices.sum().to(permuted_tokens) * 0.0
