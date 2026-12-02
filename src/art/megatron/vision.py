@@ -115,7 +115,15 @@ def encode_image_aware_token_rows(
     if not any(images_by_seq):
         return tuple(rows)
 
-    image_key_to_id: dict[tuple[str, tuple[int, int, int]], int] = {}
+    # The radix planner orders siblings by these keys, including image tokens.
+    image_keys = sorted(
+        {(img.sha256, img.grid_thw) for seq in images_by_seq for img in seq}
+    )
+    if len(image_keys) > _IMAGE_KEY_MAX_ID + 1:
+        raise ValueError(
+            f"Too many distinct images in one batch ({len(image_keys)} > {_IMAGE_KEY_MAX_ID + 1})"
+        )
+    image_key_to_id = {key: idx for idx, key in enumerate(image_keys)}
     encoded_rows: list[torch.Tensor] = []
 
     for row, seq_images in zip(rows, images_by_seq, strict=True):
@@ -125,16 +133,7 @@ def encode_image_aware_token_rows(
             continue
         key_row = row.to(dtype=torch.int64).clone()
         for img in validated:
-            img_key = (img.sha256, img.grid_thw)
-            img_id = image_key_to_id.get(img_key)
-            if img_id is None:
-                img_id = len(image_key_to_id)
-                if img_id > _IMAGE_KEY_MAX_ID:
-                    raise ValueError(
-                        f"Too many distinct images in one batch ({img_id + 1} > "
-                        f"{_IMAGE_KEY_MAX_ID + 1})"
-                    )
-                image_key_to_id[img_key] = img_id
+            img_id = image_key_to_id[img.sha256, img.grid_thw]
             if img.num_tokens - 1 > _IMAGE_KEY_MAX_OFFSET:
                 raise ValueError(
                     f"Image num_tokens={img.num_tokens} exceeds max supported "

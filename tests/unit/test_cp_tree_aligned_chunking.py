@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 
 import pytest
 import torch
@@ -468,6 +469,85 @@ def test_gdn_cp_planner_colocates_independent_trees_with_zero_cross_rank_exchang
         )
         assert rank_plan.attention_to_gdn is not None
         assert rank_plan.attention_to_gdn.cross_rank_token_count == 0
+
+
+def _fused_adapter_cases() -> list[tuple[list[list[int]], int]]:
+    cases = [
+        ([[512], [72, 72]], 4),
+        ([[72, 72], [512]], 4),
+        ([[129], [72, 72, 72]], 4),
+        ([[72] * 3, [72] * 3, [300]], 4),
+        ([[64, 64], [700]], 4),
+        ([[700], [64, 64]], 2),
+    ]
+    rng = random.Random(0)
+    lengths = (8, 33, 64, 72, 97, 129, 137, 256, 300, 512, 704, 1024)
+    for _ in range(300):
+        adapters = [
+            [rng.choice(lengths) for _ in range(rng.randint(1, 4))]
+            for _ in range(rng.randint(2, 4))
+        ]
+        cases.append((adapters, rng.choice((2, 4))))
+    return cases
+
+
+@pytest.mark.parametrize(("adapters", "cp_size"), _fused_adapter_cases())
+def test_fused_gdn_emits_local_positions_in_packed_adapter_order(
+    adapters: list[list[int]], cp_size: int
+) -> None:
+    pytest.importorskip("triton")
+    from art.megatron.gdn import gdn_prefix_tree as gdn
+
+    groups, parents = _packed_independent_trees([n for rows in adapters for n in rows])
+    spec = build_prefix_tree_attention_spec(group_ids=groups, parent_ids=parents)
+    config = ContextParallelConfig(
+        attention_sparse_block_size=(128, 64),
+        planner_owned_token_ms=estimate_owned_token_ms(
+            hidden_size=2048, ffn_hidden_size=512, tensor_parallel_size=1
+        ),
+    )
+    _, chunks, owners, _ = rt._runtime_plan_assignment(
+        spec, topology=ParallelTopology(cp=cp_size), config=config
+    )
+    attention = rt._build_runtime_token_layout_index(
+        chunk_ranges=chunks, owners=owners, cp_size=cp_size
+    )
+    decision = gdn.build_gdn_global_execution_decision(
+        gdn.parse_gdn_prefix_tree_segments(groups, parents),
+        cp_size=cp_size,
+        attention_token_layout_index=attention,
+        planner_config=gdn.GdnPlannerConfig.from_model_shape(
+            hidden_size=2048,
+            tensor_model_parallel_size=1,
+            linear_num_key_heads=16,
+            linear_num_value_heads=32,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+        ),
+    )
+
+    transferred = 0
+    covered: set[int] = set()
+    for rank, ranges in enumerate(decision.gdn_ranges_by_rank_by_position):
+        # Source order keeps every adapter contiguous. Rebased local offsets
+        # must address the same tokens in bucket gathers and layout exchange.
+        previous_end = 0
+        local_offset = 0
+        for start, end, offset in ranges:
+            assert previous_end <= start < end <= groups.numel()
+            assert offset == local_offset
+            previous_end = end
+            local_offset += end - start
+        assert local_offset == decision.gdn_token_counts_by_rank[rank]
+        positions = set(gdn._tokens_from_rank_ranges(ranges))
+        assert covered.isdisjoint(positions)
+        covered.update(positions)
+        local_attention = gdn._tokens_from_rank_ranges(
+            attention.ownership_ranges_by_rank[rank]
+        )
+        transferred += len(positions.difference(local_attention))
+    assert len(covered) == groups.numel()
+    assert decision.cross_rank_token_count == transferred
 
 
 def test_gdn_cp_planner_still_rebalances_skewed_attention_ownership() -> None:
