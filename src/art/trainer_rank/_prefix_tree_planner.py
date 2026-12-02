@@ -477,8 +477,6 @@ def _build_canonical_prefix_segments(
                 tasks.append((active, aligned_cursor, segment_index))
             continue
 
-        # Preserve first-seen sibling order.  Pushing in reverse makes the
-        # explicit stack produce the same order as a deterministic DFS.
         # When 0 <= cursor - start < chunk_size, branch at `cursor` so
         # sequences ending at `cursor` peel off together as a deduplicated
         # terminal leaf group (no continuing children, so no chunk split) and
@@ -486,23 +484,19 @@ def _build_canonical_prefix_segments(
         branch_pos = cursor
         groups: dict[int, list[int]] = {}
         leaves: list[int] = []
-        sibling_order: list[tuple[str, int]] = []
         for sequence_index in active:
             if lengths[sequence_index] == branch_pos:
-                if not leaves:
-                    sibling_order.append(("leaves", 0))
                 leaves.append(sequence_index)
             else:
                 token = int(row_views[sequence_index][branch_pos])
-                if token not in groups:
-                    groups[token] = []
-                    sibling_order.append(("group", token))
-                groups[token].append(sequence_index)
-        for kind, value in reversed(sibling_order):
-            if kind == "leaves":
-                tasks.append((tuple(leaves), start, parent_index))
-            else:
-                tasks.append((tuple(groups[value]), start, parent_index))
+                groups.setdefault(token, []).append(sequence_index)
+
+        # Within this checkpoint group, visit the shorter terminal first, then
+        # the branches in token order. Keep the original indices for unpacking.
+        for token in sorted(groups, reverse=True):
+            tasks.append((tuple(groups[token]), start, parent_index))
+        if leaves:
+            tasks.append((tuple(leaves), start, parent_index))
 
     del row_views
     return lengths, tuple(segments)
@@ -518,9 +512,7 @@ def canonical_prefix_tree_dfs_order(
 
     Produces the exact same leaf permutation as iterating
     ``build_canonical_prefix_tree(...).sequence_indices_by_terminal``,
-    preserving first-seen sibling order. When no two sequences share a prefix,
-    ``order`` is the identity ``(0, 1, ..., N - 1)`` and both sharing flags are
-    ``False``.
+    visiting siblings in token order and retaining input order among duplicates.
     """
 
     if chunk_size <= 0:
@@ -566,9 +558,9 @@ def build_canonical_prefix_tree(
 ) -> CanonicalPrefixTree:
     """Build a full radix tree iteratively, with no depth limit.
 
-    The input order is semantic: sequence indices and first-seen sibling order
-    are retained.  Parents are always emitted before children, which permits
-    all subsequent transforms to remain iterative as well.
+    Sequence indices refer to input rows. Parents precede children, and
+    distinct siblings follow token order, so permutations within a checkpoint
+    group produce the same physical layout.
 
     When ``chunk_size > 1``, every multi-sequence internal shared prefix
     segment length is floored to a multiple of ``chunk_size`` so downstream

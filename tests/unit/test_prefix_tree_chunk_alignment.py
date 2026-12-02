@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import permutations
 import random
 
 import pytest
@@ -83,6 +84,33 @@ def _assert_chunk_aligned_tree_valid(
                         for seq_idx in seg.sequence_indices
                     )
     return tree
+
+
+def test_35b_training_layout_and_output_positions_are_permutation_invariant() -> None:
+    # Two independent prefix groups from the four-datum forward_backward repro.
+    root_a = [3838, 198, 11, 220] * 261
+    root_b = [2308, 502, 478, 21, 381, 28] * 38
+    rows = [
+        torch.tensor(root_a + [170, 278, 192, 11] * 15),
+        torch.tensor(root_a + [815, 278, 192, 18] * 23),
+        torch.tensor(root_b + [170, 278, 192, 11] * 16),
+        torch.tensor(root_b + [18, 278, 199, 23] * 17),
+    ]
+    expected_tree = build_canonical_prefix_tree(rows, chunk_size=64)
+    for candidate in prefix_tree_layout_candidates(expected_tree):
+        expected = materialize_prefix_tree_layout(rows, expected_tree, candidate.layout)
+        for order in permutations(range(len(rows))):
+            inputs = [rows[idx] for idx in order]
+            tree = build_canonical_prefix_tree(inputs, chunk_size=64)
+            layout = plan_prefix_tree_layout(tree, candidate.layout.selected_decisions)
+            pack = materialize_prefix_tree_layout(inputs, tree, layout)
+            assert torch.equal(pack.tokens, expected.tokens)
+            assert torch.equal(pack.group_ids, expected.group_ids)
+            assert torch.equal(pack.parent_ids, expected.parent_ids)
+            assert torch.equal(pack.position_ids, expected.position_ids)
+            for idx, positions in zip(order, pack.positions_by_sequence, strict=True):
+                assert torch.equal(positions, expected.positions_by_sequence[idx])
+                assert torch.equal(pack.tokens[0, positions], rows[idx])
 
 
 def test_canonical_prefix_tree_chunk_size_gates_on_gdn_and_cp() -> None:
