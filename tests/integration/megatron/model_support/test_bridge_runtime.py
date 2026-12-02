@@ -377,7 +377,6 @@ def test_external_weights_remove_exactly_one_hf_loader(monkeypatch, loader_count
     other = lambda: None
     provider = SimpleNamespace(_pre_wrap_hooks=[other, *([loader] * loader_count)])
     bundle = SimpleNamespace(provider=provider)
-    monkeypatch.setattr(train, "install_fast_frozen_output_backward", lambda: None)
     monkeypatch.setattr(
         train, "prepare_provider_bundle", lambda *args, **kwargs: bundle
     )

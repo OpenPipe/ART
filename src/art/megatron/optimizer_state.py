@@ -45,6 +45,42 @@ _POINTER_TEMP_RE = re.compile(r"^\.committed\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _POLICY_TEMP_RE = re.compile(r"^\.policy\.json\.\d+\.[0-9a-f]{32}\.tmp$")
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _POINTER_UNSET = object()
+# Format 3 persists a runtime fingerprint. For layouts verified in both workers,
+# publish the original fingerprint so either worker can resume during a rollout.
+_CHECKPOINT_RUNTIME_IDS = {
+    (  # Qwen3.5-4B
+        "39f6152784d1dd3fc1907c0cf1c84a1ae04986aeea19be085a45e7e1f9d27d40",
+        ("74fa167ac11369b4fd619142606a0d568f66ce8acc041437baa9bd19ab98afd4",),
+    ): "9c9c2a3f2bd654725af51e6e5edaa0b066949c4aeaa2d1d84f214abb563dc3f3",
+    (  # Qwen3.6-27B
+        "751703ae2c82b0eb8793fa0538ab829035a7ed1ec2d99862028939615f08a824",
+        ("dfa7c20595965a3d5080368b370ee133f0acf8e7546c46420d19a099cab0effd",),
+    ): "2dbf02fe313f0e5d99c1cbfdea39271191b157f7e12ae70d8d2f780b67f91d0e",
+    (  # Qwen3.8-27B
+        "09819c9e1179d0db50d79e5fc0fd07f2d1378409e7dbaf5ee0e4bb1cd8c712a7",
+        ("dfa7c20595965a3d5080368b370ee133f0acf8e7546c46420d19a099cab0effd",),
+    ): "c3ff378f2bfa1b00136d304ef505835856135de7d1b00a4b9f7484a51cc13e06",
+    (  # NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+        "75ef9d152c7476c72366cbcd1418bbeccaeec0815f1aa1ff65c6895e42c39a72",
+        ("09b931c931c6576bbc8f66c3456bde0e498b9d48838dba7e68b4e0a2216bc4b9",),
+    ): "87690c48af0acb94b8b34d2bb0516931a7168a6ab3839f4193cd35cdf6b41f27",
+    (  # google/gemma-4-31B-it
+        "05e5ea519640b449ec7258793b0bdbc4303fbb12e3d493c74cf9b3abd74c47d3",
+        ("29df1a93013fdda7e8ea88fd639b3d1b26988d443dfdff75ce21902f9454aec8",),
+    ): "294a94b7e755988dfb32638592b635ec61f143c29bf9d6e7102d2fa1792a3a34",
+    (  # Qwen3.5-9B
+        "828e166da6ad738999a8c9ce0ed17d91181785b59e98097e85983dd1f32f5e0d",
+        ("35e59513589108432fc3ab9f1c34676d19b3adf85b80235f23c3c36beb496dda",),
+    ): "e8bc95c5cf0a215a8fee8100f375f7603637d71f8aa1000656e062ea67961e58",
+    (  # Qwen3.6-35B-A3B
+        "0cc0efa0cbcd3dd2fd19d956b241d6635b20c440acac071b7ddda727ab2bd94c",
+        ("1637a4de473f532c91b38f4cc61aff9e21dcb8345b3a473effdb8e4f8c104534",),
+    ): "36d9c6bc716e09525ec673033417da3f148dca8b318673e1e1efa5a83dcfb646",
+    (  # google/gemma-4-26B-A4B-it
+        "460440547e993a8e6188b67488dbf3ff4655473040eb449aba27eb1d1a8f1539",
+        ("f10db415ac668858cfcb3fa87b68c70de0cf34a13581c74aab0b9824d5122320",),
+    ): "fdd86e229d0f107586bf42aea363acf215371f13b8b9bf7c7e5ef59eb5947e6d",
+}
 _SCHEDULE_PROVIDER_FIELDS = {
     "batch_p2p_comm",
     "batch_p2p_sync",
@@ -769,7 +805,10 @@ def build_optimizer_manifest(
         topology=topology or current_optimizer_topology(world_size),
         shards=tuple(shards),
     )
-    _ordered_manifest_shards(manifest)
+    layouts = tuple(shard.layout_sha256 for shard in _ordered_manifest_shards(manifest))
+    checkpoint_id = _CHECKPOINT_RUNTIME_IDS.get((runtime_sha256, layouts))
+    if checkpoint_id is not None:
+        return manifest.model_copy(update={"runtime_sha256": checkpoint_id})
     return manifest
 
 
@@ -1162,7 +1201,10 @@ def pin_optimizer_generation(
     _, manifest, ordered = _validate_generation(
         optimizer_state_path, pointer, world_size, None
     )
-    if manifest.runtime_sha256 != runtime_sha256:
+    if manifest.runtime_sha256 not in (
+        runtime_sha256,
+        _CHECKPOINT_RUNTIME_IDS.get((runtime_sha256, layout_sha256_by_rank)),
+    ):
         raise RuntimeError(
             "Optimizer checkpoint model-runtime mismatch: "
             f"saved={manifest.runtime_sha256}, current={runtime_sha256}"

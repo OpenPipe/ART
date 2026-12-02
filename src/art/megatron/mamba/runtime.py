@@ -118,6 +118,9 @@ def install_mamba_prefix_tree_hooks(model_chunks: Sequence[Any]) -> None:
                 inference_params: Any | None = None,
                 packed_seq_params: Any | None = None,
                 padding_mask: torch.Tensor | None = None,
+                packed_seq_params_by_layout: Any | None = None,
+                cp_layout_plan: Any | None = None,
+                input_ids: torch.Tensor | None = None,
                 _original=original,
             ) -> torch.Tensor:
                 if not _has_mamba_plan(attention_mask):
@@ -129,7 +132,15 @@ def install_mamba_prefix_tree_hooks(model_chunks: Sequence[Any]) -> None:
                         inference_params=inference_params,
                         packed_seq_params=packed_seq_params,
                         padding_mask=padding_mask,
+                        packed_seq_params_by_layout=packed_seq_params_by_layout,
+                        cp_layout_plan=cp_layout_plan,
+                        input_ids=input_ids,
                     )
+                if (
+                    packed_seq_params_by_layout is not None
+                    or cp_layout_plan is not None
+                ):
+                    raise ValueError("ART Mamba tree execution owns sequence packing")
                 return mamba_prefix_tree_stack_forward(
                     self,
                     hidden_states,
@@ -139,6 +150,7 @@ def install_mamba_prefix_tree_hooks(model_chunks: Sequence[Any]) -> None:
                     inference_params=inference_params,
                     packed_seq_params=packed_seq_params,
                     padding_mask=padding_mask,
+                    input_ids=input_ids,
                 )
 
             module.forward = MethodType(stack_forward, module)
@@ -155,6 +167,7 @@ def mamba_prefix_tree_stack_forward(
     inference_params: Any | None = None,
     packed_seq_params: Any | None = None,
     padding_mask: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a native hybrid stack with the recompute contract MCore omits."""
     if inference_context is not None or inference_params is not None:
@@ -183,6 +196,7 @@ def mamba_prefix_tree_stack_forward(
             physical = getattr(layer, "_orig_mod", layer)
             if isinstance(physical, TransformerLayer):
                 value = layer(
+                    input_ids=input_ids,
                     hidden_states=value,
                     attention_mask=attention_state,
                     inference_context=None,
