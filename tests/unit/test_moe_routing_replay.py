@@ -137,13 +137,18 @@ class _FakeParallelState:
         tp_world_size: int = 1,
         tp_rank: int = 0,
         cp_world_size: int = 1,
+        cp_group: Any = None,
     ) -> None:
         self._tp_world_size = tp_world_size
         self._tp_rank = tp_rank
         self._cp_world_size = cp_world_size
+        self._cp_group = cp_group
 
     def get_context_parallel_world_size(self) -> int:
         return self._cp_world_size
+
+    def get_context_parallel_group(self) -> Any:
+        return self._cp_group
 
     def get_tensor_model_parallel_world_size(self) -> int:
         return self._tp_world_size
@@ -357,6 +362,38 @@ def test_topology_aware_local_token_indexer_slices_sequence_parallel_rows() -> N
     )
 
     assert torch.equal(local_uids, torch.arange(128, 256, dtype=torch.int64))
+
+
+def test_topology_aware_local_token_indexer_zigzags_over_the_cp_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """megatron-core 0.20.1 `get_batch_on_this_cp_rank` requires `is_hybrid_cp` and,
+    with `cp_group=None`, would partition over the WORLD group instead of CP."""
+    pytest.importorskip("megatron.core.utils")
+    cp_group = object()
+
+    def _cp_only(value: int):
+        def query(group: Any = None) -> int:
+            assert group is cp_group, "CP slicing must use the context-parallel group"
+            return value
+
+        return query
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", _cp_only(2))
+    monkeypatch.setattr(torch.distributed, "get_rank", _cp_only(1))
+    indexer = TopologyAwareLocalTokenIndexer(
+        parallel_state_module=_FakeParallelState(cp_world_size=2, cp_group=cp_group)
+    )
+
+    local_uids = indexer.build_local_token_uids(
+        global_token_uids=torch.arange(8, dtype=torch.int64),
+        num_local_tokens=4,
+        sequence_parallel=False,
+        context_parallel_size=2,
+    )
+
+    # Per-sequence zigzag over 2 * cp chunks: CP rank 1 owns chunks 1 and 2.
+    assert torch.equal(local_uids, torch.tensor([2, 3, 4, 5], dtype=torch.int64))
 
 
 def test_bundle_roundtrip_disk() -> None:

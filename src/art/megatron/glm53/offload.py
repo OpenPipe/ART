@@ -27,7 +27,6 @@ import ctypes
 from dataclasses import dataclass
 import os
 import time
-from types import MethodType
 from typing import Any
 import weakref
 
@@ -724,10 +723,56 @@ def glm53_mhc_offload_context(
                     setattr(layer, "_mhc_offload_local_idx", old_idx)
 
 
+_MHC_OFFLOAD_DISPATCH_FLAG = "_art_glm53_mhc_offload_dispatch"
+
+
+def _install_glm53_checkpointed_forward_dispatch() -> None:
+    """Route full-recompute `checkpointed_forward` through each decoder's controller.
+
+    megatron-core 0.20.1 removed `TransformerBlock._checkpointed_forward`; the block
+    forward now calls the module-level `transformer_block.checkpointed_forward(self, ...)`
+    (re-exported from `megatron.core.recompute`). Wrap that module global, as the Gemma4
+    full-recompute patch does, and open the offload scope only for decoders carrying a
+    GLM-5.3 controller.
+    """
+    from megatron.core.transformer import transformer_block
+
+    original = getattr(transformer_block, "checkpointed_forward", None)
+    if not callable(original):
+        raise RuntimeError(
+            "GLM-5.3 mHC offload requires megatron.core.transformer.transformer_block."
+            "checkpointed_forward (megatron-core >= 0.20.1); it is missing, so the "
+            "pinned-host offload cannot hook full activation recompute."
+        )
+    if getattr(original, _MHC_OFFLOAD_DISPATCH_FLAG, False):
+        return
+
+    def dispatch(block: Any, *args: Any, **kwargs: Any) -> Any:
+        controller = getattr(block, "_art_glm53_mhc_offload_controller", None)
+        if not isinstance(controller, Glm53MhcOffloadController):
+            return original(block, *args, **kwargs)
+        active = _ACTIVE_FORWARD_SESSION.get()
+        if active is not None and active.controller is controller:
+            # Already inside this decoder's scope (e.g. the dispatch was wrapped twice).
+            return original(block, *args, **kwargs)
+        hidden_states = args[0] if args else kwargs.get("hidden_states")
+        is_cuda = bool(isinstance(hidden_states, Tensor) and hidden_states.is_cuda)
+        with controller.checkpointed_forward_scope(is_cuda=is_cuda):
+            return original(block, *args, **kwargs)
+
+    setattr(dispatch, _MHC_OFFLOAD_DISPATCH_FLAG, True)
+    setattr(dispatch, "__wrapped__", original)
+    transformer_block.checkpointed_forward = dispatch
+
+
 def install_glm53_mhc_offload(
     model_chunks: Sequence[Any],
 ) -> list[Glm53MhcOffloadController]:
-    """Install selective pinned-host mHC boundary offload on GLM-5.3 Megatron decoders."""
+    """Install selective pinned-host mHC boundary offload on GLM-5.3 Megatron decoders.
+
+    Returns one controller per decoder with layers. Raises instead of silently skipping
+    when a chunk has no decoder or the full-recompute hook point is missing.
+    """
     controllers: list[Glm53MhcOffloadController] = []
     for chunk in model_chunks:
         module = chunk
@@ -736,36 +781,24 @@ def install_glm53_mhc_offload(
         gpt = getattr(module, "language_model", module)
         decoder = getattr(gpt, "decoder", None)
         if decoder is None:
-            continue
+            raise RuntimeError(
+                "GLM-5.3 mHC offload found no decoder on model chunk "
+                f"{type(module).__name__}; refusing to silently skip offload install."
+            )
         existing = getattr(decoder, "_art_glm53_mhc_offload_controller", None)
         if isinstance(existing, Glm53MhcOffloadController):
+            _install_glm53_checkpointed_forward_dispatch()
             controllers.append(existing)
             continue
         layers = list(getattr(decoder, "layers", ()))
-        if not layers or not hasattr(decoder, "_checkpointed_forward"):
+        if not layers:
+            # A pipeline stage without decoder layers has no mHC boundaries to offload.
             continue
+        _install_glm53_checkpointed_forward_dispatch()
         controller = Glm53MhcOffloadController(num_layers=len(layers))
         for local_idx, layer in enumerate(layers):
             setattr(layer, "_mhc_offload_controller", controller)
             setattr(layer, "_mhc_offload_local_idx", local_idx)
-
-        original_checkpointed_forward = decoder._checkpointed_forward
-
-        def wrapped_checkpointed_forward(
-            self_decoder: Any,
-            *args: Any,
-            _orig: Any = original_checkpointed_forward,
-            _controller: Glm53MhcOffloadController = controller,
-            **kwargs: Any,
-        ) -> Any:
-            hs = args[0] if args else kwargs.get("hidden_states")
-            is_cuda = bool(isinstance(hs, Tensor) and hs.is_cuda)
-            with _controller.checkpointed_forward_scope(is_cuda=is_cuda):
-                return _orig(*args, **kwargs)
-
-        decoder._checkpointed_forward = MethodType(
-            wrapped_checkpointed_forward, decoder
-        )
         decoder._art_glm53_mhc_offload_controller = controller
         controllers.append(controller)
     return controllers
