@@ -528,9 +528,11 @@ def build_training_runtime(
         print("TRITON_CACHE_DIR:", os.environ["TRITON_CACHE_DIR"])
 
     from art.megatron.fp32_residual import disable_te_parameter_transpose_cache
+    from art.megatron.selective_recompute import install_selective_recompute
 
     disable_te_parameter_transpose_cache(model)
     provider_bundle.handler.install_preprocess_patch(model)
+    install_selective_recompute(model, provider)
     if replay_requested:
         prepare_moe_routing_replay_boundaries(model)
     transformer_layers_compiled = configure_training_compile(

@@ -533,3 +533,185 @@ def test_project_gdn_inputs_uses_fp32_decay_and_beta() -> None:
         assert param.grad is not None
         assert param.grad.dtype == torch.bfloat16
         assert torch.isfinite(param.grad).all()
+
+
+def test_cp1_tree_gdn_uses_projected_qkv_dtype_for_conv_state_with_fp32_residual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("triton")
+    from art.megatron.gdn import operator
+
+    torch.manual_seed(7)
+    seq_len, batch_size, hidden_size = 8, 1, 16
+    key_heads, value_heads = 2, 2
+    key_dim, value_dim = 4, 4
+    qk_dim = key_heads * key_dim
+    v_dim = value_heads * value_dim
+    conv_dim = qk_dim * 2 + v_dim
+    proj_width = conv_dim + v_dim + 2 * value_heads
+    conv_kernel_dim = 4
+
+    rmsnorm_weight = torch.nn.Parameter(torch.ones(hidden_size, dtype=torch.bfloat16))
+    in_proj_weight = torch.nn.Parameter(
+        torch.randn(proj_width, hidden_size, dtype=torch.bfloat16) * 0.25
+    )
+    out_proj_weight = torch.nn.Parameter(
+        torch.randn(hidden_size, v_dim, dtype=torch.bfloat16) * 0.25
+    )
+    a_log = torch.nn.Parameter(torch.full((value_heads,), -3.5, dtype=torch.bfloat16))
+    dt_bias = torch.nn.Parameter(torch.full((value_heads,), -3.0, dtype=torch.bfloat16))
+
+    # FP32 residual stream entering a BF16 GDN layer (fp32_residual_connection=True).
+    hidden_states = torch.randn(
+        seq_len, batch_size, hidden_size, dtype=torch.float32, requires_grad=True
+    )
+    # Multi-depth shared-prefix tree: root group 0 -> child branches 1 & 2, plus root 3.
+    group_ids = torch.tensor([[0, 0, 1, 1, 2, 2, 3, 3]], dtype=torch.long)
+    parent_ids = torch.tensor([[0, 0, 0, 0, 0, 0, 3, 3]], dtype=torch.long)
+
+    def _in_proj(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        normed = _fp32_input_rmsnorm(
+            x,
+            rmsnorm_weight,
+            eps=1e-6,
+            out_dtype=torch.bfloat16,
+            zero_centered_gamma=True,
+        )
+        return F.linear(normed, in_proj_weight), None
+
+    def _out_proj(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return F.linear(x, out_proj_weight), None
+
+    gdn = SimpleNamespace(
+        sp_size=1,
+        tp_size=1,
+        num_key_heads=key_heads,
+        num_value_heads=value_heads,
+        num_v_heads_local_tp=value_heads,
+        key_head_dim=key_dim,
+        value_head_dim=value_dim,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        conv_dim_local_tp=conv_dim,
+        conv_kernel_dim=conv_kernel_dim,
+        use_qk_l2norm=False,
+        A_log=a_log,
+        dt_bias=dt_bias,
+        in_proj=_in_proj,
+        out_proj=_out_proj,
+        _apply_gated_norm=lambda x, gate: x * F.silu(gate.float()).to(x.dtype),
+    )
+
+    conv_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+    rec_dtypes: list[torch.dtype] = []
+
+    def _gather_cpu(
+        qkv_flat: torch.Tensor,
+        beta_flat: torch.Tensor,
+        recurrent_g_flat: torch.Tensor,
+        row_indices: torch.Tensor,
+        position_indices: torch.Tensor,
+        *,
+        token_count: int,
+        sequence_length: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        idx = (
+            row_indices[:token_count] * sequence_length + position_indices[:token_count]
+        )
+        return (
+            qkv_flat.index_select(0, idx),
+            beta_flat.index_select(0, idx),
+            recurrent_g_flat.index_select(0, idx),
+        )
+
+    def _scatter_cpu(
+        output: torch.Tensor,
+        bucket_output: torch.Tensor,
+        row_indices: torch.Tensor,
+        position_indices: torch.Tensor,
+        output_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        out = output.clone()
+        mask = output_mask.bool()
+        if mask.any():
+            out[row_indices[mask], position_indices[mask]] = bucket_output[0, mask]
+        return out
+
+    def _conv_cpu(
+        _gdn: Any,
+        qkv_in: torch.Tensor,
+        conv_initial: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        *,
+        output_final_state: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del cu_seqlens
+        if conv_initial.dtype != qkv_in.dtype:
+            raise ValueError(
+                f"conv_initial dtype {conv_initial.dtype} must match conv_in {qkv_in.dtype}"
+            )
+        conv_dtypes.append((qkv_in.dtype, conv_initial.dtype))
+        qkv_out = qkv_in + conv_initial.sum() * 0
+        conv_final = conv_initial + qkv_in.sum() * 0 if output_final_state else None
+        return qkv_out, conv_final
+
+    def _recurrent_cpu(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        output_final_state: bool,
+        **_kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        rec_dtypes.append(initial_state.dtype)
+        out = (
+            value
+            + (query.sum() + key.sum() + g.sum() + beta.sum() + initial_state.sum()).to(
+                value.dtype
+            )
+            * 0
+        )
+        final = initial_state + out.float().sum() * 0 if output_final_state else None
+        return out, final
+
+    monkeypatch.setattr(operator, "_gather_bucket_streams_compact_fused", _gather_cpu)
+    monkeypatch.setattr(operator, "_scatter_bucket_output_fused", _scatter_cpu)
+    monkeypatch.setattr(
+        operator,
+        "_prepare_packed_recurrent_inputs_fused",
+        lambda qkv_in, beta_in, g_in, **kw: operator._prepare_dense_recurrent_inputs(
+            qkv_in.unsqueeze(0), beta_in.unsqueeze(0), g_in.unsqueeze(0), **kw
+        ),
+    )
+    monkeypatch.setattr(operator, "_causal_conv1d_packed_varlen_with_state", _conv_cpu)
+    monkeypatch.setattr(operator, "_chunk_gated_delta_rule", _recurrent_cpu)
+
+    out, out_bias = operator.run_gdn_layer(
+        gdn,
+        hidden_states,
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+    )
+
+    assert out_bias is None
+    assert out.shape == (seq_len, batch_size, hidden_size)
+    assert out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+    assert len(conv_dtypes) >= 2
+    assert all(
+        qkv_dt == torch.bfloat16 and conv_dt == torch.bfloat16
+        for qkv_dt, conv_dt in conv_dtypes
+    )
+    assert rec_dtypes and all(dt == torch.float32 for dt in rec_dtypes)
+
+    out.float().sum().backward()
+    assert hidden_states.grad is not None
+    assert hidden_states.grad.dtype == torch.float32
+    assert torch.isfinite(hidden_states.grad).all()
+    for param in (rmsnorm_weight, in_proj_weight, out_proj_weight, a_log, dt_bias):
+        assert param.grad is not None
+        assert param.grad.dtype == torch.bfloat16
+        assert torch.isfinite(param.grad).all()

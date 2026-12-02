@@ -81,6 +81,8 @@ def _make_cuda_rank(
     monkeypatch.setattr(_impl.dist, "is_initialized", lambda: False)
     monkeypatch.delenv(_impl._TEST_HOOKS_ENV, raising=False)
     monkeypatch.delenv(_impl._TEST_MEMORY_LIMIT_ENV, raising=False)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
 
     orig_plan_flat = rank._plan_flat_forward
 
@@ -1037,7 +1039,11 @@ def test_real_gloo_4rank_recovery_budget_tracks_wall_clock_without_overcharge(
     repo_root = Path(__file__).resolve().parents[2]
     prev_pp = os.environ.get("PYTHONPATH", "")
     pp = f"{src_dir}:{repo_root}:{prev_pp}" if prev_pp else f"{src_dir}:{repo_root}"
-    env = os.environ | {
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"}
+    } | {
         "PYTHONPATH": pp,
         "PYTHONDONTWRITEBYTECODE": "1",
     }

@@ -382,6 +382,8 @@ class Glm53Handler(DefaultMoeHandler):
     def install_preprocess_patch(self, model_chunks: Sequence[Any]) -> None:
         from megatron.core.models.gpt.gpt_model import GPTModel
 
+        from art.megatron.glm53.offload import install_glm53_mhc_offload
+
         for chunk in model_chunks:
             module = chunk
             while hasattr(module, "module"):
@@ -401,6 +403,7 @@ class Glm53Handler(DefaultMoeHandler):
                 return tuple(output)
 
             gpt._preprocess = preprocess_hook
+        install_glm53_mhc_offload(model_chunks)
 
     def build_prefix_tree_model_state(
         self, context: PrefixTreeModelStateContext

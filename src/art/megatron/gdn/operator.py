@@ -576,7 +576,7 @@ def _run_tree_prefixes(
         recurrent_g,
         recurrent_output,
         plan,
-        state_reference=hidden_states,
+        state_reference=qkv,
     )
     return _project_gdn_output(gdn, recurrent_output, gate, plan)
 

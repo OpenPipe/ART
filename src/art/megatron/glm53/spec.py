@@ -27,6 +27,7 @@ from art.megatron.glm53.layer import (
     glm53_fp8_experts_enabled,
 )
 from art.megatron.glm53.mla_attention import Glm53SelfAttention, glm53_core_builder
+from art.megatron.glm53.offload import parse_glm53_mhc_offload_layers
 
 _MLA_LAYER_TYPES = frozenset(
     {"deepseek_sparse_attention", "indexed_attention", "full_attention"}
@@ -189,8 +190,12 @@ def build_glm53_context_parallel_profile(
         )
         dkv_reduce_bytes = stage_mla * kv_rank * 2
         k_hbm_bytes = stage_mla * kv_rank * (8 * sparse_fetches + 42)
-        # mHC hc_mult=4 multiplies checkpointed layer boundary activations by 4x!
-        checkpoint_bytes = (end - start) * hc_mult * hidden * 2
+        # mHC hc_mult=4 multiplies checkpointed layer boundary activations by 4x,
+        # reduced by any layers offloaded to pinned host RAM.
+        stage_layers = end - start
+        offloaded_layers = parse_glm53_mhc_offload_layers(stage_layers, is_cuda=True)
+        resident_layers = max(1, stage_layers - offloaded_layers)
+        checkpoint_bytes = resident_layers * hc_mult * hidden * 2
         persistent_topk_bytes = stage_mla * (topk + max(0, kpool - 1)) * 4
         sparse_query_workspace = (
             4 * heads * kv_rank * 2 + 2 * heads * 4 + (topk + max(0, kpool - 1)) * 4

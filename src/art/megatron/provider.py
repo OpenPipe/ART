@@ -202,6 +202,7 @@ class _ProviderRuntimeEnv(BaseModel):
     recompute_method: Literal["uniform", "block"] | None = None
     recompute_num_layers: int | None = None
     recompute_modules: list[str] | None = None
+    art_selective_recompute_policy: str | None = None
     moe_shared_expert_overlap: bool | None = None
     fp32_residual_connection: bool | None = None
     moe_router_dtype: Literal["fp32", "fp64"] | None = None
@@ -248,6 +249,13 @@ class _ProviderRuntimeEnv(BaseModel):
         _set_if_found(
             values, "expert_tensor_parallel_size", _env_expert_tensor_parallel_size(env)
         )
+        _set_if_found(
+            values,
+            "art_selective_recompute_policy",
+            _env_selective_recompute_policy(
+                env, "ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY"
+            ),
+        )
         return cls(**values)
 
     def is_set(self, field_name: str) -> bool:
@@ -287,6 +295,19 @@ def _env_optional_str(
     if value.lower() in _NONE_ENV_VALUES:
         return True, None
     return True, value
+
+
+def _env_selective_recompute_policy(
+    env: Mapping[str, str],
+    name: str,
+) -> tuple[bool, str | None]:
+    found, value = _env_optional_str(env, name)
+    if not found or value is None:
+        return found, None
+    from art.megatron.selective_recompute import parse_selective_recompute_policy
+
+    parsed = parse_selective_recompute_policy(value)
+    return True, None if parsed is None else parsed.raw
 
 
 def _env_optional_int(
@@ -574,6 +595,7 @@ def _apply_runtime_env_overrides(
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_method")
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_num_layers")
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_modules")
+    _apply_provider_attr_if_set(provider, runtime_env, "art_selective_recompute_policy")
     _apply_provider_attr_if_value(provider, runtime_env, "moe_shared_expert_overlap")
     _apply_provider_attr_if_value(provider, runtime_env, "fp32_residual_connection")
     _apply_provider_attr_if_set(provider, runtime_env, "moe_router_dtype")

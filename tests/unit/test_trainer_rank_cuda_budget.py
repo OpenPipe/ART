@@ -38,6 +38,9 @@ def budget(monkeypatch):
         monkeypatch.setattr(torch.cuda, name, Mock(side_effect=AssertionError(name)))
     monkeypatch.delenv("ART_TRAINER_RANK_TEST_HOOKS", raising=False)
     monkeypatch.delenv("ART_TRAINER_RANK_TEST_MEMORY_LIMIT_BYTES", raising=False)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE", raising=False)
     return rank, stats
 
 
@@ -473,3 +476,81 @@ def test_execution_failure_retains_final_admission_without_resampling(
     read.assert_called_once_with(rank.device)
     assert rank._available_memory_bytes() == 0
     cast(Mock, torch.cuda.empty_cache).assert_not_called()
+
+
+def test_expandable_segments_credits_unfragmented_inactive_cache(budget, monkeypatch):
+    rank, stats = budget
+    # free=100, total=1000 => reserve=30; allocated=10, active=30, reserved=80, inactive_split=20
+    # unfragmented non-pending cache = 80 - 30 - 20 = 30 => int(0.95 * 30) = 28
+    # available = 100 + 28 - 30 = 98
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    assert rank._available_memory_bytes() == 98
+
+    # Pending stream-freed bytes (active - allocated) are excluded.
+    stats["active_bytes.all.current"] = 60
+    assert rank._available_memory_bytes() == 70  # 80 - 60 - 20 = 0
+
+    # Once freed on stream and unsplit, full 0.95 * (reserved - active) is credited.
+    stats["active_bytes.all.current"] = 10
+    stats["inactive_split_bytes.all.current"] = 0
+    # 0.95 * (80 - 10) = 66.5 -> 66; 100 + 66 - 30 = 136
+    assert rank._available_memory_bytes() == 136
+
+    # Physical free below 3% reserve (free=25 < 30) grants zero cache credit so
+    # native cache recovery still reclaims physical HBM for NCCL/cuBLAS/HybridEP.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (25, 1000))
+    assert rank._available_memory_bytes() == 0
+
+
+def test_expandable_segments_env_precedence_and_opt_out(budget, monkeypatch):
+    rank, stats = budget
+    stats["active_bytes.all.current"] = 10
+    stats["inactive_split_bytes.all.current"] = 0
+
+    # PYTORCH_ALLOC_CONF works when PYTORCH_CUDA_ALLOC_CONF is unset.
+    monkeypatch.setenv(
+        "PYTORCH_ALLOC_CONF", "max_split_size_mb:64,expandable_segments:true"
+    )
+    assert rank._available_memory_bytes() == 136
+
+    # Last token wins within the same variable.
+    monkeypatch.setenv(
+        "PYTORCH_ALLOC_CONF", "expandable_segments:true,expandable_segments:false"
+    )
+    assert rank._available_memory_bytes() == 70
+
+    # PYTORCH_CUDA_ALLOC_CONF takes precedence over PYTORCH_ALLOC_CONF.
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:true")
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:false")
+    assert rank._available_memory_bytes() == 70
+
+    # Explicit opt-out disables crediting even when expandable_segments:True.
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE", "0")
+    assert rank._available_memory_bytes() == 70
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("allocated_bytes.all.current", None),
+        ("active_bytes.all.current", None),
+        ("reserved_bytes.all.current", None),
+        ("inactive_split_bytes.all.current", None),
+        ("active_bytes.all.current", True),
+        ("reserved_bytes.all.current", 80.0),
+        ("active_bytes.all.current", 5),  # active < allocated
+        ("active_bytes.all.current", 90),  # active > reserved
+        ("inactive_split_bytes.all.current", -1),
+    ],
+)
+def test_expandable_segments_corrupt_counters_grant_no_credit(
+    budget, monkeypatch, key, value
+):
+    rank, stats = budget
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if value is None:
+        stats.pop(key)
+    else:
+        stats[key] = value
+    assert rank._available_memory_bytes() == 70
