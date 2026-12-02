@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -270,6 +271,271 @@ def test_frozen_fp8_grouped_linear_cpu_roundtrip_and_apply_invariants() -> None:
     assert x.grad is not None and x.grad.shape == (6, 128)
 
 
+def test_frozen_fp8_te_grouped_mlp_accepts_megatron_core_0_20_1_builder_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mcore 0.20.1 MoELayer builds experts as `experts(n, config, pg_collection=...,
+    name=...)`, and TEGroupedMLP shards fc1/fc2 via `pg_collection.expt_tp`."""
+    pytest.importorskip("megatron.core")
+    from functools import partial
+
+    from megatron.core.transformer.moe.experts import GroupedMLPSubmodules
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from art.megatron.glm53 import layer as glm_layer
+
+    names: list[str | None] = []
+
+    class _RecordingFc1(glm_layer.FrozenFp8ColumnParallelGroupedLinear):
+        def __init__(self, *args: Any, name: str | None = None, **kwargs: Any) -> None:
+            names.append(name)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(
+        glm_layer, "FrozenFp8ColumnParallelGroupedLinear", _RecordingFc1
+    )
+    expt_tp = object()
+    real_get_pg_size = glm_layer.get_pg_size
+    monkeypatch.setattr(
+        glm_layer,
+        "get_pg_size",
+        lambda group: 2 if group is expt_tp else real_get_pg_size(group),
+    )
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=2,
+        num_moe_experts=2,
+        moe_ffn_hidden_size=256,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+    )
+    pg_collection = SimpleNamespace(ep=object(), expt_tp=expt_tp)
+    experts_builder = partial(
+        glm_layer.FrozenFp8TEGroupedMLP,
+        submodules=GroupedMLPSubmodules(linear_fc1=None, linear_fc2=None),
+    )
+    with torch.device("meta"):
+        experts = experts_builder(
+            2, cfg, pg_collection=pg_collection, name="decoder.layers.3.mlp.experts"
+        )
+
+    assert names == ["decoder.layers.3.mlp.experts.linear_fc1"]
+    assert isinstance(
+        experts.linear_fc1, glm_layer.FrozenFp8ColumnParallelGroupedLinear
+    )
+    assert isinstance(experts.linear_fc2, glm_layer.FrozenFp8RowParallelGroupedLinear)
+    # Expert-TP from pg_collection: GLU fc1 (2 * 256) and fc2 input (256) split by 2.
+    assert experts.linear_fc1.tp_group is expt_tp
+    assert experts.linear_fc2.tp_group is expt_tp
+    assert experts.linear_fc1.out_features == 256
+    assert experts.linear_fc2.in_features == 128
+
+
+def _glm53_spec_module() -> Any:
+    pytest.importorskip("megatron.core")
+    return pytest.importorskip("art.megatron.glm53.spec")
+
+
+def test_glm53_spec_rewrites_megatron_core_0_20_1_partial_mlp_builders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    glm_spec = _glm53_spec_module()
+    from functools import partial
+
+    from megatron.core import parallel_state
+    from megatron.core.extensions.transformer_engine_spec_provider import (
+        TESpecProvider,
+    )
+    from megatron.core.models.gpt.gpt_layer_specs import get_mlp_module_spec_for_backend
+    from megatron.core.transformer.mlp import MLP
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.spec_utils import ModuleSpec
+    from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.transformer.transformer_layer import (
+        TransformerLayer,
+        TransformerLayerSubmodules,
+    )
+
+    from art.megatron.glm53.layer import FrozenFp8TEGroupedMLP
+
+    backend = TESpecProvider()
+    dense = get_mlp_module_spec_for_backend(backend)
+    moe = get_mlp_module_spec_for_backend(backend, num_experts=4, moe_grouped_gemm=True)
+    # The mcore 0.20.1 builder shapes: partials, not ModuleSpecs.
+    assert isinstance(dense, partial) and glm_spec._builds_subclass_of(dense, MLP)
+    assert isinstance(moe, partial) and moe.func is MoELayer
+    upstream_fc1 = dense.keywords["submodules"].linear_fc1
+    upstream_experts = moe.keywords["submodules"].experts
+    assert isinstance(upstream_experts, partial)
+    assert upstream_experts.func is TEGroupedMLP
+
+    def upstream_block_spec(config: Any, **_: Any) -> Any:
+        return TransformerBlockSubmodules(
+            layer_specs=[
+                ModuleSpec(
+                    module=TransformerLayer,
+                    submodules=TransformerLayerSubmodules(mlp=builder),
+                )
+                for builder in (dense, dense, moe, moe)
+            ],
+            layer_norm=None,
+        )
+
+    monkeypatch.setattr(glm_spec, "get_gpt_decoder_block_spec", upstream_block_spec)
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_rank", lambda *a, **k: 0
+    )
+    config: Any = TransformerConfig(num_layers=4, hidden_size=16, num_attention_heads=1)
+    config.glm53_fp8_experts = True
+    block_spec = glm_spec.get_glm53_decoder_block_spec(config)
+
+    dense_fc1 = backend.column_parallel_linear()
+    assert dense_fc1 is not upstream_fc1
+    for layer_spec in block_spec.layer_specs[:2]:
+        mlp = layer_spec.submodules.mlp
+        assert isinstance(mlp, partial) and mlp.func == dense.func
+        # Unfused fc1 so mHC runs before pre_mlp_layernorm; fc2 untouched.
+        assert mlp.keywords["submodules"].linear_fc1 is dense_fc1
+        assert (
+            mlp.keywords["submodules"].linear_fc2
+            is dense.keywords["submodules"].linear_fc2
+        )
+    for layer_spec in block_spec.layer_specs[2:]:
+        mlp = layer_spec.submodules.mlp
+        assert isinstance(mlp, partial) and mlp.func is MoELayer
+        experts = mlp.keywords["submodules"].experts
+        assert isinstance(experts, partial) and experts.func is FrozenFp8TEGroupedMLP
+        assert experts.keywords == upstream_experts.keywords
+        shared = mlp.keywords["submodules"].shared_experts
+        upstream_shared = moe.keywords["submodules"].shared_experts
+        assert shared.func is upstream_shared.func
+        assert shared.keywords == upstream_shared.keywords
+    # The upstream builders shared across layers are never edited in place.
+    assert dense.keywords["submodules"].linear_fc1 is upstream_fc1
+    assert moe.keywords["submodules"].experts is upstream_experts
+
+    # Legacy ModuleSpec builders are still rewritten.
+    legacy = glm_spec._replace_builder_submodules(
+        ModuleSpec(module=MLP, submodules=dense.keywords["submodules"]),
+        linear_fc1=dense_fc1,
+    )
+    assert legacy.module is MLP and legacy.submodules.linear_fc1 is dense_fc1
+
+
+def test_glm53_spec_raises_on_unrecognized_mlp_builders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    glm_spec = _glm53_spec_module()
+    from functools import partial
+
+    from megatron.core import parallel_state
+    from megatron.core.transformer.mlp import MLPSubmodules
+    from megatron.core.transformer.moe.experts import SequentialMLP
+    from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
+    from megatron.core.transformer.spec_utils import ModuleSpec
+    from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.transformer.transformer_layer import (
+        TransformerLayer,
+        TransformerLayerSubmodules,
+    )
+
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_rank", lambda *a, **k: 0
+    )
+
+    def build(mlp: Any, *, fp8_experts: bool) -> Any:
+        monkeypatch.setattr(
+            glm_spec,
+            "get_gpt_decoder_block_spec",
+            lambda config, **_: TransformerBlockSubmodules(
+                layer_specs=[
+                    ModuleSpec(
+                        module=TransformerLayer,
+                        submodules=TransformerLayerSubmodules(mlp=mlp),
+                    )
+                ],
+                layer_norm=None,
+            ),
+        )
+        config: Any = TransformerConfig(
+            num_layers=1, hidden_size=16, num_attention_heads=1
+        )
+        config.glm53_fp8_experts = fp8_experts
+        return glm_spec.get_glm53_decoder_block_spec(config)
+
+    # No silent skip: an MLP builder that is neither dense nor MoE raises.
+    with pytest.raises(ValueError, match="Unrecognized GLM-5.3 MLP builder at layer 0"):
+        build(partial(torch.nn.Identity), fp8_experts=False)
+    with pytest.raises(ValueError, match="Unrecognized GLM-5.3 MLP builder"):
+        build(ModuleSpec(module=torch.nn.Identity), fp8_experts=False)
+    # FP8 frozen experts need TEGroupedMLP experts.
+    sequential_moe = partial(
+        MoELayer,
+        submodules=MoESubmodules(
+            experts=partial(
+                SequentialMLP,
+                submodules=MLPSubmodules(linear_fc1=None, linear_fc2=None),
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="require TEGroupedMLP experts at layer 0"):
+        build(sequential_moe, fp8_experts=True)
+    # Without FP8 experts, the stock MoE builder is kept as-is.
+    (layer_spec,) = build(sequential_moe, fp8_experts=False).layer_specs
+    assert layer_spec.submodules.mlp.func is MoELayer
+
+
+def test_glm53_spec_accepts_real_megatron_core_decoder_builders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End to end on the real `get_gpt_decoder_block_spec`: dense layers 0..1, MoE 2..3."""
+    glm_spec = _glm53_spec_module()
+    from functools import partial
+
+    from megatron.core import parallel_state
+    from megatron.core.extensions.transformer_engine_spec_provider import (
+        TESpecProvider,
+    )
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from art.megatron.glm53.layer import FrozenFp8TEGroupedMLP, Glm53TransformerLayer
+
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_rank", lambda *a, **k: 0
+    )
+    config: Any = TransformerConfig(
+        num_layers=4,
+        hidden_size=16,
+        num_attention_heads=1,
+        ffn_hidden_size=32,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=8,
+        moe_layer_freq=[0, 0, 1, 1],
+        moe_grouped_gemm=True,
+        add_bias_linear=False,
+    )
+    config.glm53_fp8_experts = True
+    block_spec = glm_spec.get_glm53_decoder_block_spec(config)
+
+    dense_fc1 = TESpecProvider().column_parallel_linear()
+    assert [spec.module for spec in block_spec.layer_specs] == [
+        Glm53TransformerLayer
+    ] * 4
+    for layer_spec in block_spec.layer_specs[:2]:
+        mlp = layer_spec.submodules.mlp
+        assert isinstance(mlp, partial)
+        assert mlp.keywords["submodules"].linear_fc1 is dense_fc1
+    for layer_spec in block_spec.layer_specs[2:]:
+        mlp = layer_spec.submodules.mlp
+        assert isinstance(mlp, partial) and mlp.func is MoELayer
+        assert mlp.keywords["submodules"].experts.func is FrozenFp8TEGroupedMLP
+
+
 def test_release_transient_moe_dispatcher_state() -> None:
     pytest.importorskip("megatron.core")
     from types import SimpleNamespace
@@ -400,12 +666,24 @@ def test_glm53_mhc_offload_layer_selection_and_env_parsing(
     assert sel_all == frozenset(range(1, 45))
 
 
+def _fake_upstream_checkpointed_forward(
+    block: torch.nn.Module, *, hidden_states: torch.Tensor, **_: object
+) -> torch.Tensor:
+    """Per-layer full recompute, standing in for mcore 0.20.1 `checkpointed_forward`."""
+    from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+    for layer in block.layers:
+        hidden_states = torch_checkpoint(layer, hidden_states, use_reentrant=True)
+    return hidden_states
+
+
 def test_glm53_mhc_offload_checkpoint_bitwise_exact_and_prefetch_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import gc
 
-    from torch.utils.checkpoint import checkpoint as torch_checkpoint
+    pytest.importorskip("megatron.core")
+    from megatron.core.transformer import transformer_block
 
     from art.megatron.glm53.mhc import Glm5NextFinalNorm, Glm5NextHyperConnection
     from art.megatron.glm53.offload import (
@@ -446,16 +724,13 @@ def test_glm53_mhc_offload_checkpoint_bitwise_exact_and_prefetch_lifecycle(
             )
             self.final_norm = Glm5NextFinalNorm(hidden)
 
-        def _checkpointed_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            for layer in self.layers:
-                hidden_states = torch_checkpoint(
-                    layer, hidden_states, use_reentrant=True
-                )
-            return hidden_states
-
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             if torch.is_grad_enabled():
-                hidden_states = self._checkpointed_forward(hidden_states)
+                # mcore 0.20.1 TransformerBlock.forward resolves the module global at
+                # call time: `checkpointed_forward(self, hidden_states=..., ...)`.
+                hidden_states = transformer_block.checkpointed_forward(
+                    self, hidden_states=hidden_states
+                )
             else:
                 for layer in self.layers:
                     hidden_states = layer(hidden_states)
@@ -482,6 +757,11 @@ def test_glm53_mhc_offload_checkpoint_bitwise_exact_and_prefetch_lifecycle(
             mod.scale.data = mod.scale.data.float()
     model_off.load_state_dict(model_ref.state_dict())
 
+    monkeypatch.setattr(
+        transformer_block,
+        "checkpointed_forward",
+        _fake_upstream_checkpointed_forward,
+    )
     controllers = install_glm53_mhc_offload([model_off])
     assert len(controllers) == 1
     ctrl = controllers[0]
@@ -547,6 +827,75 @@ def test_glm53_mhc_offload_checkpoint_bitwise_exact_and_prefetch_lifecycle(
     del y_abort, x_abort
     gc.collect()
     assert ctrl.pool.free_count == 3
+
+
+def test_glm53_mhc_offload_wraps_module_level_checkpointed_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """megatron-core 0.20.1 removed `TransformerBlock._checkpointed_forward`; the offload
+    must hook `transformer_block.checkpointed_forward` and fail loudly, never silently."""
+    pytest.importorskip("megatron.core")
+    from megatron.core.transformer import transformer_block
+
+    from art.megatron.glm53 import offload
+
+    assert not hasattr(transformer_block.TransformerBlock, "_checkpointed_forward")
+    sessions: list[Any] = []
+
+    def upstream(block: Any, *, hidden_states: torch.Tensor, **_: Any) -> torch.Tensor:
+        sessions.append(offload._ACTIVE_FORWARD_SESSION.get())
+        return hidden_states
+
+    monkeypatch.setattr(transformer_block, "checkpointed_forward", upstream)
+    monkeypatch.setenv(offload.GLM53_MHC_OFFLOAD_LAYERS_ENV, "1")
+
+    def real_decoder(num_layers: int) -> Any:
+        # A real TransformerBlock instance, without building TE layers.
+        block = transformer_block.TransformerBlock.__new__(
+            transformer_block.TransformerBlock
+        )
+        torch.nn.Module.__init__(block)
+        block.layers = torch.nn.ModuleList(
+            torch.nn.Identity() for _ in range(num_layers)
+        )
+        return block
+
+    decoder = real_decoder(3)
+    chunk = SimpleNamespace(module=SimpleNamespace(decoder=decoder))
+    (controller,) = offload.install_glm53_mhc_offload([chunk])
+    dispatch = transformer_block.checkpointed_forward
+    assert getattr(dispatch, "__wrapped__", None) is upstream
+    assert "_checkpointed_forward" not in vars(decoder)
+    assert [layer._mhc_offload_local_idx for layer in decoder.layers] == [0, 1, 2]
+    # Idempotent: same controller, no second wrapper.
+    assert offload.install_glm53_mhc_offload([chunk]) == [controller]
+    assert transformer_block.checkpointed_forward is dispatch
+
+    x = torch.zeros(2, 1, 4, requires_grad=True)
+    other = real_decoder(2)  # e.g. a non-GLM decoder: untouched by the dispatch
+    transformer_block.checkpointed_forward(other, hidden_states=x)
+    transformer_block.checkpointed_forward(decoder, hidden_states=x)
+    assert sessions[0] is None
+    assert sessions[1] is not None and sessions[1].controller is controller
+    assert controller.stats.steps == 1
+
+    # Another patch layered on top makes a re-install wrap again; the re-entrancy
+    # guard keeps exactly one offload scope per checkpointed forward.
+    transformer_block.checkpointed_forward = lambda block, *a, **k: dispatch(
+        block, *a, **k
+    )
+    assert offload.install_glm53_mhc_offload([chunk]) == [controller]
+    assert transformer_block.checkpointed_forward is not dispatch
+    sessions.clear()
+    transformer_block.checkpointed_forward(decoder, hidden_states=x)
+    assert len(sessions) == 1 and sessions[0].controller is controller
+    assert controller.stats.steps == 2
+
+    with pytest.raises(RuntimeError, match="no decoder"):
+        offload.install_glm53_mhc_offload([SimpleNamespace(module=SimpleNamespace())])
+    monkeypatch.delattr(transformer_block, "checkpointed_forward")
+    with pytest.raises(RuntimeError, match="checkpointed_forward"):
+        offload.install_glm53_mhc_offload([SimpleNamespace(decoder=real_decoder(2))])
 
 
 def test_glm53_chunked_mhc_pre_and_kda_rms_norm_gated_parity() -> None:

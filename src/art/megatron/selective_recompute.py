@@ -504,6 +504,7 @@ def _install_core_attn_keep_forward(self_attention: Any) -> bool:
         *,
         inference_params: Any = None,
         rotary_pos_cos_sin: Tensor | None = None,
+        packed_sequence_cp_metadata: Any = None,
     ) -> tuple[Tensor, Tensor | None]:
         if (
             not self.training
@@ -516,6 +517,13 @@ def _install_core_attn_keep_forward(self_attention: Any) -> bool:
             or rotary_pos_cos_sin is not None
             or self.config.flash_decode
         ):
+            # megatron-core 0.20.1 Attention.forward grew `packed_sequence_cp_metadata`;
+            # pass it on only when set so wrapped forwards without it keep working.
+            extra_kwargs: dict[str, Any] = (
+                {}
+                if packed_sequence_cp_metadata is None
+                else {"packed_sequence_cp_metadata": packed_sequence_cp_metadata}
+            )
             return orig_forward(
                 hidden_states,
                 attention_mask,
@@ -529,6 +537,13 @@ def _install_core_attn_keep_forward(self_attention: Any) -> bool:
                 sequence_len_offset=sequence_len_offset,
                 inference_params=inference_params,
                 rotary_pos_cos_sin=rotary_pos_cos_sin,
+                **extra_kwargs,
+            )
+        if packed_sequence_cp_metadata is not None:
+            # Same contract as mcore Attention.forward_pre_attn_and_core_attn.
+            raise ValueError(
+                "core_attn_keep does not support packed-sequence chunkwise CP metadata; "
+                "megatron-core Attention requires packed_sequence_cp_metadata=None."
             )
 
         from megatron.core import tensor_parallel
@@ -686,117 +701,219 @@ def _enable_layernorm_recompute(layer: Any, enabled: bool) -> None:
         layer.recompute_pre_mlp_layernorm = True
 
 
+_SELECTIVE_DISPATCH_FLAG = "_art_selective_recompute_dispatch"
+
+
+def _selective_checkpointed_forward(
+    self: Any,
+    hidden_states: Tensor,
+    attention_mask: Tensor,
+    context: Tensor | None,
+    context_mask: Tensor | None,
+    rotary_pos_emb: Any,
+    attention_bias: Any,
+    packed_seq_params: Any,
+    use_inner_quantization_context: bool,
+    padding_mask: Tensor | None = None,
+    extract_layer_indices: set[int] | None = None,
+    layer_offset: int = 0,
+    cp_layout_state: Any = None,
+    packed_sequence_cp_metadata: Any = None,
+    input_ids: Tensor | None = None,
+) -> Any:
+    """Per-layer twin of megatron-core 0.20.1 ``recompute.checkpointed_forward``.
+
+    Same signature and per-layer body as upstream (dual RoPE, CP layout state,
+    hash-routing ``input_ids``, mHC ``inner_layer`` wrappers, residual observation),
+    but each layer's checkpoint decision comes from the decoder's selective plan
+    instead of ``recompute_method``/``recompute_num_layers``.
+    """
+    from megatron.core import recompute as recompute_mod
+    from megatron.core import tensor_parallel
+    from megatron.core.fp4_utils import get_fp4_context
+    from megatron.core.fp8_utils import get_fp8_context
+    from megatron.core.tensor_observation import observe_layer_residuals
+
+    # Upstream hands this only to MambaLayer slots of a HybridStack; TransformerBlock
+    # layers never take it.
+    del packed_sequence_cp_metadata
+    plan = cast(SelectiveRecomputePlan, self._art_selective_recompute_plan)
+    num_layers = int(self.num_layers_per_pipeline_rank)
+    if len(plan.layer_specs) != num_layers or len(self.layers) != num_layers:
+        raise RuntimeError(
+            "ART selective recompute plan does not match the decoder: "
+            f"plan={len(plan.layer_specs)} layers, decoder={len(self.layers)} layers, "
+            f"num_layers_per_pipeline_rank={num_layers}."
+        )
+    if extract_layer_indices is None:
+        extract_layer_indices = set()
+    intermediate_hidden_states: list[Tensor] = []
+
+    # Unpack RoPE like upstream: torch checkpoints cannot save tuples for backward.
+    is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
+    if is_dual_rope and len(rotary_pos_emb) != 2:
+        raise ValueError("Dual RoPE input length is not equal to 2")
+    rotary_pos_emb_local, rotary_pos_emb_global = (
+        rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
+    )
+
+    def _make_layer_forward(index: int) -> Callable[..., tuple[Tensor, Any]]:
+        def _custom_forward(
+            hidden_states: Tensor,
+            attention_mask: Tensor,
+            context: Tensor | None,
+            context_mask: Tensor | None,
+            rotary_pos_emb_local: Tensor | None,
+            rotary_pos_emb_global: Tensor | None,
+            padding_mask: Tensor | None = None,
+            input_ids: Tensor | None = None,
+        ) -> tuple[Tensor, Any]:
+            layer = self.layers[index]
+            layer_packed_seq_params = packed_seq_params
+            if cp_layout_state is not None:
+                hidden_states, layer_packed_seq_params = cp_layout_state.prepare_layer(
+                    index, hidden_states
+                )
+            residual = hidden_states
+            if use_inner_quantization_context and self.config.fp8:
+                inner_ctx: Any = get_fp8_context(self.config, layer.layer_number - 1)
+            elif use_inner_quantization_context and self.config.fp4:
+                inner_ctx = get_fp4_context(self.config, layer.layer_number - 1)
+            else:
+                inner_ctx = nullcontext()
+            layer_kwargs: dict[str, Any] = {
+                "hidden_states": hidden_states,
+                "attention_mask": attention_mask,
+                "context": context,
+                "context_mask": context_mask,
+                "rotary_pos_emb": (
+                    (rotary_pos_emb_local, rotary_pos_emb_global)
+                    if is_dual_rope
+                    else rotary_pos_emb_global
+                ),
+                "attention_bias": attention_bias,
+                "inference_context": None,
+                "packed_seq_params": layer_packed_seq_params,
+                "padding_mask": padding_mask,
+            }
+            inner_layer = getattr(layer, "inner_layer", None)
+            router = getattr(
+                getattr(inner_layer if inner_layer is not None else layer, "mlp", None),
+                "router",
+                None,
+            )
+            if input_ids is not None and getattr(router, "is_hash_layer", False):
+                layer_kwargs["input_ids"] = input_ids
+            if inner_layer is not None:
+                # mHC wrappers take the TransformerLayer execution inputs only.
+                for key in ("context", "context_mask", "attention_bias"):
+                    layer_kwargs.pop(key)
+            with inner_ctx:
+                hidden_states, context = layer(**layer_kwargs)
+            observe_layer_residuals(layer, residual, hidden_states)
+            if cp_layout_state is not None:
+                hidden_states = cp_layout_state.finalize_layer(index, hidden_states)
+            return hidden_states, context
+
+        return _custom_forward
+
+    for layer_idx, spec in enumerate(plan.layer_specs):
+        fn = _make_layer_forward(layer_idx)
+        args = (
+            hidden_states,
+            attention_mask,
+            context,
+            context_mask,
+            rotary_pos_emb_local,
+            rotary_pos_emb_global,
+            padding_mask,
+            input_ids,
+        )
+        if spec.mode != "full":
+            hidden_states, context = fn(*args)
+        elif self.config.fp8 or self.config.fp4:
+            # Same precision-aware checkpoint as upstream (resolved at call time so
+            # ART's TE checkpoint context hooks stay active).
+            te_checkpoint = recompute_mod.te_checkpoint
+            if te_checkpoint is None:
+                raise RuntimeError(
+                    "FP8/FP4 selective recompute requires Transformer Engine."
+                )
+            hidden_states, context = te_checkpoint(
+                fn,
+                self.config.distribute_saved_activations,
+                tensor_parallel.random.get_cuda_rng_tracker,
+                self.pg_collection.tp,
+                *args,
+            )
+        else:
+            hidden_states, context = tensor_parallel.checkpoint(
+                fn,
+                self.config.distribute_saved_activations,
+                *args,
+            )
+        if (layer_idx + layer_offset) in extract_layer_indices:
+            intermediate_hidden_states.append(hidden_states)
+
+    if len(extract_layer_indices) > 0:
+        return hidden_states, intermediate_hidden_states
+    return hidden_states
+
+
+def _install_selective_checkpointed_forward_dispatch() -> None:
+    """Wrap megatron-core's module-level ``transformer_block.checkpointed_forward``.
+
+    megatron-core 0.20.1 removed ``TransformerBlock._checkpointed_forward``; the block
+    forward calls ``transformer_block.checkpointed_forward(self, ...)``. Decoders that
+    carry an ART selective plan take the per-layer path; all others are untouched.
+    """
+    from megatron.core.transformer import transformer_block
+
+    original = getattr(transformer_block, "checkpointed_forward", None)
+    if not callable(original):
+        raise RuntimeError(
+            "ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY requires megatron.core.transformer."
+            "transformer_block.checkpointed_forward (megatron-core >= 0.20.1)."
+        )
+    if getattr(original, _SELECTIVE_DISPATCH_FLAG, False):
+        return
+
+    def dispatch(block: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(block, "_art_selective_recompute_plan", None) is None:
+            return original(block, *args, **kwargs)
+        return _selective_checkpointed_forward(block, *args, **kwargs)
+
+    setattr(dispatch, _SELECTIVE_DISPATCH_FLAG, True)
+    setattr(dispatch, "__wrapped__", original)
+    transformer_block.checkpointed_forward = dispatch
+
+
+def _reject_glm53_mhc_offload_conflict(decoder: Any) -> None:
+    """Selective recompute replaces the checkpointed forward wholesale, so it would
+    bypass the GLM-5.3 mHC pinned-host offload scope; refuse instead of dropping it."""
+    controller = getattr(decoder, "_art_glm53_mhc_offload_controller", None)
+    if controller is None:
+        return
+    import torch
+
+    offload_layers = controller.resolve_offload_layers(
+        is_cuda=torch.cuda.is_available()
+    )
+    if offload_layers:
+        raise ValueError(
+            "ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY cannot be combined with GLM-5.3 "
+            f"mHC pinned-host offload ({len(offload_layers)} layers): the selective "
+            "checkpointed forward would bypass the offload scope. Set "
+            "ART_GLM53_MHC_OFFLOAD_LAYERS=0 or disable the selective policy."
+        )
+
+
 def _install_decoder_selective_checkpointed_forward(
     decoder: Any,
     plan: SelectiveRecomputePlan,
 ) -> None:
-    """Patch TransformerBlock._checkpointed_forward to dispatch per-layer modes."""
-    from megatron.core import tensor_parallel
-    from megatron.core.fp4_utils import get_fp4_context
-    from megatron.core.fp8_utils import get_fp8_context
-    from megatron.core.transformer import transformer_block as transformer_block_mod
-
-    full_layer_mask = tuple(spec.mode == "full" for spec in plan.layer_specs)
-
-    def _selective_checkpointed_forward(
-        self: Any,
-        hidden_states: Tensor,
-        attention_mask: Tensor,
-        context: Tensor,
-        context_mask: Tensor,
-        rotary_pos_emb: Tensor,
-        attention_bias: Tensor,
-        packed_seq_params: Any,
-        use_inner_quantization_context: bool,
-        padding_mask: Tensor | None = None,
-        extract_layer_indices: set[int] | None = None,
-        layer_offset: int = 0,
-    ) -> Any:
-        if extract_layer_indices is None:
-            extract_layer_indices = set()
-        intermediate_hidden_states: list[Tensor] = []
-
-        def _make_layer_forward(index: int) -> Callable[..., tuple[Tensor, Any]]:
-            def _custom_forward(
-                hidden_states: Tensor,
-                attention_mask: Tensor,
-                context: Tensor,
-                context_mask: Tensor,
-                rotary_pos_emb: Tensor,
-                padding_mask: Tensor | None = None,
-            ) -> tuple[Tensor, Any]:
-                layer = self._get_layer(index)
-                if use_inner_quantization_context:
-                    if self.config.fp8:
-                        inner_ctx = get_fp8_context(self.config, layer.layer_number - 1)
-                    elif self.config.fp4:
-                        inner_ctx = get_fp4_context(self.config, layer.layer_number - 1)
-                    else:
-                        inner_ctx = nullcontext()
-                else:
-                    inner_ctx = nullcontext()
-                with inner_ctx:
-                    return layer(
-                        hidden_states=hidden_states,
-                        attention_mask=attention_mask,
-                        context=context,
-                        context_mask=context_mask,
-                        rotary_pos_emb=rotary_pos_emb,
-                        attention_bias=attention_bias,
-                        inference_context=None,
-                        packed_seq_params=packed_seq_params,
-                        padding_mask=padding_mask,
-                    )
-
-            return _custom_forward
-
-        for layer_idx in range(self.num_layers_per_pipeline_rank):
-            fn = _make_layer_forward(layer_idx)
-            if full_layer_mask[layer_idx]:
-                if self.config.fp8 or self.config.fp4:
-                    # Dispatch through transformer_block.te_checkpoint so ART's
-                    # LoRA/route/canonical checkpoint context hooks stay active.
-                    hidden_states, context = transformer_block_mod.te_checkpoint(
-                        fn,
-                        self.config.distribute_saved_activations,
-                        tensor_parallel.random.get_cuda_rng_tracker,
-                        self.pg_collection.tp,
-                        hidden_states,
-                        attention_mask,
-                        context,
-                        context_mask,
-                        rotary_pos_emb,
-                        padding_mask,
-                    )
-                else:
-                    hidden_states, context = tensor_parallel.checkpoint(
-                        fn,
-                        self.config.distribute_saved_activations,
-                        hidden_states,
-                        attention_mask,
-                        context,
-                        context_mask,
-                        rotary_pos_emb,
-                        padding_mask,
-                    )
-            else:
-                hidden_states, context = fn(
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
-                    padding_mask,
-                )
-            if (layer_idx + layer_offset) in extract_layer_indices:
-                intermediate_hidden_states.append(hidden_states)
-
-        if len(extract_layer_indices) > 0:
-            return hidden_states, intermediate_hidden_states
-        return hidden_states
-
-    decoder._art_orig_checkpointed_forward = decoder._checkpointed_forward
-    decoder._checkpointed_forward = MethodType(_selective_checkpointed_forward, decoder)
+    """Route this decoder's full-recompute forward through its per-layer plan."""
+    _install_selective_checkpointed_forward_dispatch()
     decoder._art_selective_recompute_plan = plan
 
 
@@ -847,6 +964,7 @@ def install_selective_recompute(
                 "recompute_granularity='full', got "
                 f"{getattr(decoder.config, 'recompute_granularity', None)!r}"
             )
+        _reject_glm53_mhc_offload_conflict(decoder)
 
         for layer, spec, is_gdn in zip(
             layers, plan.layer_specs, layer_is_gdn, strict=True
