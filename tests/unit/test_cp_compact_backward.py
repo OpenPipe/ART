@@ -197,3 +197,177 @@ def test_can_use_compact_direct_backward_guards(
         compile_enabled=True,
         sliding_window=None,
     )
+
+
+def test_compiled_backward_variants_have_pairwise_distinct_code_objects() -> None:
+    """Every compiled flex-attention backward variant must have its own __code__.
+
+    Shared __code__ objects across closures with differing option dicts allow
+    TorchDynamo LIFO guard matching to misroute short deterministic Triton
+    backward calls onto non-deterministic FA4 FLASH backward once FLASH compiles.
+    """
+    variants = [
+        flex_compiled.sparse_compiled_flex_attention_backward,
+        flex_compiled.short_deterministic_flash_sparse_compiled_flex_attention_backward,
+        flex_compiled.flash_sparse_compiled_flex_attention_backward,
+        flex_compiled.triton_sparse_compiled_flex_attention_backward,
+        flex_compiled.triton_num_stages_2_sparse_compiled_flex_attention_backward,
+        flex_compiled.blackwell_wide_head_sparse_compiled_flex_attention_backward,
+        flex_compiled.sm100_d256_sparse_compiled_flex_attention_backward,
+        flex_compiled.sm120_wide_head_sparse_compiled_flex_attention_backward,
+    ]
+    code_objects = []
+    for variant in variants:
+        compiled_fn = getattr(variant, "_compiled_backward_fn", None)
+        assert compiled_fn is not None
+        underlying = getattr(compiled_fn, "__wrapped__", compiled_fn)
+        code_objects.append(underlying.__code__)
+
+    assert len({id(code) for code in code_objects}) == len(variants)
+
+
+def test_sm90_block_sparse_pdl_source_orders_wait_between_q_and_lse() -> None:
+    """The SM90 block-sparse producer must execute griddepcontrol_wait before LSE/dPsum."""
+    import ast
+    from pathlib import Path
+
+    pdl_path = (
+        Path(flex_compiled.__file__).resolve().parent / "_sm90_block_sparse_pdl.py"
+    )
+    source = pdl_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    has_future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    assert not has_future_annotations
+
+    fn_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "load_q_do_block_sm90_with_pdl_wait"
+    )
+    call_lines: dict[str, int] = {}
+    for node in ast.walk(fn_node):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            call_lines.setdefault(node.func.id, node.lineno)
+        elif isinstance(node.func, ast.Attribute):
+            call_lines.setdefault(node.func.attr, node.lineno)
+
+    assert call_lines["load_Q"] < call_lines["griddepcontrol_wait"]
+    assert call_lines["griddepcontrol_wait"] < call_lines["load_LSE"]
+    assert call_lines["load_LSE"] < call_lines["load_dPsum"]
+
+
+def test_apply_flash_sm90_block_sparse_pdl_patch_replaces_loader_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from art.megatron.flex_attn import flash_dlse_patch as patch
+
+    def unpatched_loader(m_block, load_Q, load_LSE):
+        return (m_block, load_Q, load_LSE)
+
+    def unpatched_producer():
+        return unpatched_loader
+
+    sentinel_fixed = object()
+    fake_pdl_mod = cast(
+        Any, ModuleType("art.megatron.flex_attn._sm90_block_sparse_pdl")
+    )
+    fake_pdl_mod.load_q_do_block_sm90_with_pdl_wait = sentinel_fixed
+
+    fake_bsu = cast(Any, ModuleType("flash_attn.cute.block_sparse_utils"))
+    fake_bsu._load_q_do_block_sm90 = unpatched_loader
+    fake_bsu.produce_block_sparse_q_loads_bwd_sm90 = unpatched_producer
+
+    requested_cache_names: list[str] = []
+    fresh_cache = {"fresh": True}
+
+    def fake_get_jit_cache(name: str | None = None):
+        requested_cache_names.append(str(name))
+        return fresh_cache
+
+    fake_cache_utils = cast(Any, ModuleType("flash_attn.cute.cache_utils"))
+    fake_cache_utils.get_jit_cache = fake_get_jit_cache
+
+    def fake_bwd(*args, **kwargs):
+        del args, kwargs
+
+    cast(Any, fake_bwd).compile_cache = {"stale": True}
+    fake_interface = cast(Any, ModuleType("flash_attn.cute.interface"))
+    fake_interface._flash_attn_bwd = fake_bwd
+
+    fake_cute = cast(Any, ModuleType("flash_attn.cute"))
+    fake_cute.block_sparse_utils = fake_bsu
+    fake_cute.cache_utils = fake_cache_utils
+    fake_cute.interface = fake_interface
+    fake_flash = cast(Any, ModuleType("flash_attn"))
+    fake_flash.cute = fake_cute
+
+    monkeypatch.setitem(
+        sys.modules, "art.megatron.flex_attn._sm90_block_sparse_pdl", fake_pdl_mod
+    )
+    monkeypatch.setitem(sys.modules, "flash_attn", fake_flash)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", fake_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.block_sparse_utils", fake_bsu)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.cache_utils", fake_cache_utils)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", fake_interface)
+    monkeypatch.setattr(patch, "_SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED", False)
+
+    patch._apply_flash_sm90_block_sparse_pdl_patch()
+    assert fake_bsu._load_q_do_block_sm90 is sentinel_fixed
+    assert requested_cache_names == [patch._SM90_BLOCK_SPARSE_PDL_CACHE_NAME]
+    assert cast(Any, fake_bwd).compile_cache is fresh_cache
+
+    # Idempotent on repeated calls.
+    patch._apply_flash_sm90_block_sparse_pdl_patch()
+    assert requested_cache_names == [patch._SM90_BLOCK_SPARSE_PDL_CACHE_NAME]
+
+
+def test_apply_flash_sm90_block_sparse_pdl_patch_skips_when_upstream_fixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from art.megatron.flex_attn import flash_dlse_patch as patch
+
+    def already_fixed_loader():
+        # Upstream already contains griddepcontrol_wait
+        return "griddepcontrol_wait"
+
+    fake_bsu = cast(Any, ModuleType("flash_attn.cute.block_sparse_utils"))
+    fake_bsu._load_q_do_block_sm90 = already_fixed_loader
+    fake_bsu.produce_block_sparse_q_loads_bwd_sm90 = lambda: None
+
+    original_cache = {"existing": True}
+
+    def fake_bwd(*args, **kwargs):
+        del args, kwargs
+
+    cast(Any, fake_bwd).compile_cache = original_cache
+    fake_interface = cast(Any, ModuleType("flash_attn.cute.interface"))
+    fake_interface._flash_attn_bwd = fake_bwd
+    fake_cute = cast(Any, ModuleType("flash_attn.cute"))
+    fake_cute.block_sparse_utils = fake_bsu
+    fake_cute.interface = fake_interface
+    fake_flash = cast(Any, ModuleType("flash_attn"))
+    fake_flash.cute = fake_cute
+
+    monkeypatch.setitem(sys.modules, "flash_attn", fake_flash)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", fake_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.block_sparse_utils", fake_bsu)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", fake_interface)
+    monkeypatch.setattr(patch, "_SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED", False)
+
+    patch._apply_flash_sm90_block_sparse_pdl_patch()
+    assert fake_bsu._load_q_do_block_sm90 is already_fixed_loader
+    assert cast(Any, fake_bwd).compile_cache is original_cache
