@@ -7,20 +7,21 @@ dependencies = [
     "apache-tvm-ffi==0.1.11",
     "anthropic>=0.77.0",
     "causal-conv1d==1.6.1",
-    "flash-attn-4==4.0.0b5",
+    "fast-hadamard-transform==1.1.0",
+    "flash-attn-4==4.0.0b34",
     "flash-linear-attention==0.5.0",
-    "flashinfer-cubin==0.6.8.post1",
-    "flashinfer-python==0.6.8.post1",
+    "flashinfer-cubin==0.6.18.post1",
+    "flashinfer-python==0.6.18.post1",
     "litellm>=1.71.1,<=1.82.0",
     "mamba-ssm==2.3.2.post1",
-    "megatron-bridge==0.4.0rc0",
-    "megatron-core==0.17.0",
+    "megatron-bridge==0.7.1",
+    "megatron-core==0.20.1",
     "ml-dtypes>=0.5.0",
     "msgspec>=0.21.0",
     "nest-asyncio>=1.6.0",
     "ninja>=1.11.1",
     "numpy<2",
-    "nvidia-cutlass-dsl==4.5.2",
+    "nvidia-cutlass-dsl==4.6.2",
     "nvidia-ml-py==13.580.82",
     "nvidia-modelopt>=0.42.0a0",
     "nvidia-resiliency-ext<0.5",
@@ -30,7 +31,7 @@ dependencies = [
     "pydantic>=2.12",
     "pybind11>=2.13.6",
     "python-dotenv>=1.0.0",
-    "quack-kernels==0.3.9",
+    "quack-kernels==0.6.4",
     "requests>=2.32.0",
     "scipy>=1.17.0,<1.18",
     "setproctitle>=1.3.6",
@@ -38,10 +39,11 @@ dependencies = [
     "tblib>=3.0.0",
     "tilelang==0.1.10",
     "torchmonarch==0.6.0",
-    "transformers==5.12.1",
+    "transformers==5.15.0",
     "typer>=0.15.2",
     "typing-extensions>=4.13",
     "uv>=0.11.7",
+    "wandb==0.29.0",
     "weave>=0.52.41",
 ]
 
@@ -58,6 +60,7 @@ cuda12 = [
 ]
 cuda13 = [
     "nixl-cu13==1.3.2",
+    "nvidia-cutlass-dsl[cu13]==4.6.2",
     "nvidia-nccl-cu13==2.28.9",
     "torch==2.11.0+cu130",
     "torchvision==0.26.0+cu130",
@@ -78,19 +81,17 @@ required-version = ">=0.11.7"
 conflicts = [[{ extra = "cuda12" }, { extra = "cuda13" }]]
 override-dependencies = [
     "click==8.2.0",
-    "flashinfer-python==0.6.8.post1",
-    "megatron-core==0.17.0",
+    "megatron-core==0.20.1",
     "numpy<2",
     "nvidia-cublas==13.2.2.2 ; sys_platform == 'linux'",
     "nvidia-resiliency-ext<0.5",
-    "quack-kernels==0.3.9",
+    "quack-kernels==0.6.4",
     "tilelang==0.1.10",
 ]
 exclude-dependencies = ["pynvml", "emerging-optimizers"]
 no-build-isolation-package = [
     "apex",
     "causal-conv1d",
-    "megatron-bridge",
     "nv-grouped-gemm",
     "transformer-engine",
     "transformer-engine-cu12",
@@ -101,6 +102,7 @@ no-build-isolation-package = [
 [tool.uv.extra-build-dependencies]
 apex = ["torch>=2.11.0"]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
+fast-hadamard-transform = [{ requirement = "torch", match-runtime = true }]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 megatron-core = ["pybind11", "setuptools"]
 nv-grouped-gemm = ["torch>=2.11.0"]
@@ -109,6 +111,7 @@ transformer-engine-torch = ["torch>=2.11.0"]
 [tool.uv.extra-build-variables]
 apex = { APEX_CPP_EXT = "1", APEX_CUDA_EXT = "1", APEX_FAST_LAYER_NORM = "1", APEX_PARALLEL_BUILD = "8", NVCC_APPEND_FLAGS = "--threads 1" }
 causal-conv1d = { CAUSAL_CONV1D_FORCE_BUILD = "TRUE", MAX_JOBS = "32" }
+fast-hadamard-transform = { FAST_HADAMARD_TRANSFORM_FORCE_BUILD = "TRUE" }
 mamba-ssm = { MAMBA_FORCE_BUILD = "TRUE", MAX_JOBS = "32" }
 transformer-engine-torch = { NVTE_NO_LOCAL_VERSION = "1" }
 
@@ -121,6 +124,11 @@ requires-dist = ["packaging"]
 name = "causal-conv1d"
 version = "1.6.1"
 requires-dist = ["ninja", "packaging", "torch"]
+
+[[tool.uv.dependency-metadata]]
+name = "fast-hadamard-transform"
+version = "1.1.0"
+requires-dist = ["torch", "packaging", "ninja"]
 
 [[tool.uv.dependency-metadata]]
 name = "mamba-ssm"
@@ -139,42 +147,6 @@ requires-dist = [
 ]
 
 [[tool.uv.dependency-metadata]]
-name = "megatron-bridge"
-version = "0.5.0+e1a207ac"
-requires-dist = [
-    "accelerate",
-    "comet-ml",
-    "datasets",
-    "diffusers",
-    "einops",
-    "flash-linear-attention",
-    "flashinfer-cubin",
-    "flashinfer-python",
-    "hydra-core",
-    "imageio",
-    "imageio-ffmpeg",
-    "megatron-core",
-    "mistral-common",
-    "mlflow",
-    "nvidia-resiliency-ext",
-    "omegaconf",
-    "open-clip-torch",
-    "peft",
-    "pyyaml",
-    "qwen-vl-utils",
-    "regex",
-    "rich",
-    "six",
-    "tensorboard",
-    "timm",
-    "torch",
-    "tqdm",
-    "transformers",
-    "typing-extensions",
-    "wandb",
-]
-
-[[tool.uv.dependency-metadata]]
 name = "transformer-engine-torch"
 version = "2.11.0"
 requires-dist = [
@@ -188,11 +160,13 @@ requires-dist = [
 ]
 
 [tool.uv.sources]
+megatron-core = { git = "https://github.com/NVIDIA/Megatron-LM.git", rev = "f95792aeb8f09d95effed777dfd6d0c5cc814783" }
 apex = { git = "https://github.com/NVIDIA/apex.git", rev = "25.09" }
 causal-conv1d = { git = "https://github.com/Dao-AILab/causal-conv1d.git", rev = "c8a268d69712776c7184083e6f158ae20a8961f9" }
-flash-attn-4 = { url = "https://files.pythonhosted.org/packages/24/f7/01ee2576ce41f9884d291ee21861ef194afc0b2b1ce3bd175fc7a6e1b133/flash_attn_4-4.0.0b5-py3-none-any.whl" }
+# The 1.1.0 PyPI sdist omits the native sources.
+fast-hadamard-transform = { git = "https://github.com/Dao-AILab/fast-hadamard-transform.git", rev = "1cc807efbd6cc001df359822d60bf6052dd66859" }
+flashinfer-cubin = { index = "flashinfer" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba.git", rev = "e9594ce1c732d97440f0332fdc43170a2294dbfa" }
-megatron-bridge = { git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git", rev = "e1a207ac757e5d0ed94d8ffbe1cbd28e81d8c084" }
 torch = [
     { index = "pytorch-cu128", extra = "cuda12" },
     { index = "pytorch-cu130", extra = "cuda13" },
@@ -204,6 +178,11 @@ torchvision = [
 transformer-engine-torch = [
     { git = "https://github.com/NVIDIA/TransformerEngine.git", rev = "v2.11", subdirectory = "transformer_engine/pytorch", extra = "cuda12" },
 ]
+
+[[tool.uv.index]]
+name = "flashinfer"
+url = "https://flashinfer.ai/whl"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

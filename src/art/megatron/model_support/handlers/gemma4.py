@@ -106,6 +106,64 @@ _GEMMA4_LOGICAL_MOE_FFN_ATTR = "art_gemma4_logical_moe_ffn_hidden_size"
 _GEMMA4_MAPPING_PADDING_ATTR = "_art_gemma4_moe_padding_sizes"
 
 
+def _gemma4_input_scale(name: str, state: Any) -> torch.Tensor | None:
+    if name.endswith(".router.proj.weight"):
+        prefix = name.removesuffix(".router.proj.weight")
+        scale = state[prefix + ".router.scale"].float()
+        return (
+            scale
+            * (scale.numel() ** -0.5)
+            / state[prefix + ".pre_feedforward_layernorm_2.weight"].float()
+        )
+    if name.endswith((".mlp.gate_proj.weight", ".mlp.up_proj.weight")):
+        prefix = name.rsplit(".mlp.", 1)[0]
+        routed_norm = prefix + ".pre_feedforward_layernorm_2.weight"
+        if routed_norm in state:
+            return (
+                state[prefix + ".pre_feedforward_layernorm.weight"].float()
+                / state[routed_norm].float()
+            )
+    return None
+
+
+def _configure_gemma4_training_layers(provider: Any) -> None:
+    from megatron.bridge.models.gemma.modeling_gemma4 import (
+        Gemma4MoELayer,
+        Gemma4TransformerLayer,
+    )
+    from megatron.core.extensions.transformer_engine import TENorm
+    from megatron.core.transformer.moe.router import TopKRouter
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+
+    # Existing adapters and Adam moments use the fused shared-expert and
+    # router weight convention and the TE post-feedforward normalization.
+    class TrainingLayer(Gemma4TransformerLayer):
+        _forward_mlp = TransformerLayer._forward_mlp
+
+        def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(config, *args, **kwargs)
+            norm = dict(
+                config=config,
+                hidden_size=config.hidden_size,
+                eps=config.layernorm_epsilon,
+            )
+            self.post_ffn_layernorm = TENorm(**norm)
+            if isinstance(self.mlp, Gemma4MoELayer):
+                self.mlp.post_moe_layernorm = TENorm(**norm)
+                self.mlp.post_shared_expert_layernorm = TENorm(**norm)
+                self.mlp.router.gating = MethodType(TopKRouter.gating, self.mlp.router)
+
+    base_spec = provider.transformer_layer_spec
+
+    def training_spec(config: Any, vp_stage: int | None = None) -> Any:
+        block = base_spec(config, vp_stage=vp_stage)
+        for layer in block.layer_specs:
+            layer.module = TrainingLayer
+        return block
+
+    provider.transformer_layer_spec = training_spec
+
+
 def _gemma4_forward_kwargs(model: Any, **kwargs: Any) -> dict[str, Any]:
     attention_bias = kwargs.get("attention_bias")
     from art.megatron.context_parallel.types import ArtContextParallelState
@@ -554,7 +612,7 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
 
     def configure_provider_for_runtime(self, provider: Any) -> None:
         _configure_gemma4_moe_internal_padding(provider)
-        _patch_gemma4_router_for_mcore()
+        _configure_gemma4_training_layers(provider)
         _patch_gemma4_rotary_for_hf_proportional()
         _patch_gemma4_qkv_for_hf_tied_value()
         _patch_gemma4_attention_forward_rotary_selection()
@@ -809,6 +867,8 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
         return getattr(base_config, "text_config", base_config)
 
     def configure_provider_for_runtime(self, provider: Any) -> None:
+        _configure_gemma4_training_layers(provider)
+        provider.moe_shared_expert_overlap = False
         _patch_gemma4_rotary_for_hf_proportional()
         _patch_gemma4_qkv_for_hf_tied_value()
         _patch_gemma4_attention_forward_rotary_selection()
@@ -994,39 +1054,9 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
 
 GEMMA4_DENSE_HANDLER = Gemma4DenseHandler()
 
-_GEMMA4_ROUTER_PATCHED = False
 _GEMMA4_ROTARY_PATCHED = False
 _GEMMA4_QKV_PATCHED = False
 _GEMMA4_ATTENTION_FORWARD_PATCHED = False
-
-
-def _patch_gemma4_router_for_mcore() -> None:
-    global _GEMMA4_ROUTER_PATCHED
-    if _GEMMA4_ROUTER_PATCHED:
-        return
-    from megatron.bridge.models.gemma import gemma4_provider
-    from megatron.core.transformer.moe.router import TopKRouter
-
-    def _art_gemma4_router_routing(
-        self: Any,
-        logits: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
-        input_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        del input_ids
-        routing_probs, routing_map = TopKRouter.routing(
-            self,
-            logits,
-            padding_mask=padding_mask,
-        )
-        if routing_map is not None:
-            prob_sums = routing_probs.sum(dim=-1, keepdim=True).clamp(min=1e-20)
-            routing_probs = routing_probs / prob_sums
-            routing_probs = routing_probs * self.per_expert_scale.unsqueeze(0)
-        return routing_probs, routing_map
-
-    setattr(gemma4_provider.Gemma4TopKRouter, "routing", _art_gemma4_router_routing)
-    _GEMMA4_ROUTER_PATCHED = True
 
 
 def _gemma4_hf_proportional_inv_freq(
@@ -1061,9 +1091,9 @@ def _patch_gemma4_rotary_for_hf_proportional() -> None:
     global _GEMMA4_ROTARY_PATCHED
     if _GEMMA4_ROTARY_PATCHED:
         return
-    from megatron.bridge.models.gemma import gemma4_provider
+    from megatron.bridge.models.gemma import modeling_gemma4
 
-    original_init = cast(Any, gemma4_provider.Gemma4RotaryEmbedding.__init__)
+    original_init = cast(Any, modeling_gemma4.Gemma4RotaryEmbedding.__init__)
 
     def _art_gemma4_rotary_init(
         self: Any,
@@ -1099,7 +1129,7 @@ def _patch_gemma4_rotary_for_hf_proportional() -> None:
             device=self.inv_freq.device,
         )
 
-    setattr(gemma4_provider.Gemma4RotaryEmbedding, "__init__", _art_gemma4_rotary_init)
+    setattr(modeling_gemma4.Gemma4RotaryEmbedding, "__init__", _art_gemma4_rotary_init)
     _GEMMA4_ROTARY_PATCHED = True
 
 
@@ -1107,7 +1137,7 @@ def _patch_gemma4_qkv_for_hf_tied_value() -> None:
     global _GEMMA4_QKV_PATCHED
     if _GEMMA4_QKV_PATCHED:
         return
-    from megatron.bridge.models.gemma import gemma4_provider
+    from megatron.bridge.models.gemma import modeling_gemma4
     from megatron.core.transformer.attention import SelfAttention
 
     def _art_gemma4_get_query_key_value_tensors(
@@ -1136,7 +1166,7 @@ def _patch_gemma4_qkv_for_hf_tied_value() -> None:
         return (query, key, value) + result[3:]
 
     setattr(
-        gemma4_provider.Gemma4SelfAttention,
+        modeling_gemma4.Gemma4SelfAttention,
         "get_query_key_value_tensors",
         _art_gemma4_get_query_key_value_tensors,
     )
@@ -1147,10 +1177,10 @@ def _patch_gemma4_attention_forward_rotary_selection() -> None:
     global _GEMMA4_ATTENTION_FORWARD_PATCHED
     if _GEMMA4_ATTENTION_FORWARD_PATCHED:
         return
-    from megatron.bridge.models.gemma import gemma4_provider
+    from megatron.bridge.models.gemma import modeling_gemma4
     from megatron.core.transformer.attention import SelfAttention
 
-    original_init = cast(Any, gemma4_provider.Gemma4SelfAttention.__init__)
+    original_init = cast(Any, modeling_gemma4.Gemma4SelfAttention.__init__)
 
     def _art_gemma4_self_attention_init(
         self: Any,
@@ -1159,7 +1189,7 @@ def _patch_gemma4_attention_forward_rotary_selection() -> None:
         **kwargs: Any,
     ) -> None:
         original_init(self, config=config, layer_number=layer_number, **kwargs)
-        is_local = gemma4_provider._is_local_attn_layer(
+        is_local = modeling_gemma4._is_local_attn_layer(
             layer_number,
             self.config.interleaved_attn_pattern,
         )
@@ -1202,12 +1232,12 @@ def _patch_gemma4_attention_forward_rotary_selection() -> None:
         )
 
     setattr(
-        gemma4_provider.Gemma4SelfAttention,
+        modeling_gemma4.Gemma4SelfAttention,
         "__init__",
         _art_gemma4_self_attention_init,
     )
     setattr(
-        gemma4_provider.Gemma4SelfAttention,
+        modeling_gemma4.Gemma4SelfAttention,
         "forward",
         _art_gemma4_self_attention_forward,
     )
@@ -1319,97 +1349,144 @@ def _install_gemma4_preprocess_patch(model_chunks: Sequence[Any]) -> None:
 
 
 def _install_gemma4_full_recompute_patch(model_chunks: Sequence[Any]) -> None:
-    for chunk in model_chunks:
-        module: Any = chunk
-        while hasattr(module, "module"):
-            module = module.module
-        gpt_module = getattr(module, "language_model", module)
-        decoder = getattr(gpt_module, "decoder", None)
-        if decoder is None or getattr(
-            decoder, "_art_gemma4_full_recompute_patch", False
-        ):
-            continue
-        original_checkpointed_forward = decoder._checkpointed_forward
+    from megatron.core.transformer import transformer_block
 
-        def checkpointed_forward(
-            self: Any,
+    for chunk in model_chunks:
+        while hasattr(chunk, "module"):
+            chunk = chunk.module
+        decoder = getattr(getattr(chunk, "language_model", chunk), "decoder", None)
+        if decoder is not None:
+            decoder._art_gemma4_full_recompute_patch = True
+    original = transformer_block.checkpointed_forward
+    if getattr(original, "_art_gemma4_dispatch", False):
+        return
+
+    # Core treats compiled TransformerLayer wrappers as Mamba layers and drops
+    # their attention bias. Preserve the packed mask during backward recompute.
+    def dispatch(block: Any, **kwargs: Any) -> Any:
+        if getattr(block, "_art_gemma4_full_recompute_patch", False) and isinstance(
+            kwargs.get("rotary_pos_emb"), (list, tuple)
+        ):
+            return _gemma4_checkpointed_forward(block, **kwargs)
+        return original(block, **kwargs)
+
+    setattr(dispatch, "_art_gemma4_dispatch", True)
+    transformer_block.checkpointed_forward = dispatch
+
+
+def _gemma4_checkpointed_forward(
+    self: Any,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    context: torch.Tensor,
+    context_mask: torch.Tensor,
+    rotary_pos_emb: Any,
+    attention_bias: Any,
+    packed_seq_params: Any,
+    use_inner_quantization_context: bool,
+    padding_mask: torch.Tensor | None = None,
+    extract_layer_indices: set[int] | None = None,
+    layer_offset: int = 0,
+) -> Any:
+    rotary_pos_emb_local, rotary_pos_emb_global = rotary_pos_emb
+    if extract_layer_indices is None:
+        extract_layer_indices = set()
+    intermediate_hidden_states: list[torch.Tensor] = []
+
+    def custom(start: int, end: int) -> Any:
+        def custom_forward(
             hidden_states: torch.Tensor,
             attention_mask: torch.Tensor,
             context: torch.Tensor,
             context_mask: torch.Tensor,
-            rotary_pos_emb: Any,
-            attention_bias: Any,
-            packed_seq_params: Any,
-            use_inner_quantization_context: bool,
+            rotary_pos_emb_local: torch.Tensor,
+            rotary_pos_emb_global: torch.Tensor,
             padding_mask: torch.Tensor | None = None,
-            extract_layer_indices: set[int] | None = None,
-            layer_offset: int = 0,
-            *,
-            _original_checkpointed_forward: Any = original_checkpointed_forward,
-        ) -> Any:
-            if not isinstance(rotary_pos_emb, (tuple, list)):
-                return _original_checkpointed_forward(
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    padding_mask=padding_mask,
-                    extract_layer_indices=extract_layer_indices,
-                    layer_offset=layer_offset,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rotary_pair = (rotary_pos_emb_local, rotary_pos_emb_global)
+            for index in range(start, end):
+                layer = self._get_layer(index)
+                if use_inner_quantization_context:
+                    if self.config.fp8:
+                        inner_quantization_context = get_fp8_context(
+                            self.config, layer.layer_number - 1
+                        )
+                    elif self.config.fp4:
+                        inner_quantization_context = get_fp4_context(
+                            self.config, layer.layer_number - 1
+                        )
+                    else:
+                        inner_quantization_context = nullcontext()
+                else:
+                    inner_quantization_context = nullcontext()
+                with inner_quantization_context:
+                    hidden_states, context = layer(
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pair,
+                        attention_bias=attention_bias,
+                        inference_context=None,
+                        packed_seq_params=packed_seq_params,
+                        padding_mask=padding_mask,
+                    )
+            return hidden_states, context
+
+        return custom_forward
+
+    def checkpoint_handler(forward_func: Any) -> Any:
+        args = (
+            hidden_states,
+            attention_mask,
+            context,
+            context_mask,
+            rotary_pos_emb_local,
+            rotary_pos_emb_global,
+            padding_mask,
+        )
+        if self.config.fp8 or self.config.fp4:
+            return te_checkpoint(
+                forward_func,
+                self.config.distribute_saved_activations,
+                tensor_parallel.random.get_cuda_rng_tracker,
+                self.pg_collection.tp,
+                *args,
+            )
+        return tensor_parallel.checkpoint(
+            forward_func,
+            self.config.distribute_saved_activations,
+            *args,
+        )
+
+    if self.config.recompute_method == "uniform":
+        layer_idx = 0
+        while layer_idx < self.num_layers_per_pipeline_rank:
+            chunk_end = min(
+                layer_idx + self.config.recompute_num_layers,
+                self.num_layers_per_pipeline_rank,
+            )
+            hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
+            for idx in range(layer_idx, chunk_end):
+                if (idx + layer_offset) in extract_layer_indices:
+                    if idx == chunk_end - 1:
+                        intermediate_hidden_states.append(hidden_states)
+            layer_idx += self.config.recompute_num_layers
+    elif self.config.recompute_method == "block":
+        recompute_skip_num_layers = 0
+        for layer_idx in range(self.num_layers_per_pipeline_rank):
+            if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
+                recompute_skip_num_layers += 1
+            if (
+                layer_idx >= recompute_skip_num_layers
+                and layer_idx
+                < self.config.recompute_num_layers + recompute_skip_num_layers
+            ):
+                hidden_states, context = checkpoint_handler(
+                    custom(layer_idx, layer_idx + 1)
                 )
-            rotary_pos_emb_local, rotary_pos_emb_global = rotary_pos_emb
-            if extract_layer_indices is None:
-                extract_layer_indices = set()
-            intermediate_hidden_states: list[torch.Tensor] = []
-
-            def custom(start: int, end: int) -> Any:
-                def custom_forward(
-                    hidden_states: torch.Tensor,
-                    attention_mask: torch.Tensor,
-                    context: torch.Tensor,
-                    context_mask: torch.Tensor,
-                    rotary_pos_emb_local: torch.Tensor,
-                    rotary_pos_emb_global: torch.Tensor,
-                    padding_mask: torch.Tensor | None = None,
-                ) -> tuple[torch.Tensor, torch.Tensor]:
-                    rotary_pair = (rotary_pos_emb_local, rotary_pos_emb_global)
-                    for index in range(start, end):
-                        layer = self._get_layer(index)
-                        if use_inner_quantization_context:
-                            if self.config.fp8:
-                                inner_quantization_context = get_fp8_context(
-                                    self.config, layer.layer_number - 1
-                                )
-                            elif self.config.fp4:
-                                inner_quantization_context = get_fp4_context(
-                                    self.config, layer.layer_number - 1
-                                )
-                            else:
-                                inner_quantization_context = nullcontext()
-                        else:
-                            inner_quantization_context = nullcontext()
-                        with inner_quantization_context:
-                            hidden_states, context = layer(
-                                hidden_states=hidden_states,
-                                attention_mask=attention_mask,
-                                context=context,
-                                context_mask=context_mask,
-                                rotary_pos_emb=rotary_pair,
-                                attention_bias=attention_bias,
-                                inference_context=None,
-                                packed_seq_params=packed_seq_params,
-                                padding_mask=padding_mask,
-                            )
-                    return hidden_states, context
-
-                return custom_forward
-
-            def checkpoint_handler(forward_func: Any) -> Any:
-                args = (
+            else:
+                hidden_states, context = custom(layer_idx, layer_idx + 1)(
                     hidden_states,
                     attention_mask,
                     context,
@@ -1418,70 +1495,13 @@ def _install_gemma4_full_recompute_patch(model_chunks: Sequence[Any]) -> None:
                     rotary_pos_emb_global,
                     padding_mask,
                 )
-                if self.config.fp8 or self.config.fp4:
-                    return te_checkpoint(
-                        forward_func,
-                        self.config.distribute_saved_activations,
-                        tensor_parallel.random.get_cuda_rng_tracker,
-                        self.pg_collection.tp,
-                        *args,
-                    )
-                return tensor_parallel.checkpoint(
-                    forward_func,
-                    self.config.distribute_saved_activations,
-                    *args,
-                )
-
-            if self.config.recompute_method == "uniform":
-                layer_idx = 0
-                while layer_idx < self.num_layers_per_pipeline_rank:
-                    chunk_end = min(
-                        layer_idx + self.config.recompute_num_layers,
-                        self.num_layers_per_pipeline_rank,
-                    )
-                    hidden_states, context = checkpoint_handler(
-                        custom(layer_idx, chunk_end)
-                    )
-                    for idx in range(layer_idx, chunk_end):
-                        if (idx + layer_offset) in extract_layer_indices:
-                            if idx == chunk_end - 1:
-                                intermediate_hidden_states.append(hidden_states)
-                    layer_idx += self.config.recompute_num_layers
-            elif self.config.recompute_method == "block":
-                recompute_skip_num_layers = 0
-                for layer_idx in range(self.num_layers_per_pipeline_rank):
-                    if (
-                        self.config.fp8 or self.config.fp4
-                    ) and not hidden_states.requires_grad:
-                        recompute_skip_num_layers += 1
-                    if (
-                        layer_idx >= recompute_skip_num_layers
-                        and layer_idx
-                        < self.config.recompute_num_layers + recompute_skip_num_layers
-                    ):
-                        hidden_states, context = checkpoint_handler(
-                            custom(layer_idx, layer_idx + 1)
-                        )
-                    else:
-                        hidden_states, context = custom(layer_idx, layer_idx + 1)(
-                            hidden_states,
-                            attention_mask,
-                            context,
-                            context_mask,
-                            rotary_pos_emb_local,
-                            rotary_pos_emb_global,
-                            padding_mask,
-                        )
-                    if (layer_idx + layer_offset) in extract_layer_indices:
-                        intermediate_hidden_states.append(hidden_states)
-            else:
-                raise ValueError("Invalid activation recompute method.")
-            if len(extract_layer_indices) > 0:
-                return hidden_states, intermediate_hidden_states
-            return hidden_states
-
-        decoder._checkpointed_forward = MethodType(checkpointed_forward, decoder)
-        decoder._art_gemma4_full_recompute_patch = True
+            if (layer_idx + layer_offset) in extract_layer_indices:
+                intermediate_hidden_states.append(hidden_states)
+    else:
+        raise ValueError("Invalid activation recompute method.")
+    if len(extract_layer_indices) > 0:
+        return hidden_states, intermediate_hidden_states
+    return hidden_states
 
 
 def _gemma4_attention_pattern(provider: Any) -> tuple[int, int]:
@@ -2269,6 +2289,25 @@ def _gemma4_text_only_mapping_registry(hf_config: Any | None = None) -> Any:
         if bool(getattr(text_config, "tie_word_embeddings", True))
         else [AutoMapping("output_layer.weight", "lm_head.weight")]
     )
+    if not is_moe:
+        from megatron.bridge.models.conversion.param_mapping import GatedMLPMapping
+
+        mlp = "decoder.layers.*.mlp"
+        hf = "model.language_model.layers.*"
+        language_mappings.extend(
+            (
+                GatedMLPMapping(
+                    f"{mlp}.linear_fc1.weight",
+                    gate=f"{hf}.mlp.gate_proj.weight",
+                    up=f"{hf}.mlp.up_proj.weight",
+                ),
+                AutoMapping(f"{mlp}.linear_fc2.weight", f"{hf}.mlp.down_proj.weight"),
+                AutoMapping(
+                    f"{mlp}.linear_fc1.layer_norm_weight",
+                    f"{hf}.pre_feedforward_layernorm.weight",
+                ),
+            )
+        )
     for mapping in upstream_registry.mappings:
         if not mapping.megatron_param.startswith("language_model."):
             continue
@@ -2653,51 +2692,41 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
         model_type="gemma4",
     )
     class _ArtGemma4TextOnlyBridge(Gemma4Bridge):
-        def maybe_modify_converted_hf_weight(
-            self,
-            task: Any,
-            converted_weights_dict: Any,
-            hf_state_dict: Any,
-        ) -> Any:
-            return cast(Any, Gemma4VLBridge).maybe_modify_converted_hf_weight(
-                self,
-                task,
-                converted_weights_dict,
-                hf_state_dict,
-            )
+        def _text_config(self) -> Any:
+            config = getattr(self, "hf_config", None)
+            return getattr(config, "text_config", config)
 
         def maybe_modify_loaded_hf_weight(
-            self,
-            hf_param: str | dict[str, str],
-            hf_state_dict: Any,
+            self, hf_param: Any, hf_state_dict: Any
         ) -> Any:
-            if isinstance(hf_param, dict) and "v" in hf_param:
-                v_name = hf_param["v"]
-                if v_name not in hf_state_dict:
-                    k_name = hf_param["k"]
-                    return {
-                        role: (
-                            hf_state_dict[k_name].clone()
-                            if role == "v"
-                            else hf_state_dict[name]
-                        )
-                        for role, name in hf_param.items()
-                    }
+            weights = super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
             if isinstance(hf_param, dict) and "gate" in hf_param:
-                gate_name = hf_param["gate"]
-                if "mlp.gate_proj" in gate_name:
-                    return cast(Any, Gemma4VLBridge)._fuse_shared_expert_prenorm(
-                        self,
-                        hf_param,
-                        hf_state_dict,
-                    )
-            if isinstance(hf_param, str) and hf_param.endswith("router.proj.weight"):
-                return cast(Any, Gemma4VLBridge)._fuse_router_weight(
-                    self,
-                    hf_param,
-                    hf_state_dict,
-                )
-            return super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
+                factor = _gemma4_input_scale(hf_param["gate"], hf_state_dict)
+                if factor is not None:
+                    return {
+                        role: (w.float() * factor).to(w.dtype)
+                        for role, w in weights.items()
+                    }
+            if isinstance(hf_param, str):
+                factor = _gemma4_input_scale(hf_param, hf_state_dict)
+                if factor is not None:
+                    return (weights.float() * factor).to(weights.dtype)
+            return weights
+
+        def maybe_modify_converted_hf_weight(
+            self, task: Any, converted_weights_dict: Any, hf_state_dict: Any
+        ) -> Any:
+            weights = super().maybe_modify_converted_hf_weight(
+                task, converted_weights_dict, hf_state_dict
+            )
+            if hf_state_dict:
+                for name, value in weights.items():
+                    factor = _gemma4_input_scale(name, hf_state_dict)
+                    if factor is not None:
+                        weights[name] = (value.float() / factor.to(value.device)).to(
+                            value.dtype
+                        )
+            return weights
 
         def provider_bridge(self, hf_pretrained: Any) -> Any:
             text_config = getattr(
@@ -2712,7 +2741,10 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
                 )
             is_moe = bool(getattr(text_config, "enable_moe_block", False))
 
+            sliding = text_config.per_layer_config["sliding_attention"]
+            full = text_config.per_layer_config["full_attention"]
             provider_kwargs = self.hf_config_to_provider_kwargs(text_config)
+            provider_kwargs["num_query_groups"] = sliding.num_key_value_heads
             provider = Gemma4ModelProvider(**provider_kwargs)
             provider.window_size = getattr(text_config, "sliding_window", 1024)
             provider.rotary_base = (
@@ -2720,14 +2752,10 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
                 rope_theta_from_hf(text_config),
             )
             provider.softmax_scale = 1.0
-            provider.kv_channels = getattr(text_config, "head_dim", 256)
+            provider.kv_channels = sliding.head_dim
             provider.qk_layernorm = True
-            provider.global_head_dim = getattr(text_config, "global_head_dim", 512)
-            provider.num_global_key_value_heads = getattr(
-                text_config,
-                "num_global_key_value_heads",
-                2,
-            )
+            provider.global_head_dim = full.head_dim
+            provider.num_global_key_value_heads = full.num_key_value_heads
             provider.attention_k_eq_v = getattr(text_config, "attention_k_eq_v", False)
             rope_params = getattr(text_config, "rope_parameters", {})
             if isinstance(rope_params, dict):
