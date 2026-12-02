@@ -83,28 +83,26 @@ def _order_micro_batch_items(
 ) -> tuple[int, ...] | None:
     """Return a prefix-local wave ordering over top-level items, or None.
 
-    Only flat sequences of more than two CPU ``ForwardInput`` items are
+    Only flat sequences of CPU ``ForwardInput`` items are
     reordered: nested groups stay untouched so caller grouping is preserved,
     and CUDA inputs are never inspected to avoid per-token D2H syncs.
 
     Active requests are grouped in first-seen ``(checkpoint_slot_ref,
     grad_enabled)`` order (matching ``_group_active_request_indices``) and
-    ordered within each group by canonical DFS radix leaf order (preserving
-    first-seen sibling order), with any inactive items appended in input order.
-    When no two sequences share a prefix within a single active group, returns
-    ``None`` (exact identity ``(0, 1, ..., N - 1)``).
+    ordered within each group by token-ordered radix DFS, with inactive items
+    appended in input order. Return ``None`` for the identity permutation.
 
     When ``dp_size > 1`` and an active group contains proper shared subtrees
     (shared segments covering strictly fewer than all items in that group),
     its DFS order is partitioned into contiguous per-DP-rank chunks and
     interleaved onto the strided lanes ``_local_wave_indices`` selects. This
     keeps prefix subtrees intact on each DP rank while preserving wave-width
-    monotonicity, collective synchronization, and exact identity/strided
-    behavior for unshared batches.
+    monotonicity and collective synchronization. Unshared groups are
+    distributed across strided lanes in token order.
     """
 
     item_count = len(items)
-    if item_count <= 2:
+    if item_count <= 1:
         return None
     if not all(_impl._is_forward_input(item) for item in items):
         return None
@@ -117,7 +115,6 @@ def _order_micro_batch_items(
     started = _impl.time.perf_counter()
     try:
         ordered_groups: list[tuple[tuple[int, ...], bool]] = []
-        any_shared_prefix = False
         seen: set[int] = set()
         for _group_key, group_indices in active_groups:
             seen.update(group_indices)
@@ -133,16 +130,12 @@ def _order_micro_batch_items(
                 if any(group_images)
                 else canonical_prefix_tree_dfs_order(group_rows)
             )
-            any_shared_prefix = any_shared_prefix or summary.has_shared_prefix
             ordered_groups.append(
                 (
                     tuple(group_indices[pos] for pos in summary.order),
                     summary.has_proper_shared_subtree,
                 )
             )
-
-        if not any_shared_prefix and len(active_groups) <= 1:
-            return None
 
         inactive = tuple(index for index in range(item_count) if index not in seen)
         _, dp_size = self._dp_rank_and_size()

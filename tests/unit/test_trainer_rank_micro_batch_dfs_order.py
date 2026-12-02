@@ -325,11 +325,11 @@ def test_interleaved_multiturn_trajectories_cluster_before_microbatch_split(
 
 
 @pytest.mark.parametrize("dp", [(0, 1), (0, 2), (1, 2)])
-def test_unshared_and_bos_only_batches_preserve_exact_identity(
+def test_sorted_unshared_and_bos_only_batches_preserve_exact_identity(
     monkeypatch: pytest.MonkeyPatch,
     dp: tuple[int, int],
 ) -> None:
-    """R=1.0x unshared and shared-BOS-only batches must keep exact identity order."""
+    """Token-ordered unshared and shared-BOS-only rows keep their strided lanes."""
     unshared = [
         _make_target_input([1_000 + i, 2_000 + i, 3_000 + i, i]) for i in range(10)
     ]
@@ -346,13 +346,29 @@ def test_unshared_and_bos_only_batches_preserve_exact_identity(
         assert observed == list(range(dp_rank, len(inputs), dp_size))
 
 
-def test_small_nested_and_cuda_inputs_are_not_reordered(
+@pytest.mark.parametrize("count", [2, 4])
+def test_unshared_training_datums_keep_their_wave_when_reversed(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    items = [_make_target_input([key] * 8, no_grad=False) for key in range(count)]
+    for order in (items, list(reversed(items))):
+        rank = _make_rank(monkeypatch, packed_budget=8)
+        batches = list(rank.forward_micro_batches(order))
+        assert [batch.inputs[0] for batch in batches] == items
+        for batch in batches:
+            assert batch.select(order) == list(batch.inputs)
+            result = batch.outputs[0].target_logprobs
+            assert result is not None
+            assert result.item() == batch.inputs[0].input_tokens[-1].item()
+
+
+def test_sorted_pairs_nested_groups_and_cuda_inputs_keep_input_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """len <= 2, nested groups, and non-CPU tensors must bypass reordering completely."""
+    """An ordered pair has identity order. Nested and device inputs bypass reordering."""
     rank = _make_rank(monkeypatch, packed_budget=10_000)
 
-    # 1. len <= 2
+    # 1. Pair already in token order
     pair = [_make_target_input([10, 20, 1]), _make_target_input([10, 20, 2])]
     assert (
         rank._order_micro_batch_items(pair, rank._group_active_request_indices(pair))
@@ -405,8 +421,9 @@ class _SlotRef:
     name: str | None
 
 
-def test_mixed_grad_modes_and_checkpoints_group_preserving_first_seen_order(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("slot_a_no_grad", [False, True])
+def test_checkpoint_groups_preserve_first_seen_order(
+    monkeypatch: pytest.MonkeyPatch, slot_a_no_grad: bool
 ) -> None:
     """Interleaved (slot_ref, grad_enabled) groups cluster in first-seen order with DFS inside."""
     rank = _make_rank(monkeypatch, packed_budget=1_000)
@@ -419,25 +436,45 @@ def test_mixed_grad_modes_and_checkpoints_group_preserving_first_seen_order(
 
     p0 = list(range(100, 200))
     p1 = list(range(300, 400))
-    # Interleave slot_b (grad=True), slot_a (grad=False), and subtrees p0/p1 within each.
+    # Both adapters use both prefixes, in opposite arrival order.
     items = [
         _make_target_input(p0 + [1], checkpoint="slot_b", no_grad=False),  # 0: b, p0
-        _make_target_input(p1 + [2], checkpoint="slot_a", no_grad=True),  # 1: a, p1
+        _make_target_input(
+            p1 + [2], checkpoint="slot_a", no_grad=slot_a_no_grad
+        ),  # 1: a, p1
         _make_target_input(p1 + [3], checkpoint="slot_b", no_grad=False),  # 2: b, p1
-        _make_target_input(p0 + [4], checkpoint="slot_a", no_grad=True),  # 3: a, p0
+        _make_target_input(
+            p0 + [4], checkpoint="slot_a", no_grad=slot_a_no_grad
+        ),  # 3: a, p0
         _make_target_input(p0 + [5], checkpoint="slot_b", no_grad=False),  # 4: b, p0
-        _make_target_input(p1 + [6], checkpoint="slot_a", no_grad=True),  # 5: a, p1
+        _make_target_input(
+            p1 + [6], checkpoint="slot_a", no_grad=slot_a_no_grad
+        ),  # 5: a, p1
     ]
     active_groups = rank._group_active_request_indices(items)
     order = rank._order_micro_batch_items(items, active_groups)
-    # First-seen group order: (slot_b, True) -> DFS [0, 4, 2], then (slot_a, False) -> DFS [1, 5, 3].
-    assert order == (0, 4, 2, 1, 5, 3)
+    # Slot B stays first. Both slots visit p0 before p1, including slot A,
+    # whose first input belongs to p1.
+    assert order == (0, 4, 2, 3, 1, 5)
+    plan = rank._plan_flat_forward(items, ensure_slots=False)
+    assert [group.slot_ref for group in plan.groups] == [
+        _SlotRef("slot_b"),
+        _SlotRef("slot_a"),
+    ]
+    assert [group.request_indices for group in plan.groups] == [(0, 2, 4), (1, 3, 5)]
+    for group in plan.groups:
+        for idx, positions in zip(
+            group.request_indices, group.packed.positions_by_sequence, strict=True
+        ):
+            assert torch.equal(
+                group.packed.tokens[0, positions], items[idx].input_tokens
+            )
 
 
-def test_inactive_items_preserve_identity_when_unshared_and_append_when_shared(
+def test_inactive_items_follow_active_checkpoint_groups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Inactive items keep exact identity on unshared batches and trail shared clusters."""
+    """Inactive rows have no model output and follow active training rows."""
     rank = _make_rank(monkeypatch, packed_budget=1_000)
     inactive = ForwardInput(input_tokens=torch.tensor([999, 998], dtype=torch.long))
 
@@ -446,12 +483,9 @@ def test_inactive_items_preserve_identity_when_unshared_and_append_when_shared(
         _make_target_input([10, 11, 12]),
         _make_target_input([20, 21, 22]),
     ]
-    assert (
-        rank._order_micro_batch_items(
-            unshared, rank._group_active_request_indices(unshared)
-        )
-        is None
-    )
+    assert rank._order_micro_batch_items(
+        unshared, rank._group_active_request_indices(unshared)
+    ) == (1, 2, 0)
 
     shared = [
         inactive,
@@ -491,8 +525,16 @@ def test_multimodal_images_separate_identical_token_prefixes_into_waves(
 
     batches = list(rank.forward_micro_batches(items))
     assert len(batches) == 2
-    assert {image_group[i] for i in batches[0].indices} == {0, 1}
-    assert {image_group[i] for i in batches[1].indices} == {2, 3}
+    # Virtual image tokens are negative, so larger image IDs sort first.
+    by_key = sorted(range(4), key=lambda i: images[i].sha256, reverse=True)
+    assert [image_group[i] for batch in batches for i in batch.indices] == [
+        group for group in by_key for _ in range(4)
+    ]
+    reversed_items = list(reversed(items))
+    reversed_batches = list(rank.forward_micro_batches(reversed_items))
+    assert [inp for batch in reversed_batches for inp in batch.inputs] == [
+        inp for batch in batches for inp in batch.inputs
+    ]
     total_packed = sum(b.stats.packed_tokens for b in batches)
     assert total_packed == 2 * two_image_cost_optimal
     assert total_packed < 2 * four_image_interleaved

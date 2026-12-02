@@ -477,6 +477,19 @@ def _tokens_from_rank_ranges(
     return tuple(token for start, end, _ in ranges for token in range(start, end))
 
 
+def _rank_ranges_in_packed_order(
+    ranges: list[tuple[int, int]],
+) -> tuple[tuple[int, int, int], ...]:
+    # Placement visits roots by attention home. Assign local offsets in global
+    # token order so a fused adapter occupies a single run on each rank.
+    result: list[tuple[int, int, int]] = []
+    offset = 0
+    for start, end in sorted(ranges):
+        result.append((start, end, offset))
+        offset += end - start
+    return tuple(result)
+
+
 def build_gdn_rank_execution_plan(
     spec: GdnPackedExecutionSpec,
     *,
@@ -569,7 +582,7 @@ def build_gdn_global_execution_decision(
     for parent_index in spec.tree_parent_indices:
         if parent_index >= 0:
             tree_has_children[parent_index] = True
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]] = [[] for _ in range(cp_size)]
+    gdn_ranges_by_rank: list[list[tuple[int, int]]] = [[] for _ in range(cp_size)]
     segments_by_rank_depth: list[list[list[GdnSegmentSpec]]] = [
         [[] for _ in range(depth_count)] for _ in range(cp_size)
     ]
@@ -681,11 +694,8 @@ def build_gdn_global_execution_decision(
         assign_local_group((node_index,))
         stack.extend(reversed(children_by_node[node_index]))
 
-    gdn_ranges_by_rank_by_position = tuple(
-        tuple(ranges) for ranges in gdn_ranges_by_rank
-    )
-    gdn_ranges_by_rank_by_source = tuple(
-        tuple(sorted(ranges)) for ranges in gdn_ranges_by_rank
+    packed_ranges = tuple(
+        _rank_ranges_in_packed_order(ranges) for ranges in gdn_ranges_by_rank
     )
 
     return GdnGlobalExecutionDecision(
@@ -696,14 +706,15 @@ def build_gdn_global_execution_decision(
         owner_by_node=tuple(owner_by_node),
         chained_nodes=tuple(chained_nodes),
         tree_has_children=tuple(tree_has_children),
-        gdn_ranges_by_rank_by_position=gdn_ranges_by_rank_by_position,
-        gdn_ranges_by_rank_by_source=gdn_ranges_by_rank_by_source,
+        gdn_ranges_by_rank_by_position=packed_ranges,
+        gdn_ranges_by_rank_by_source=packed_ranges,
         segments_by_rank_depth=tuple(
-            tuple(tuple(segments) for segments in rank_depths)
+            tuple(tuple(sorted(segments, key=_segment_key)) for segments in rank_depths)
             for rank_depths in segments_by_rank_depth
         ),
         chain_segments_by_depth=tuple(
-            tuple(segments) for segments in chain_segments_by_depth
+            tuple(sorted(segments, key=_segment_key))
+            for segments in chain_segments_by_depth
         ),
         cross_rank_token_count=cross_rank_token_count,
     )
@@ -2152,7 +2163,7 @@ def _segment_key(segment: GdnSegmentSpec) -> tuple[int, int, int]:
 
 
 def _append_chain_segment(
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]],
+    gdn_ranges_by_rank: list[list[tuple[int, int]]],
     rank_loads: list[int],
     segment: GdnSegmentSpec,
     spec: GdnPackedExecutionSpec,
@@ -2173,8 +2184,7 @@ def _append_chain_segment(
                 f"segment={segment.kind}:{segment.family_index} "
                 f"length={segment.length} cp_size={len(gdn_ranges_by_rank)}"
             )
-        position_start = rank_loads[rank]
-        gdn_ranges_by_rank[rank].append((shard_start, shard_end, position_start))
+        gdn_ranges_by_rank[rank].append((shard_start, shard_end))
         rank_loads[rank] += shard_length
     return cross_rank_tokens
 
@@ -2287,7 +2297,7 @@ def _attention_contiguous_chain_shards(
 
 
 def _append_local_segment(
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]],
+    gdn_ranges_by_rank: list[list[tuple[int, int]]],
     rank_loads: list[int],
     rank: int,
     segment: GdnSegmentSpec,
@@ -2296,10 +2306,7 @@ def _append_local_segment(
     segment_attention_counts: dict[tuple[int, int, int], tuple[int, ...]],
 ) -> int:
     token_start = _segment_token_start(segment, spec.sequence_length)
-    position_start = rank_loads[rank]
-    gdn_ranges_by_rank[rank].append(
-        (token_start, token_start + segment.length, position_start)
-    )
+    gdn_ranges_by_rank[rank].append((token_start, token_start + segment.length))
     rank_loads[rank] += segment.length
     return segment.length - segment_attention_counts[_segment_key(segment)][rank]
 
