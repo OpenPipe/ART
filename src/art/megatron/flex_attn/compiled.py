@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import types
 from typing import Any, Literal, TypeAlias, cast
 
 import torch
@@ -778,10 +779,201 @@ def prepare_sparse_flex_attention_backward(
         torch._dynamo.mark_dynamic(buf, 0)
 
 
+def _invoke_compiled_flex_attention_backward(
+    compiled_fn: Any,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_nat: torch.Tensor,
+    grad_out: torch.Tensor,
+    grad_lse_nat: torch.Tensor | None,
+    *,
+    effective_backend: object,
+    block_mask: BlockMask,
+    scale: float,
+    enable_gqa: bool,
+    mask_buffers: tuple[torch.Tensor, ...],
+    sliding_window: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if effective_backend == "TRITON":
+        lse_kernel = (lse_nat * _LOG2_E).contiguous()
+        grad_lse_kernel = (
+            None
+            if grad_lse_nat is None
+            else (grad_lse_nat * _FLASH_LSE_RESCALE).contiguous()
+        )
+    else:
+        # FLASH expects natural-log LSE and natural-log dLSE; the
+        # deterministic/head_dim=64 lowering hook converts to log2 if
+        # routing a FLASH call to Triton backward.
+        lse_kernel = lse_nat.contiguous()
+        grad_lse_kernel = None if grad_lse_nat is None else grad_lse_nat.contiguous()
+    prepare_sparse_flex_attention_backward(
+        q,
+        k,
+        v,
+        out,
+        lse_kernel,
+        grad_out,
+        grad_lse_kernel,
+        block_mask=block_mask,
+        mask_buffers=mask_buffers,
+        enable_gqa=enable_gqa,
+    )
+    submods = _get_interval_mask_backward_submods(sliding_window)
+    bm_tuple = block_mask.as_tuple()
+    # Keep non-marked scalar/head args static during Dynamo tracing so
+    # Megatron's global assume_static_by_default=False does not trigger
+    # RestartAnalysis mid-trace after install_subgraph mutates submods.
+    with torch._dynamo.config.patch(assume_static_by_default=True):
+        return cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            compiled_fn(
+                q,
+                k,
+                v,
+                out,
+                lse_kernel,
+                grad_out,
+                grad_lse_kernel,
+                bm_tuple[2],
+                bm_tuple[3],
+                bm_tuple[4],
+                bm_tuple[5],
+                bm_tuple[6],
+                bm_tuple[7],
+                bm_tuple[8],
+                bm_tuple[9],
+                int(bm_tuple[10]),
+                int(bm_tuple[11]),
+                float(scale),
+                mask_buffers,
+                submods,
+            ),
+        )
+
+
+def _short_deterministic_flash_sparse_flex_attention_backward_impl(
+    q,
+    k,
+    v,
+    out,
+    lse,
+    grad_out,
+    grad_lse,
+    kv_num_blocks,
+    kv_indices,
+    full_kv_num_blocks,
+    full_kv_indices,
+    q_num_blocks,
+    q_indices,
+    full_q_num_blocks,
+    full_q_indices,
+    q_block_size,
+    kv_block_size,
+    scale,
+    mask_buffers,
+    submods,
+):
+    """Deterministic Triton backward for short FLASH stages.
+
+    Defined as a dedicated top-level function (distinct ``__code__`` object) so
+    TorchDynamo keeps its guard chain completely disjoint from
+    ``sparse_compiled_flex_attention_backward`` and cannot misroute short stages
+    onto non-deterministic FA4 backward via LIFO guard matching.
+    """
+    for tensor in (q, k, v, out, grad_out):
+        torch._dynamo.mark_static(tensor, -3)
+        torch._dynamo.mark_static(tensor, -1)
+    torch._dynamo.mark_static(lse, -2)
+    if grad_lse is not None:
+        torch._dynamo.mark_static(grad_lse, -2)
+    mask_tuple = (
+        q.shape[-2],
+        k.shape[-2],
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+        q_num_blocks,
+        q_indices,
+        full_q_num_blocks,
+        full_q_indices,
+        q_block_size,
+        kv_block_size,
+        submods["mask_graph"][0],
+    )
+    dq, dk, dv, _ = flex_attention_backward_hop(
+        q,
+        k,
+        v,
+        out,
+        lse,
+        grad_out,
+        grad_lse,
+        submods["fw_graph"][0],
+        submods["joint_graph"][0],
+        mask_tuple,
+        scale,
+        _SHORT_DETERMINISTIC_FLASH_SPARSE_OPTIONS,
+        (),
+        mask_buffers,
+    )
+    return dq, dk, dv
+
+
+_compiled_short_deterministic_flash_sparse_flex_attention_backward = torch.compile(
+    _short_deterministic_flash_sparse_flex_attention_backward_impl,
+    fullgraph=True,
+)
+
+
+def short_deterministic_flash_sparse_compiled_flex_attention_backward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse_nat: torch.Tensor,
+    grad_out: torch.Tensor,
+    grad_lse_nat: torch.Tensor | None,
+    *,
+    block_mask: BlockMask,
+    scale: float,
+    enable_gqa: bool,
+    mask_buffers: tuple[torch.Tensor, ...],
+    sliding_window: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _invoke_compiled_flex_attention_backward(
+        _compiled_short_deterministic_flash_sparse_flex_attention_backward,
+        q,
+        k,
+        v,
+        out,
+        lse_nat,
+        grad_out,
+        grad_lse_nat,
+        effective_backend="FLASH",
+        block_mask=block_mask,
+        scale=scale,
+        enable_gqa=enable_gqa,
+        mask_buffers=mask_buffers,
+        sliding_window=sliding_window,
+    )
+
+
+setattr(
+    short_deterministic_flash_sparse_compiled_flex_attention_backward,
+    "_compiled_backward_fn",
+    _compiled_short_deterministic_flash_sparse_flex_attention_backward,
+)
+
+
 def _sparse_flex_attention_backward_with_options(
     kernel_options: FlexKernelOptions,
     *,
     low_precision_only: bool = False,
+    variant_name: str = "default",
 ) -> Any:
     resolved_options = dict(kernel_options)
     resolved_options.setdefault("PRESCALE_QK", False)
@@ -803,8 +995,7 @@ def _sparse_flex_attention_backward_with_options(
             "OUTPUT_MAX": False,
         }
 
-    @torch.compile(fullgraph=True)
-    def _compiled_flex_attention_backward(
+    def _raw_compiled_flex_attention_backward(
         q,
         k,
         v,
@@ -875,6 +1066,18 @@ def _sparse_flex_attention_backward_with_options(
         )
         return dq, dk, dv
 
+    # Give each compiled backward variant its own PyCodeObject so TorchDynamo
+    # never shares a guard chain across closures with differing option dicts.
+    distinct_name = f"_compiled_flex_attention_backward_{variant_name}"
+    distinct_fn = types.FunctionType(
+        _raw_compiled_flex_attention_backward.__code__.replace(co_name=distinct_name),
+        _raw_compiled_flex_attention_backward.__globals__,
+        name=distinct_name,
+        argdefs=_raw_compiled_flex_attention_backward.__defaults__,
+        closure=_raw_compiled_flex_attention_backward.__closure__,
+    )
+    _compiled_flex_attention_backward = torch.compile(distinct_fn, fullgraph=True)
+
     def _run_backward(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -896,99 +1099,67 @@ def _sparse_flex_attention_backward_with_options(
             and q.dtype not in (torch.bfloat16, torch.float16)
             else resolved_options
         )
-        if effective_options.get("BACKEND") == "TRITON":
-            lse_kernel = (lse_nat * _LOG2_E).contiguous()
-            grad_lse_kernel = (
-                None
-                if grad_lse_nat is None
-                else (grad_lse_nat * _FLASH_LSE_RESCALE).contiguous()
-            )
-        else:
-            # FLASH expects natural-log LSE and natural-log dLSE; the
-            # deterministic/head_dim=64 lowering hook converts to log2 if
-            # routing a FLASH call to Triton backward.
-            lse_kernel = lse_nat.contiguous()
-            grad_lse_kernel = (
-                None if grad_lse_nat is None else grad_lse_nat.contiguous()
-            )
-        prepare_sparse_flex_attention_backward(
+        return _invoke_compiled_flex_attention_backward(
+            _compiled_flex_attention_backward,
             q,
             k,
             v,
             out,
-            lse_kernel,
+            lse_nat,
             grad_out,
-            grad_lse_kernel,
+            grad_lse_nat,
+            effective_backend=effective_options.get("BACKEND"),
             block_mask=block_mask,
-            mask_buffers=mask_buffers,
+            scale=scale,
             enable_gqa=enable_gqa,
+            mask_buffers=mask_buffers,
+            sliding_window=sliding_window,
         )
-        submods = _get_interval_mask_backward_submods(sliding_window)
-        bm_tuple = block_mask.as_tuple()
-        # Keep non-marked scalar/head args static during Dynamo tracing so
-        # Megatron's global assume_static_by_default=False does not trigger
-        # RestartAnalysis mid-trace after install_subgraph mutates submods.
-        with torch._dynamo.config.patch(assume_static_by_default=True):
-            return cast(
-                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-                _compiled_flex_attention_backward(
-                    q,
-                    k,
-                    v,
-                    out,
-                    lse_kernel,
-                    grad_out,
-                    grad_lse_kernel,
-                    bm_tuple[2],
-                    bm_tuple[3],
-                    bm_tuple[4],
-                    bm_tuple[5],
-                    bm_tuple[6],
-                    bm_tuple[7],
-                    bm_tuple[8],
-                    bm_tuple[9],
-                    int(bm_tuple[10]),
-                    int(bm_tuple[11]),
-                    float(scale),
-                    mask_buffers,
-                    submods,
-                ),
-            )
 
+    setattr(_run_backward, "_compiled_backward_fn", _compiled_flex_attention_backward)
     return _run_backward
 
 
 sparse_compiled_flex_attention_backward = _sparse_flex_attention_backward_with_options(
-    _FORCED_FLEX_KERNEL_OPTIONS
-)
-short_deterministic_flash_sparse_compiled_flex_attention_backward = (
-    _sparse_flex_attention_backward_with_options(
-        cast(FlexKernelOptions, _SHORT_DETERMINISTIC_FLASH_SPARSE_OPTIONS)
-    )
+    _FORCED_FLEX_KERNEL_OPTIONS,
+    variant_name="forced",
 )
 flash_sparse_compiled_flex_attention_backward = (
-    _sparse_flex_attention_backward_with_options(_FLASH_FLEX_KERNEL_OPTIONS)
+    _sparse_flex_attention_backward_with_options(
+        _FLASH_FLEX_KERNEL_OPTIONS,
+        variant_name="flash",
+    )
 )
 triton_sparse_compiled_flex_attention_backward = (
-    _sparse_flex_attention_backward_with_options(_TRITON_FLEX_KERNEL_OPTIONS)
+    _sparse_flex_attention_backward_with_options(
+        _TRITON_FLEX_KERNEL_OPTIONS,
+        variant_name="triton",
+    )
 )
 triton_num_stages_2_sparse_compiled_flex_attention_backward = (
     _sparse_flex_attention_backward_with_options(
-        _TRITON_NUM_STAGES_2_FLEX_KERNEL_OPTIONS
+        _TRITON_NUM_STAGES_2_FLEX_KERNEL_OPTIONS,
+        variant_name="triton_num_stages_2",
     )
 )
 blackwell_wide_head_sparse_compiled_flex_attention_backward = (
     _sparse_flex_attention_backward_with_options(
-        _BLACKWELL_WIDE_HEAD_FLEX_KERNEL_OPTIONS
+        _BLACKWELL_WIDE_HEAD_FLEX_KERNEL_OPTIONS,
+        variant_name="blackwell_wide_head",
     )
 )
 sm100_d256_sparse_compiled_flex_attention_backward = (
     _sparse_flex_attention_backward_with_options(
-        _SM100_D256_FLEX_KERNEL_OPTIONS, low_precision_only=True
+        _SM100_D256_FLEX_KERNEL_OPTIONS,
+        low_precision_only=True,
+        variant_name="sm100_d256",
     )
 )
 sm120_wide_head_sparse_compiled_flex_attention_backward = (
-    _sparse_flex_attention_backward_with_options(_SM120_WIDE_HEAD_FLEX_KERNEL_OPTIONS)
+    _sparse_flex_attention_backward_with_options(
+        _SM120_WIDE_HEAD_FLEX_KERNEL_OPTIONS,
+        variant_name="sm120_wide_head",
+    )
 )
 
 
