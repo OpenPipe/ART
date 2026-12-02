@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, NamedTuple, cast
 
@@ -602,6 +603,7 @@ def build_gdn_global_execution_decision(
             rank_loads,
             segment_attention_counts=segment_attention_counts,
             planner_config=planner_config,
+            target_rank_load=target_rank_load,
         )
         for segment in segments:
             owner_by_node[segment.family_index] = owner
@@ -618,9 +620,17 @@ def build_gdn_global_execution_decision(
             )
 
     subtree_token_counts = [segment.length for segment in spec.tree_segments]
+    subtree_attention_counts = [
+        list(segment_attention_counts[_segment_key(segment)])
+        for segment in spec.tree_segments
+    ]
     for node_index in reversed(range(len(spec.tree_segments))):
         for child_index in children_by_node[node_index]:
             subtree_token_counts[node_index] += subtree_token_counts[child_index]
+            parent_counts = subtree_attention_counts[node_index]
+            child_counts = subtree_attention_counts[child_index]
+            for rank in range(len(parent_counts)):
+                parent_counts[rank] += child_counts[rank]
     chain_nodes = [
         _segment_key(segment) in chain_segment_keys for segment in spec.tree_segments
     ]
@@ -635,7 +645,14 @@ def build_gdn_global_execution_decision(
     target_rank_load = spec.real_token_count / max(1, cp_size)
     max_local_group_tokens = max(1, int(target_rank_load))
 
-    stack: list[int] = list(reversed(root_indices))
+    ordered_roots = _order_roots_round_robin_by_attention_home(
+        root_indices,
+        subtree_attention_counts=tuple(
+            tuple(counts) for counts in subtree_attention_counts
+        ),
+        cp_size=cp_size,
+    )
+    stack: list[int] = list(reversed(ordered_roots))
     while stack:
         node_index = stack.pop()
         segment = spec.tree_segments[node_index]
@@ -1030,12 +1047,44 @@ def _can_chain_tree_segment(
     return segment.length >= cp_size and segment.length // FLA_CHUNK_SIZE >= cp_size
 
 
+def _order_roots_round_robin_by_attention_home(
+    root_indices: Sequence[int],
+    *,
+    subtree_attention_counts: Sequence[tuple[int, ...]],
+    cp_size: int,
+) -> tuple[int, ...]:
+    """Interleave independent roots across their primary attention CP rank.
+
+    When attention distributes independent trees across CP ranks (e.g. rank 0
+    owns datums 0..2, rank 1 owns 3..5, ...), flat index order places all of
+    rank 0's trees first and greedily spills them onto ranks 1..3 before those
+    ranks' own local trees are visited. Interleaving one root per attention
+    home rank keeps every rank's local trees co-located with zero cross-rank
+    layout exchange while preserving rebalancing when attention is skewed.
+    """
+    if cp_size <= 1 or len(root_indices) <= 1:
+        return tuple(root_indices)
+    buckets: list[list[int]] = [[] for _ in range(cp_size)]
+    for root_index in root_indices:
+        counts = subtree_attention_counts[root_index]
+        home_rank = max(range(cp_size), key=lambda rank: (counts[rank], -rank))
+        buckets[home_rank].append(root_index)
+    ordered: list[int] = []
+    max_bucket_len = max((len(bucket) for bucket in buckets), default=0)
+    for slot in range(max_bucket_len):
+        for rank in range(cp_size):
+            if slot < len(buckets[rank]):
+                ordered.append(buckets[rank][slot])
+    return tuple(ordered)
+
+
 def _best_segment_owner(
     segments: tuple[GdnSegmentSpec, ...],
     rank_loads: list[int],
     *,
     segment_attention_counts: dict[tuple[int, int, int], tuple[int, ...]],
     planner_config: GdnPlannerConfig,
+    target_rank_load: float = 0.0,
 ) -> int:
     segment_length = sum(segment.length for segment in segments)
     if len(segments) == 1:
@@ -1053,6 +1102,7 @@ def _best_segment_owner(
         on_rank_tokens,
         rank_loads,
         planner_config=planner_config,
+        target_rank_load=target_rank_load,
     )
 
 
@@ -1062,6 +1112,7 @@ def _best_search_owner(
     rank_loads: list[int],
     *,
     planner_config: GdnPlannerConfig,
+    target_rank_load: float = 0.0,
 ) -> int:
     best: tuple[float, float, int, int, int] | None = None
     for rank, tokens in enumerate(on_rank_tokens):
@@ -1072,9 +1123,12 @@ def _best_search_owner(
         # more layout exchange; on the paired validation those owner-only
         # changes were noise at the median with a +14% outlier, while every
         # measured gain came from the chain decisions, which do price it.
-        rank_runtime_ms = max(
-            load / planner_config.runtime_local_recurrent_tokens_per_ms
-            for load in projected_loads
+        # Floor the projected max load by `target_rank_load` (matching HLD's
+        # pigeonhole bound) so early attention-local trees stay on their home
+        # rank up to fair share instead of spilling prematurely to remote ranks.
+        effective_max_load = max(float(target_rank_load), float(max(projected_loads)))
+        rank_runtime_ms = (
+            effective_max_load / planner_config.runtime_local_recurrent_tokens_per_ms
         )
         cross_rank_tokens = segment_length - int(tokens)
         exchange_runtime_ms = _predict_layout_exchange_runtime_ms(
@@ -1319,6 +1373,7 @@ def _score_chain_segment_keys(
             on_rank_tokens,
             rank_loads,
             planner_config=planner_config,
+            target_rank_load=target_rank_load,
         )
         rank_loads[owner] += segment_length
         cross_rank_token_count += segment_length - on_rank_tokens[owner]
@@ -1338,7 +1393,12 @@ def _score_chain_segment_keys(
         for rank, token_count in enumerate(chain_rank_counts_by_key[key]):
             rank_loads[rank] += token_count
 
-    stack: list[int] = list(reversed(search_metadata.root_indices))
+    ordered_roots = _order_roots_round_robin_by_attention_home(
+        search_metadata.root_indices,
+        subtree_attention_counts=search_metadata.subtree_attention_counts,
+        cp_size=cp_size,
+    )
+    stack: list[int] = list(reversed(ordered_roots))
     while stack:
         node_index = stack.pop()
         segment = spec.tree_segments[node_index]
