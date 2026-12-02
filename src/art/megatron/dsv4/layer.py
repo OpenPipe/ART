@@ -65,7 +65,9 @@ class Dsv4Router(TopKRouter):
         self._dsv4_is_hash_layer = self._compute_is_hash_layer(layer_number)
         cfg = cast(Any, self.config)
         if self._is_hash_layer():
-            if "tid2eid" not in self._buffers:
+            # megatron-core 0.20.1 TopKRouter.__init__ registers `tid2eid` as a None
+            # buffer, so test the value rather than the key.
+            if self._buffers.get("tid2eid") is None:
                 vocab_size = getattr(cfg, "vocab_size", None)
                 if vocab_size is None:
                     vocab_size = cfg.padded_vocab_size
@@ -142,6 +144,8 @@ class Dsv4Router(TopKRouter):
         indices: Tensor,
         padding_mask: Tensor | None,
         num_moe_experts: int,
+        *,
+        dense_output: bool = False,
     ) -> tuple[Tensor, Tensor]:
         cfg = cast(Any, self.config)
         if indices.shape[-1] != self.topk:
@@ -155,6 +159,14 @@ class Dsv4Router(TopKRouter):
                 selected_probs.sum(dim=-1, keepdim=True) + 1e-20
             )
         selected_probs = selected_probs * float(cfg.moe_router_topk_scaling_factor)
+        if dense_output:
+            # mcore 0.20.1 dense layout: [num_tokens, topk] probs and expert indices.
+            if padding_mask is not None:
+                valid = padding_mask.reshape(-1).bool().unsqueeze(-1)
+                selected_probs = torch.where(
+                    valid, selected_probs, torch.zeros_like(selected_probs)
+                )
+            return selected_probs, indices
         probs = torch.zeros_like(scores).scatter(1, indices, selected_probs)
         routing_map = F.one_hot(indices, num_classes=num_moe_experts).sum(dim=1).bool()
         if padding_mask is not None:
@@ -163,20 +175,64 @@ class Dsv4Router(TopKRouter):
             routing_map = routing_map & valid.unsqueeze(-1)
         return probs, routing_map
 
-    def _hash_routing(self, logits: Tensor, padding_mask: Tensor | None = None):
-        cfg = cast(Any, self.config)
-        num_moe_experts = int(cfg.num_moe_experts)
-        scores = self._scores(logits.view(-1, num_moe_experts))
-        if self._dsv4_input_ids is None:
+    def _hash_token_ids(self, input_ids: Tensor | None, num_tokens: int) -> Tensor:
+        """Flat token ids in router-row order (hidden states flatten as `[S, B]`)."""
+        if input_ids is not None:
+            # megatron-core 0.20.1 passes model token ids as `[batch, sequence]`.
+            flat_ids = input_ids.T.reshape(-1)
+        elif self._dsv4_input_ids is not None:
+            # Dsv4MoELayer.set_input_ids stores them already as `[sequence, batch]`.
+            flat_ids = self._dsv4_input_ids.reshape(-1)
+        else:
             raise RuntimeError(
                 "DSV4 hash router requires input_ids for hash-moe layers."
             )
-        tid2eid = cast(Tensor, self.tid2eid)
-        default_indices = tid2eid[self._dsv4_input_ids.reshape(-1)].long()
-        indices = self._select_indices(scores, default_indices)
-        return self._finish_routing(scores, indices, padding_mask, num_moe_experts)
+        if flat_ids.numel() != num_tokens:
+            raise ValueError(
+                f"DSV4 hash routing got {flat_ids.numel()} token ids for "
+                f"{num_tokens} router rows."
+            )
+        return flat_ids
 
-    def _moe_routing(self, logits: Tensor, padding_mask: Tensor | None = None):
+    def _hash_routing(
+        self,
+        logits: Tensor,
+        input_ids: Tensor | None = None,
+        dense_output: bool = False,
+        *,
+        padding_mask: Tensor | None = None,
+        packed_seq_params: Any = None,
+    ) -> tuple[Tensor, Tensor]:
+        # Positional order matches megatron-core 0.20.1 TopKRouter._hash_routing;
+        # also serves as this router's `routing` override on hash layers.
+        del packed_seq_params  # Only selects aux-loss process groups upstream.
+        cfg = cast(Any, self.config)
+        num_moe_experts = int(cfg.num_moe_experts)
+        scores = self._scores(logits.view(-1, num_moe_experts))
+        flat_ids = self._hash_token_ids(input_ids, scores.shape[0])
+        tid2eid = cast(Tensor, self.tid2eid)
+        default_indices = tid2eid[flat_ids].long()
+        indices = self._select_indices(scores, default_indices)
+        return self._finish_routing(
+            scores,
+            indices,
+            padding_mask,
+            num_moe_experts,
+            dense_output=dense_output,
+        )
+
+    def _moe_routing(
+        self,
+        logits: Tensor,
+        padding_mask: Tensor | None = None,
+        input_ids: Tensor | None = None,
+        packed_seq_params: Any = None,
+        *,
+        dense_output: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        # Learned top-k routing ignores token ids; packed_seq_params only selects
+        # aux-loss process groups upstream.
+        del input_ids, packed_seq_params
         cfg = cast(Any, self.config)
         num_moe_experts = int(cfg.num_moe_experts)
         scores = self._scores(logits.view(-1, num_moe_experts))
@@ -186,12 +242,37 @@ class Dsv4Router(TopKRouter):
             selection_scores = selection_scores + e_score_correction_bias
         default_indices = selection_scores.topk(self.topk, dim=-1, sorted=False).indices
         indices = self._select_indices(selection_scores, default_indices)
-        return self._finish_routing(scores, indices, padding_mask, num_moe_experts)
+        return self._finish_routing(
+            scores,
+            indices,
+            padding_mask,
+            num_moe_experts,
+            dense_output=dense_output,
+        )
 
-    def routing(self, logits: Tensor, padding_mask: Tensor | None = None):
+    def routing(
+        self,
+        logits: Tensor,
+        padding_mask: Tensor | None = None,
+        input_ids: Tensor | None = None,
+        packed_seq_params: Any = None,
+        **kwargs: Any,
+    ) -> tuple[Tensor, Tensor]:
         if self._is_hash_layer():
-            return self._hash_routing(logits, padding_mask)
-        return self._moe_routing(logits, padding_mask)
+            return self._hash_routing(
+                logits,
+                input_ids,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+                **kwargs,
+            )
+        return self._moe_routing(
+            logits,
+            padding_mask,
+            input_ids,
+            packed_seq_params,
+            **kwargs,
+        )
 
 
 class Dsv4MoELayer(MoELayer):
@@ -206,6 +287,7 @@ class Dsv4MoELayer(MoELayer):
         intermediate_tensors=None,
         padding_mask: Tensor | None = None,
         input_ids: Tensor | None = None,
+        packed_seq_params: Any = None,
     ):
         if isinstance(self.router, Dsv4Router):
             input_ids = input_ids if input_ids is not None else self._dsv4_input_ids
@@ -216,10 +298,13 @@ class Dsv4MoELayer(MoELayer):
                 )
             self.router.set_input_ids(router_input_ids)
         try:
+            # Token ids reach the router via set_input_ids ([S, B], TP/SP-local), not
+            # through MoELayer.forward's [B, S] `input_ids`.
             return super().forward(
                 hidden_states,
                 intermediate_tensors=intermediate_tensors,
                 padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
             )
         finally:
             if isinstance(self.router, Dsv4Router):

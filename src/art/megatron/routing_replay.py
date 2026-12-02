@@ -779,7 +779,14 @@ class TopologyAwareLocalTokenIndexer:
         if context_parallel_size > 1 and cp_size > 1:
             from megatron.core.utils import get_batch_on_this_cp_rank
 
-            local_uids = get_batch_on_this_cp_rank({"tokens": local_uids})["tokens"]
+            # megatron-core 0.20.1 made `is_hybrid_cp` required and no longer falls
+            # back to parallel_state: with cp_group=None it would partition over the
+            # WORLD group. Pass the CP group explicitly (per-sequence zigzag).
+            local_uids = get_batch_on_this_cp_rank(
+                {"tokens": local_uids},
+                is_hybrid_cp=False,
+                cp_group=ps.get_context_parallel_group(),
+            )["tokens"]
 
         tp_size = int(ps.get_tensor_model_parallel_world_size())
         tp_rank = int(ps.get_tensor_model_parallel_rank()) if tp_size > 1 else 0

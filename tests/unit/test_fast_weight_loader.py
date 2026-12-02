@@ -2110,3 +2110,76 @@ def test_fast_weight_loader_real_art_bridge_parity_and_opt_out(
             == bridge_ref.shared_embed_bcast_calls
             == 1
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. ART `_art_get_model` keeps Megatron Bridge 0.7.1 `get_model` call compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_art_get_model_accepts_and_forwards_layer_wise_distributed_optimizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bridge 0.7.1 `get_model(..., use_layer_wise_distributed_optimizer=...)` must reach
+    `_ddp_wrap` through ART's `get_model` override instead of raising `TypeError`."""
+    import inspect
+
+    torch = _import_torch()
+    pytest.importorskip("megatron.bridge")
+    from megatron.bridge.models import model_provider as model_provider_module
+
+    from art.megatron.runtime import bridge_runtime as br
+
+    art_params = inspect.signature(br._art_get_model).parameters
+    upstream = model_provider_module.get_model
+    if upstream is not br._art_get_model:
+        # Every upstream parameter is accepted with the same kind and default.
+        for name, param in inspect.signature(upstream).parameters.items():
+            assert name in art_params, f"_art_get_model lacks upstream kwarg {name!r}"
+            assert art_params[name].kind == param.kind, name
+    flag = art_params["use_layer_wise_distributed_optimizer"]
+    assert flag.kind is inspect.Parameter.KEYWORD_ONLY and flag.default is False
+
+    class _Chunk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                fp16=False,
+                bf16=False,
+                use_cpu_initialization=True,
+                init_model_with_meta_device=False,
+            )
+            self.proj = torch.nn.Linear(2, 2)
+
+    ddp_calls: list[dict[str, Any]] = []
+
+    def _fake_ddp_wrap(model: Any, *args: Any, **kwargs: Any) -> Any:
+        ddp_calls.append(kwargs)
+        return model
+
+    monkeypatch.setattr(
+        model_provider_module, "_create_model", lambda *a, **k: [_Chunk()]
+    )
+    monkeypatch.setattr(model_provider_module, "_print_num_params", lambda *a, **k: 0)
+    monkeypatch.setattr(model_provider_module, "correct_amax_history_if_needed", None)
+    monkeypatch.setattr(model_provider_module, "_ddp_wrap", _fake_ddp_wrap)
+    pg_collection = object()
+    for requested in (True, None):
+        kwargs = (
+            {}
+            if requested is None
+            else {"use_layer_wise_distributed_optimizer": requested}
+        )
+        model = br._art_get_model(
+            SimpleNamespace(),
+            object(),
+            use_cpu_initialization=True,
+            pg_collection=pg_collection,
+            **kwargs,
+        )
+        assert len(model) == 1 and isinstance(model[0], _Chunk)
+    assert [call["use_layer_wise_distributed_optimizer"] for call in ddp_calls] == [
+        True,
+        False,
+    ]
+    assert all(call["pg_collection"] is pg_collection for call in ddp_calls)

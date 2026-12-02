@@ -619,7 +619,13 @@ def _art_get_model(
     mixed_precision_wrapper: Any = Float16Module,
     *,
     pg_collection: ProcessGroupCollection,
+    use_layer_wise_distributed_optimizer: bool = False,
 ) -> list[MegatronModule]:
+    """ART override of Megatron Bridge 0.7.1 `model_provider.get_model`.
+
+    Keeps the upstream signature (including `use_layer_wise_distributed_optimizer`,
+    forwarded to `_ddp_wrap`) so Bridge callers can pass every upstream kwarg.
+    """
     from megatron.bridge.models import model_provider as model_provider_module
 
     if fp16:
@@ -691,6 +697,7 @@ def _art_get_model(
             overlap_param_gather_with_optimizer_step,
             use_megatron_fsdp=use_megatron_fsdp,
             use_torch_fsdp2=use_torch_fsdp2,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             pg_collection=pg_collection,
         )
     if external_weights is not None:
