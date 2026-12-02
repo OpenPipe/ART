@@ -689,10 +689,7 @@ def _best_improving_move(
             candidate_owners = tuple(candidate)
             if candidate_owners in seen:
                 continue
-            if (
-                len(candidate_owners) >= cp_size
-                and len(set(candidate_owners)) != cp_size
-            ):
+            if len(set(candidate_owners)) < min(len(candidate_owners), cp_size):
                 continue
             seen.add(candidate_owners)
             moves.append(candidate_owners)
@@ -720,6 +717,211 @@ def _build_chunk_ranges(
         TokenRange(start=start, end=min(start + chunk_size, valid_tokens))
         for start in range(0, valid_tokens, chunk_size)
     )
+
+
+def _balanced_subdivide_range(
+    *,
+    start: int,
+    end: int,
+    parts: int,
+) -> list[TokenRange]:
+    """Split ``[start, end)`` into ``parts`` contiguous ranges differing in size by at most 1."""
+    length = int(end) - int(start)
+    if length <= 0:
+        return []
+    count = max(1, min(int(parts), length))
+    base, extra = divmod(length, count)
+    ranges: list[TokenRange] = []
+    cursor = int(start)
+    for index in range(count):
+        size = base + (1 if index < extra else 0)
+        ranges.append(TokenRange(start=cursor, end=cursor + size))
+        cursor += size
+    return ranges
+
+
+def _merge_strictly_overlapping_intervals(
+    intervals: list[tuple[int, int]],
+) -> tuple[TokenRange, ...]:
+    if not intervals:
+        return tuple()
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+    for start, end in ordered[1:]:
+        if start < merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return tuple(TokenRange(start=lo, end=hi) for lo, hi in merged)
+
+
+def _independent_attention_spans(
+    row_spec: PackedRowAttentionSpec,
+) -> tuple[TokenRange, ...]:
+    """Return disjoint contiguous token spans with zero cross-span attention dependencies.
+
+    Produces identical spans whether ``row_spec.tree_row`` is populated or only
+    ``row_spec.slices`` are present.
+    """
+    valid_tokens = int(row_spec.valid_tokens)
+    if valid_tokens <= 0:
+        return tuple()
+    intervals: list[tuple[int, int]] = []
+    if row_spec.tree_row is not None:
+        bounds_by_family: dict[int, list[int]] = {}
+        for seg in row_spec.tree_row.segments:
+            fam = int(seg.family_index)
+            lo = int(seg.start)
+            hi = int(seg.end)
+            if hi <= lo:
+                continue
+            existing = bounds_by_family.get(fam)
+            if existing is None:
+                bounds_by_family[fam] = [lo, hi]
+            else:
+                if lo < existing[0]:
+                    existing[0] = lo
+                if hi > existing[1]:
+                    existing[1] = hi
+        intervals = [(lo, hi) for lo, hi in bounds_by_family.values()]
+    else:
+        for slice_ in row_spec.slices:
+            lo = min(int(slice_.q_range.start), int(slice_.k_range.start))
+            hi = max(int(slice_.q_range.end), int(slice_.k_range.end))
+            if hi > lo:
+                intervals.append((lo, hi))
+    spans = _merge_strictly_overlapping_intervals(intervals)
+    if (
+        not spans
+        or spans[0].start != 0
+        or spans[-1].end != valid_tokens
+        or any(spans[idx].end != spans[idx + 1].start for idx in range(len(spans) - 1))
+    ):
+        return (TokenRange(start=0, end=valid_tokens),)
+    return spans
+
+
+def _build_tree_aligned_chunk_ranges(
+    *,
+    row_spec: PackedRowAttentionSpec,
+    chunk_size: int,
+    cp_size: int,
+    config: ContextParallelConfig,
+) -> tuple[TokenRange, ...]:
+    """Build CP planning chunks aligned to independent prefix-tree boundaries.
+
+    Never cuts a chunk across two independent prefix trees and never splits a
+    sub-block independent tree (``length < max(block_size, cp_size)``) across CP
+    ranks, eliminating unnecessary remote KV stages, cross-rank BF16 LSE merges,
+    and cross-rank GDN layout exchanges on packed multi-datum batches.
+    """
+    valid_tokens = int(row_spec.valid_tokens)
+    if valid_tokens <= 0:
+        return tuple()
+
+    spans = _independent_attention_spans(row_spec)
+    if len(spans) <= 1:
+        chunk_ranges = _build_chunk_ranges(
+            valid_tokens=valid_tokens,
+            chunk_size=chunk_size,
+        )
+        if len(chunk_ranges) < cp_size and valid_tokens >= cp_size:
+            return tuple(
+                _balanced_subdivide_range(
+                    start=0,
+                    end=valid_tokens,
+                    parts=cp_size,
+                )
+            )
+        return chunk_ranges
+
+    sub_block_threshold = max(int(config.block_size), cp_size)
+    span_chunk_lists: list[list[TokenRange]] = []
+    for span in spans:
+        span_len = span.size()
+        if span_len <= chunk_size:
+            span_chunk_lists.append([span])
+        else:
+            span_chunk_lists.append(
+                [
+                    TokenRange(start=pos, end=min(pos + chunk_size, span.end))
+                    for pos in range(span.start, span.end, chunk_size)
+                ]
+            )
+
+    total_chunks = sum(len(chunks) for chunks in span_chunk_lists)
+    if total_chunks < cp_size:
+        splits = [len(chunks) for chunks in span_chunk_lists]
+        original_splits = list(splits)
+        while sum(splits) < cp_size:
+            best_idx = -1
+            best_key: tuple[float, int, int] | None = None
+            for idx, span in enumerate(spans):
+                span_len = span.size()
+                if span_len < sub_block_threshold or splits[idx] >= span_len:
+                    continue
+                key = (float(span_len) / float(splits[idx]), span_len, -idx)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            splits[best_idx] += 1
+        out_chunks: list[TokenRange] = []
+        for idx, span in enumerate(spans):
+            if splits[idx] > original_splits[idx]:
+                out_chunks.extend(
+                    _balanced_subdivide_range(
+                        start=span.start,
+                        end=span.end,
+                        parts=splits[idx],
+                    )
+                )
+            else:
+                out_chunks.extend(span_chunk_lists[idx])
+        return tuple(out_chunks)
+
+    chunk_budget_base = max(int(config.planner_chunk_budget_base), 0)
+    chunk_budget_per_cp_rank = max(int(config.planner_chunk_budget_per_cp_rank), 0)
+    chunk_budget = (
+        max(
+            int(cp_size),
+            chunk_budget_base + chunk_budget_per_cp_rank * max(int(cp_size), 1),
+        )
+        if (chunk_budget_base > 0 or chunk_budget_per_cp_rank > 0)
+        else 0
+    )
+    if chunk_budget > 0 and total_chunks > chunk_budget:
+        bin_target = min(
+            max(chunk_size, (valid_tokens + chunk_budget - 1) // chunk_budget),
+            max(1, (valid_tokens + max(cp_size, 1) - 1) // max(cp_size, 1)),
+        )
+        coalesced: list[TokenRange] = []
+        bin_start: int | None = None
+        bin_end = 0
+        for span, chunks in zip(spans, span_chunk_lists, strict=True):
+            if len(chunks) > 1:
+                if bin_start is not None:
+                    coalesced.append(TokenRange(start=bin_start, end=bin_end))
+                    bin_start = None
+                coalesced.extend(chunks)
+                continue
+            span_len = span.size()
+            if bin_start is None:
+                bin_start = span.start
+                bin_end = span.end
+            elif (bin_end - bin_start) + span_len <= bin_target:
+                bin_end = span.end
+            else:
+                coalesced.append(TokenRange(start=bin_start, end=bin_end))
+                bin_start = span.start
+                bin_end = span.end
+        if bin_start is not None:
+            coalesced.append(TokenRange(start=bin_start, end=bin_end))
+        return tuple(coalesced)
+
+    return tuple(chunk for chunks in span_chunk_lists for chunk in chunks)
 
 
 def _indexed_intersections(
@@ -891,7 +1093,8 @@ def _build_chunk_pair_program(
     chunk_count = len(chunk_ranges)
     if chunk_count == 0:
         return torch.zeros((0, 0), dtype=torch.int64), []
-    chunk_size = int(chunk_ranges[0].size())
+    chunk_starts = tuple(int(range_.start) for range_ in chunk_ranges)
+    chunk_ends = tuple(int(range_.end) for range_ in chunk_ranges)
     pair_rows = [[0 for _ in range(chunk_count)] for _ in range(chunk_count)]
     q_weights = [0.0 for _ in range(chunk_count)]
 
@@ -903,88 +1106,52 @@ def _build_chunk_pair_program(
         if q_end <= q_start or k_end <= k_start:
             continue
 
-        q_first = q_start // chunk_size
-        q_last = (q_end - 1) // chunk_size
-        k_first = k_start // chunk_size
-        k_last = (k_end - 1) // chunk_size
-
-        k_piece_lengths: list[int] = []
-        k_piece_prefix_lengths: list[int] = []
-        running_k_len = 0
-        for k_chunk_index in range(k_first, k_last + 1):
-            k_piece_start = (
-                k_start if k_chunk_index == k_first else k_chunk_index * chunk_size
-            )
-            k_piece_end = (
-                k_end if k_chunk_index == k_last else (k_chunk_index + 1) * chunk_size
-            )
-            k_piece_len = k_piece_end - k_piece_start
-            if k_piece_len <= 0:
-                continue
-            running_k_len += k_piece_len
-            k_piece_lengths.append(k_piece_len)
-            k_piece_prefix_lengths.append(running_k_len)
-        if not k_piece_lengths:
+        k_parts = _indexed_intersections(
+            slice_.k_range,
+            chunk_ranges,
+            candidate_starts=chunk_starts,
+            candidate_ends=chunk_ends,
+        )
+        if not k_parts:
+            continue
+        q_parts = _indexed_intersections(
+            slice_.q_range,
+            chunk_ranges,
+            candidate_starts=chunk_starts,
+            candidate_ends=chunk_ends,
+        )
+        if not q_parts:
             continue
 
         if slice_.mask_kind is AttnMaskKind.FULL:
-            total_k_len = running_k_len
-            for q_chunk_index in range(q_first, q_last + 1):
-                q_piece_start = (
-                    q_start if q_chunk_index == q_first else q_chunk_index * chunk_size
-                )
-                q_piece_end = (
-                    q_end
-                    if q_chunk_index == q_last
-                    else (q_chunk_index + 1) * chunk_size
-                )
-                q_piece_len = q_piece_end - q_piece_start
-                if q_piece_len <= 0:
-                    continue
+            total_k_len = sum(k_piece.size() for _, k_piece in k_parts)
+            for q_chunk_index, q_piece in q_parts:
+                q_piece_len = q_piece.size()
                 row = pair_rows[q_chunk_index]
-                for k_offset, k_piece_len in enumerate(k_piece_lengths):
-                    row[k_first + k_offset] += q_piece_len * k_piece_len
+                for k_chunk_index, k_piece in k_parts:
+                    row[k_chunk_index] += q_piece_len * k_piece.size()
                 q_weights[q_chunk_index] += float(q_piece_len * total_k_len)
             continue
 
-        for q_chunk_index in range(q_first, q_last + 1):
-            q_piece_start = (
-                q_start if q_chunk_index == q_first else q_chunk_index * chunk_size
-            )
-            q_piece_end = (
-                q_end if q_chunk_index == q_last else (q_chunk_index + 1) * chunk_size
-            )
-            q_piece_len = q_piece_end - q_piece_start
-            if q_piece_len <= 0:
-                continue
-
+        for q_chunk_index, q_piece in q_parts:
+            q_piece_len = q_piece.size()
             row = pair_rows[q_chunk_index]
             q_total = 0
-
-            full_k_last = min(k_last, q_chunk_index - 1)
-            if full_k_last >= k_first:
-                full_k_limit = full_k_last - k_first
-                for k_offset in range(full_k_limit + 1):
-                    row[k_first + k_offset] += q_piece_len * k_piece_lengths[k_offset]
-                q_total += q_piece_len * k_piece_prefix_lengths[full_k_limit]
-
-            if k_first <= q_chunk_index <= k_last:
-                k_piece_start = q_chunk_index * chunk_size
-                if q_chunk_index == k_first:
-                    k_piece_start = max(k_piece_start, k_start)
-                k_piece_end = (q_chunk_index + 1) * chunk_size
-                if q_chunk_index == k_last:
-                    k_piece_end = min(k_piece_end, k_end)
-                pair_count = _causal_piece_pair_count_from_bounds(
-                    q_start=q_piece_start,
-                    q_end=q_piece_end,
-                    k_start=k_piece_start,
-                    k_end=k_piece_end,
-                )
+            for k_chunk_index, k_piece in k_parts:
+                if k_piece.start >= q_piece.end:
+                    break
+                if k_piece.end <= q_piece.start:
+                    pair_count = q_piece_len * k_piece.size()
+                else:
+                    pair_count = _causal_piece_pair_count_from_bounds(
+                        q_start=int(q_piece.start),
+                        q_end=int(q_piece.end),
+                        k_start=int(k_piece.start),
+                        k_end=int(k_piece.end),
+                    )
                 if pair_count > 0:
-                    row[q_chunk_index] += pair_count
+                    row[k_chunk_index] += pair_count
                     q_total += pair_count
-
             if q_total > 0:
                 q_weights[q_chunk_index] += float(q_total)
     return torch.tensor(pair_rows, dtype=torch.int64), q_weights
@@ -1104,6 +1271,8 @@ def _contiguous_chunk_assignment(
         return tuple()
     if cp_size <= 1:
         return tuple(0 for _ in range(chunk_count))
+    if chunk_count <= cp_size:
+        return tuple(range(chunk_count))
     prefix = [0.0]
     for weight in q_weights:
         prefix.append(prefix[-1] + weight)
@@ -3698,15 +3867,12 @@ def _runtime_plan_assignment(
         cp_size=cp_size,
         config=config,
     )
-    chunk_ranges = _build_chunk_ranges(
-        valid_tokens=int(row_spec.valid_tokens),
+    chunk_ranges = _build_tree_aligned_chunk_ranges(
+        row_spec=row_spec,
         chunk_size=chunk_size,
+        cp_size=cp_size,
+        config=config,
     )
-    if len(chunk_ranges) < cp_size and int(row_spec.valid_tokens) >= cp_size:
-        chunk_ranges = _build_chunk_ranges(
-            valid_tokens=int(row_spec.valid_tokens),
-            chunk_size=max(1, int(row_spec.valid_tokens) // cp_size),
-        )
     pair_matrix, q_weights = _build_chunk_pair_program(
         row_spec,
         chunk_ranges=chunk_ranges,
