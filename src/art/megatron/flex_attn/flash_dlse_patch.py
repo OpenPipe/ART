@@ -22,6 +22,8 @@ _PATCH_APPLIED = False
 _TILE_PATCH_APPLIED = False
 _DQ_POSTPROCESS_PATCH_APPLIED = False
 _SM90_PACK_GQA_PATCH_APPLIED = False
+_SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = False
+_SM90_BLOCK_SPARSE_PDL_CACHE_NAME = "bwd_art_pdl_v1"
 _DETERMINISTIC_BWD_PATCH_APPLIED = False
 _FLASH_TRITON_BACKWARD_HEAD_DIMS = frozenset({64})
 _FLASH_BACKWARD_COMPATIBILITY_KEY = "bwd_ART_TRITON_BACKWARD_VERSION"
@@ -317,6 +319,83 @@ def _apply_flash_sm90_pack_gqa_patch() -> None:
     _SM90_PACK_GQA_PATCH_APPLIED = True
 
 
+def _upstream_block_sparse_bwd_has_pdl_wait(block_sparse_utils: Any) -> bool:
+    for fn_name in ("_load_q_do_block_sm90", "produce_block_sparse_q_loads_bwd_sm90"):
+        fn = getattr(block_sparse_utils, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            source = inspect.getsource(fn)
+        except (OSError, TypeError):
+            continue
+        if "griddepcontrol_wait" in source:
+            return True
+    return False
+
+
+def _apply_flash_sm90_block_sparse_pdl_patch() -> None:
+    """Insert missing SM90 PDL ``griddepcontrol_wait()`` in FA4 block-sparse backward.
+
+    ``FlashAttentionBackwardPreprocess`` enables Hopper Programmatic Dependent
+    Launch (PDL) and signals ``griddepcontrol_launch_dependents()`` before
+    writing ``LSE_log2``/``dPsum`` and zeroing ``dQaccum``. While dense
+    ``FlashAttentionBackwardSm90`` waits via ``griddepcontrol_wait()`` before
+    loading ``LSE_log2``/``dPsum``, the block-sparse producer path
+    (``_load_q_do_block_sm90``) omitted the wait, causing non-deterministic
+    gradient corruption and NaNs on Hopper SM90 block-sparse flex backward.
+
+    Because FA4's ``JITPersistentCache`` hashes only files under
+    ``flash_attn/cute/``, we also redirect ``_flash_attn_bwd.compile_cache`` to
+    a versioned cache namespace so stale pre-fix ``.o`` objects on disk cannot
+    bypass the fix.
+    """
+    global _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED
+    if _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED:
+        return
+
+    try:
+        import flash_attn.cute.block_sparse_utils as block_sparse_utils  # ty: ignore[unresolved-import]
+        import flash_attn.cute.interface as cute_interface  # ty: ignore[unresolved-import]
+    except ModuleNotFoundError:
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    block_sparse_utils_any = cast(Any, block_sparse_utils)
+    cute_interface_any = cast(Any, cute_interface)
+    if not hasattr(block_sparse_utils_any, "_load_q_do_block_sm90"):
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    if _upstream_block_sparse_bwd_has_pdl_wait(block_sparse_utils_any):
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    try:
+        from art.megatron.flex_attn._sm90_block_sparse_pdl import (
+            load_q_do_block_sm90_with_pdl_wait,
+        )
+    except ModuleNotFoundError:
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    block_sparse_utils_any._load_q_do_block_sm90 = load_q_do_block_sm90_with_pdl_wait
+
+    bwd_fn = getattr(cute_interface_any, "_flash_attn_bwd", None)
+    if bwd_fn is not None and hasattr(bwd_fn, "compile_cache"):
+        try:
+            import flash_attn.cute.cache_utils as cache_utils  # ty: ignore[unresolved-import]
+
+            bwd_fn.compile_cache = cast(Any, cache_utils).get_jit_cache(
+                _SM90_BLOCK_SPARSE_PDL_CACHE_NAME
+            )
+        except ModuleNotFoundError:
+            clear_fn = getattr(bwd_fn.compile_cache, "clear", None)
+            if callable(clear_fn):
+                clear_fn()
+
+    _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+
+
 def _patched_flash_backward_template_source(source: str) -> str:
     patched = source
     kernel_replacements = (
@@ -359,6 +438,7 @@ def apply_flash_flex_dlse_patch() -> None:
     _apply_flash_flex_block_sparse_tile_patch()
     _apply_flash_block_sparse_dq_postprocess_patch()
     _apply_flash_sm90_pack_gqa_patch()
+    _apply_flash_sm90_block_sparse_pdl_patch()
     if _PATCH_APPLIED:
         return
 
