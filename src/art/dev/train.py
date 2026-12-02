@@ -5,6 +5,8 @@ from typing_extensions import TypedDict
 from art.types import SFTMetricLoggingConfig
 
 if TYPE_CHECKING:
+    from wandb.sdk.artifacts.artifact import Artifact
+
     from art.megatron.routing_replay import MoeRoutingReplayBundle
 
 
@@ -47,3 +49,6 @@ class TrainSFTConfig(TypedDict, total=False):
     """Experimental SFT configuration options. Use at your own risk."""
 
     metric_logging: SFTMetricLoggingConfig
+    input_artifacts: "list[str | Artifact]"
+    """W&B artifacts the training data came from. Backends that log checkpoints \
+to W&B record them as inputs of the model's run."""

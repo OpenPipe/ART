@@ -333,3 +333,89 @@ async def test_serverless_train_forwards_kl_step_lag() -> None:
     assert seen["dev_config"]["kl_penalty_coef"] == 0.2
     assert seen["dev_config"]["kl_penalty_source"] == "sample"
     assert seen["dev_config"]["kl_penalty_step_lag"] == 3
+
+
+@pytest.mark.asyncio
+async def test_serverless_train_sft_records_input_artifacts() -> None:
+    backend = _make_backend()
+    model = TrainableModel(
+        run_name="serverless-sft-lineage",
+        name="serverless-sft-lineage",
+        project="pipeline-tests",
+        base_model="test-model",
+    )
+    model.id = "model-id"
+    model.entity = "entity"
+    model.run_id = "canonical-run-id"
+
+    backend._client.sft_training_jobs.create = AsyncMock(  # type: ignore[attr-defined]
+        return_value=SimpleNamespace(id="sft-training-job-id")
+    )
+
+    async def events_list(**_kwargs: Any):
+        yield SimpleNamespace(id="event-id", type="training_ended", data={})
+
+    setattr(backend._client.sft_training_jobs.events, "list", events_list)  # type: ignore[attr-defined]
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    class FakeArtifact:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def add_file(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def wait(self):
+            return self
+
+    source_artifact = FakeArtifact()
+    calls: list[tuple[str, Any]] = []
+
+    class FakeRun:
+        def use_artifact(self, artifact):
+            calls.append(("use_artifact", artifact))
+
+        def log_artifact(self, artifact):
+            calls.append(("log_artifact", artifact))
+            return artifact
+
+        def finish(self) -> None:
+            pass
+
+    trajectory = Trajectory(
+        messages_and_choices=[
+            {"role": "user", "content": "prompt"},
+            {"role": "assistant", "content": "answer"},
+        ],
+    )
+
+    with (
+        patch.object(model, "_get_wandb_run", return_value=None),
+        patch("art.serverless.backend.wandb_sdk.artifact", FakeArtifact),
+        patch("art.serverless.backend.wandb_sdk.init", return_value=FakeRun()) as init,
+        patch("art.serverless.backend.wandb_sdk.settings", lambda **kwargs: kwargs),
+        patch("art.serverless.backend.asyncio.sleep", no_sleep),
+    ):
+        async for _ in backend._train_sft(
+            model,
+            [trajectory],
+            TrainSFTConfig(learning_rate=[1e-4], batch_size=2),
+            {
+                "input_artifacts": [
+                    "wandb-artifact:///entity/pipeline-tests/sft-data:v3",
+                    "wandb-registry-datasets/sft-data:latest",
+                    source_artifact,  # type: ignore[list-item]
+                ],
+            },
+        ):
+            pass
+
+    assert init.call_args.kwargs["id"] == "canonical-run-id"
+    assert calls[:3] == [
+        ("use_artifact", "entity/pipeline-tests/sft-data:v3"),
+        ("use_artifact", "wandb-registry-datasets/sft-data:latest"),
+        ("use_artifact", source_artifact),
+    ]
+    assert calls[3][0] == "log_artifact"
