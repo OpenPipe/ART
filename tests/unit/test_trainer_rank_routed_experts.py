@@ -734,3 +734,136 @@ def test_validate_routes_compact_uint8_cpu_microbenchmark():
     # Conservative ceiling so CI stays non-flaky while catching regressions to
     # int64 widening + 40-layer Python strided loops.
     assert elapsed_s < 1.0
+
+
+@pytest.mark.parametrize("topk", [4, 8])
+def test_validate_routes_swar_u8_exhaustive_pairs_and_boundaries(topk: int):
+    bindings = [
+        (router(topk=topk, layers=2, num_moe_experts=256), layer) for layer in range(2)
+    ]
+    # Boundary expert IDs covering 0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff in unsorted order.
+    distinct_row = (
+        [0xFF, 0x00, 0x80, 0x7F, 0xFE, 0x01, 0x40, 0xBF]
+        if topk == 8
+        else [0xFF, 0x00, 0x80, 0x7F]
+    )
+    valid = torch.tensor(
+        [[distinct_row, list(reversed(distinct_row))]], dtype=torch.uint8
+    )
+    owned = validate_routes(valid, 1, 2, bindings)
+    assert owned.dtype == torch.uint8
+    assert torch.equal(owned, valid)
+
+    # Every distinct pair (i, j) with 0 <= i < j < topk must be caught as a duplicate.
+    for i in range(topk):
+        for j in range(i + 1, topk):
+            bad_row = list(distinct_row)
+            bad_row[j] = bad_row[i]
+            bad = torch.tensor([[distinct_row, bad_row]], dtype=torch.uint8)
+            with pytest.raises(ValueError, match="duplicate"):
+                validate_routes(bad, 1, 2, bindings)
+
+    # Non-contiguous dense-prefix layer slice (e.g. GLM-5.3) also uses SWAR cleanly.
+    dense_prefix_bindings = [
+        (router(topk=topk, layers=3, num_moe_experts=256), layer) for layer in (1, 2)
+    ]
+    dense_ok = torch.tensor(
+        [[[0] * topk, distinct_row, list(reversed(distinct_row))]], dtype=torch.uint8
+    )
+    assert torch.equal(validate_routes(dense_ok, 1, 3, dense_prefix_bindings), dense_ok)
+    dup_row = list(distinct_row)
+    dup_row[-1] = dup_row[0]
+    dense_bad = torch.tensor([[[0] * topk, distinct_row, dup_row]], dtype=torch.uint8)
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_routes(dense_bad, 1, 3, dense_prefix_bindings)
+
+
+def test_forward_micro_batches_shared_prefix_route_validation_parity(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rank, executed_routes = _make_routed_rank(monkeypatch, packed_budget=1000)
+    prompt_tokens = torch.arange(100, 180, dtype=torch.long)
+    prompt_routes = torch.tensor([[[7, 2], [5, 1]]] * 80, dtype=torch.uint8)
+    requests = [
+        ForwardInput(
+            input_tokens=torch.cat(
+                [
+                    prompt_tokens,
+                    torch.arange(1000 + i * 10, 1000 + i * 10 + 10, dtype=torch.long),
+                ]
+            ),
+            target_tokens=torch.arange(90, dtype=torch.long),
+            routed_experts=torch.cat(
+                [
+                    prompt_routes,
+                    torch.tensor([[[6, 3], [4, 0]]] * 10, dtype=torch.uint8),
+                ],
+                dim=0,
+            ),
+        )
+        for i in range(4)
+    ]
+    expected = [
+        req.routed_experts.clone() for req in requests if req.routed_experts is not None
+    ]
+    for _ in rank.forward_micro_batches(requests):
+        for req in requests:
+            assert req.routed_experts is not None
+            req.routed_experts.fill_(0)
+    assert "_route_prefix_cache" not in rank.__dict__
+    assert len(executed_routes) == 1
+    for req, exp in zip(requests, expected, strict=True):
+        assert torch.equal(executed_routes[0][id(req)], exp)
+
+    # A duplicate hidden inside the shared prompt region of a later rollout must still fail.
+    bad_prefix_routes = torch.cat(
+        [
+            prompt_routes.clone(),
+            torch.tensor([[[6, 3], [4, 0]]] * 10, dtype=torch.uint8),
+        ],
+        dim=0,
+    )
+    bad_prefix_routes[42, 1, 1] = bad_prefix_routes[42, 1, 0]
+    ok_req = ForwardInput(
+        input_tokens=torch.cat(
+            [prompt_tokens, torch.arange(2000, 2010, dtype=torch.long)]
+        ),
+        target_tokens=torch.arange(90, dtype=torch.long),
+        routed_experts=torch.cat(
+            [
+                prompt_routes.clone(),
+                torch.tensor([[[6, 3], [4, 0]]] * 10, dtype=torch.uint8),
+            ],
+            dim=0,
+        ),
+    )
+    bad_prefix_req = ForwardInput(
+        input_tokens=torch.cat(
+            [prompt_tokens, torch.arange(2010, 2020, dtype=torch.long)]
+        ),
+        target_tokens=torch.arange(90, dtype=torch.long),
+        routed_experts=bad_prefix_routes,
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        list(rank.forward_micro_batches([ok_req, bad_prefix_req]))
+    assert "_route_prefix_cache" not in rank.__dict__
+
+    # A duplicate in the unshared completion tail must also still fail.
+    bad_tail_routes = torch.cat(
+        [
+            prompt_routes.clone(),
+            torch.tensor([[[6, 3], [4, 0]]] * 10, dtype=torch.uint8),
+        ],
+        dim=0,
+    )
+    bad_tail_routes[85, 0, 1] = bad_tail_routes[85, 0, 0]
+    bad_tail_req = ForwardInput(
+        input_tokens=torch.cat(
+            [prompt_tokens, torch.arange(2020, 2030, dtype=torch.long)]
+        ),
+        target_tokens=torch.arange(90, dtype=torch.long),
+        routed_experts=bad_tail_routes,
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        list(rank.forward_micro_batches([ok_req, bad_tail_req]))
+    assert "_route_prefix_cache" not in rank.__dict__

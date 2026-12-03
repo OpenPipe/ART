@@ -1342,19 +1342,86 @@ def _infer_parallel_topology(model_chunks: ModelChunks) -> ParallelTopology:
     )
 
 
+def _hybridep_max_supported_capacity(
+    *,
+    group_size: int | None = None,
+    current_buffer: Any | None = None,
+) -> int | None:
+    from art.megatron.hybridep_capacity import (
+        hybridep_doca_max_tokens_per_rank,
+        hybridep_multinode_max_capacity,
+        resolve_env_combine_chunk_size,
+        resolve_env_ranks_per_node,
+        resolve_env_use_nixl,
+    )
+
+    use_nixl = resolve_env_use_nixl()
+    if use_nixl:
+        return None
+    combine_chunk = resolve_env_combine_chunk_size()
+    if current_buffer is not None:
+        buf_nodes = getattr(current_buffer, "num_of_nodes", None)
+        if buf_nodes is None:
+            buf_cfg = getattr(
+                getattr(current_buffer, "configurer", None), "buffer_config", None
+            )
+            buf_nodes = getattr(buf_cfg, "num_of_nodes", None)
+        if isinstance(buf_nodes, int) and buf_nodes > 0:
+            return (
+                hybridep_doca_max_tokens_per_rank(combine_chunk)
+                if buf_nodes > 1
+                else None
+            )
+    resolved_group_size = group_size
+    if (
+        resolved_group_size is None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        try:
+            ep_group = ps.get_expert_tensor_and_model_parallel_group()
+            if ep_group is not None:
+                resolved_group_size = int(ep_group.size())
+        except (AssertionError, RuntimeError):
+            resolved_group_size = None
+    if resolved_group_size is None or resolved_group_size <= 1:
+        return None
+    fallback_ranks = (
+        torch.cuda.device_count()
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0
+        else resolved_group_size
+    )
+    ranks_per_node = resolve_env_ranks_per_node(fallback_ranks)
+    return hybridep_multinode_max_capacity(
+        group_size=resolved_group_size,
+        ranks_per_node=ranks_per_node,
+        use_nixl=False,
+        combine_chunk_size=combine_chunk,
+    )
+
+
 def _hybridep_token_capacity(
     packed_sequence_length: int, context_parallel_size: int
 ) -> int:
     from art.megatron.context_parallel.types import ContextParallelConfig
-
-    # Reserve the normal near-balanced extent once; cost-aware CP plans can
-    # exceed it, so callers also provide their exact maximum planned extent.
-    planner_chunk = ContextParallelConfig().planner_chunk_size
-    mean_rank_load = (
-        math.ceil(packed_sequence_length / (planner_chunk * context_parallel_size))
-        * planner_chunk
+    from art.megatron.hybridep_capacity import (
+        bucket_hybridep_token_capacity,
+        raw_hybridep_token_capacity,
     )
-    return min(packed_sequence_length, 2 * mean_rank_load)
+
+    # Reserve the normal near-balanced extent quantized onto a coarse
+    # half-octave ladder so minor packed-length variations reuse the same
+    # HybridEP buffer and compiled nvcc kernel binaries.
+    planner_chunk = ContextParallelConfig().planner_chunk_size
+    raw = raw_hybridep_token_capacity(
+        packed_sequence_length,
+        context_parallel_size,
+        planner_chunk_size=planner_chunk,
+    )
+    return bucket_hybridep_token_capacity(
+        raw,
+        max_capacity=_hybridep_max_supported_capacity(),
+    )
 
 
 def _ensure_hybridep_capacity(
@@ -1369,11 +1436,19 @@ def _ensure_hybridep_capacity(
         return
     from megatron.core.transformer.moe import fused_a2a
 
-    token_capacity = max(
+    from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
+
+    current = fused_a2a._hybrid_ep_buffer
+    ep_group = ps.get_expert_tensor_and_model_parallel_group()
+    max_capacity = _hybridep_max_supported_capacity(
+        group_size=int(ep_group.size()),
+        current_buffer=current,
+    )
+    token_capacity = resolve_hybridep_token_capacity(
         _hybridep_token_capacity(packed_sequence_length, context_parallel_size),
         int(required_capacity),
+        max_capacity=max_capacity,
     )
-    current = fused_a2a._hybrid_ep_buffer
     if (
         current is not None
         and current.configurer.buffer_config.max_num_of_tokens_per_rank
@@ -1387,7 +1462,7 @@ def _ensure_hybridep_capacity(
         )
     fused_a2a.reset_hybrid_ep_buffer()
     fused_a2a.init_hybrid_ep_buffer(
-        group=ps.get_expert_tensor_and_model_parallel_group(),
+        group=ep_group,
         hidden_dim=int(runtime.provider.hidden_size),
         seq_len=token_capacity,
         num_local_experts=num_experts // expert_parallel_size,

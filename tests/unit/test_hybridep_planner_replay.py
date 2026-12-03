@@ -15,7 +15,7 @@ from art.trainer_rank import _memory, _planner_replay
 from art.trainer_rank import _planner_misses as reports
 
 
-@pytest.mark.parametrize("held", [None, 512, 9600])
+@pytest.mark.parametrize("held", [None, 512, 12288])
 @pytest.mark.parametrize("etp", [1, 2])
 def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     held, etp, monkeypatch, tmp_path
@@ -46,7 +46,8 @@ def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     )
     assert report["replay_complete"], report["incomplete_reasons"]
     facts = report["replay"]["memory_replay"]["estimates"][0]["runtime_facts"]
-    assert facts["hybridep"] == [9523, 4 * etp, 2048, 256 * etp, held or 0]
+    # 9523 rounds onto the coarse half-octave HybridEP bucket ladder -> 12288.
+    assert facts["hybridep"] == [12288, 4 * etp, 2048, 256 * etp, held or 0]
     result = reports.replay(report)
     assert result["aggregate"]["matches"]
     assert result["estimates"][0]["required_bytes"] == costs[0].required
@@ -57,24 +58,34 @@ def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     assert reports.replay(report) == result
     changed = deepcopy(report)
     changed_facts = changed["replay"]["memory_replay"]["estimates"][0]["runtime_facts"]
-    changed_facts["hybridep"][4] = 0 if held == 9600 else 9600
+    changed_facts["hybridep"][4] = 0 if held == 12288 else 12288
     assert not reports.replay(changed)["aggregate"]["matches"]
     assert not torch.cuda.is_initialized()
 
 
 def test_retained_059_growth_dimensions_and_capacity_boundary():
-    # Retained EP4/CP4: packed9523, max local4096, normal capacity5120.
-    # Dimensions are a source-derived CPU fixture, not recovered missing facts.
+    # Retained EP4/CP4: packed 9523 -> unbucketed normal capacity 5120 -> coarse
+    # half-octave bucket 6144; historical unbucketed 5120 replay still matches.
     from art.megatron.train import _hybridep_token_capacity
 
     capacity = max(_hybridep_token_capacity(9523, 4), 4096)
-    assert capacity == 5120
+    assert capacity == 6144
     dimensions = (capacity, 4, 2048, 256, 0)
-    assert _memory._hybridep_growth_from_dimensions(dimensions) == 111411200
+    expected_6144 = 6144 * 4 * (2 * 2048 + 5 * 256 + 4 * (2048 // 128))
+    assert _memory._hybridep_growth_from_dimensions(dimensions) == expected_6144
     assert (
-        _memory._hybridep_growth_from_dimensions((*dimensions[:4], 5119)) == 111411200
+        _memory._hybridep_growth_from_dimensions((*dimensions[:4], 6143))
+        == expected_6144
     )
-    assert _memory._hybridep_growth_from_dimensions((*dimensions[:4], 5120)) == 0
+    assert _memory._hybridep_growth_from_dimensions((*dimensions[:4], 6144)) == 0
+    # Historical pre-bucketing replay dimensions (5120) remain exact.
+    legacy_dimensions = (5120, 4, 2048, 256, 0)
+    assert _memory._hybridep_growth_from_dimensions(legacy_dimensions) == 111411200
+    assert (
+        _memory._hybridep_growth_from_dimensions((*legacy_dimensions[:4], 5119))
+        == 111411200
+    )
+    assert _memory._hybridep_growth_from_dimensions((*legacy_dimensions[:4], 5120)) == 0
 
 
 @pytest.mark.parametrize(

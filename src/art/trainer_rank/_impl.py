@@ -5013,16 +5013,43 @@ class TrainerRank:
                 )
         routes = request.routed_experts
         if routes is not None:
-            from art.megatron.routed_experts import router_bindings, validate_routes
+            from art.megatron.routed_experts import (
+                route_prefix_cache_lookup,
+                router_bindings,
+                validate_routes,
+            )
 
             if not hasattr(self, "_routing_bindings"):
                 self._routing_bindings = router_bindings(self.runtime.model)
+            prefix_cache = getattr(self, "_route_prefix_cache", None)
+            prefix_key = None
+            toks_np = None
+            ref_prefix = None
+            if prefix_cache is not None:
+                prefix_key, toks_np, ref_prefix = route_prefix_cache_lookup(
+                    prefix_cache,
+                    input_ids=input_ids,
+                    routes=routes,
+                    bindings_id=id(self._routing_bindings),
+                )
+            validate_kwargs = (
+                {"reference_prefix": ref_prefix} if ref_prefix is not None else {}
+            )
             routes = validate_routes(
                 routes,
                 int(input_ids.numel()),
                 self.runtime.provider.num_layers,
                 self._routing_bindings,
+                **validate_kwargs,
             )
+            if (
+                prefix_cache is not None
+                and prefix_key is not None
+                and toks_np is not None
+            ):
+                existing = prefix_cache.get(prefix_key)
+                if existing is None or len(toks_np) > len(existing[0]):
+                    prefix_cache[prefix_key] = (toks_np, routes)
         images = (
             validate_sequence_images(request.images, int(input_ids.numel()))
             if request.images
@@ -6157,8 +6184,10 @@ class TrainerRank:
             return None
         from megatron.core.transformer.moe import fused_a2a
 
+        from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
         from art.megatron.train import (
             _ensure_hybridep_capacity,
+            _hybridep_max_supported_capacity,
             _hybridep_token_capacity,
         )
 
@@ -6171,19 +6200,21 @@ class TrainerRank:
         )
         current = fused_a2a._hybrid_ep_buffer
         live = self._has_live_hybridep_graphs()
+        max_rows = max(rows)
         # The buffer must hold the busiest rank's planned rows: cost-aware CP
         # plans (few long histories, shared prefixes) can put more than the
         # near-balanced extent on one rank, and every rank sizes the buffer
         # identically because the planned counts are the same on all ranks.
-        required_capacity = max(
+        resolved_capacity = resolve_hybridep_token_capacity(
             _hybridep_token_capacity(sequence_length, int(topology.cp)),
-            max(rows),
+            max_rows,
+            max_capacity=_hybridep_max_supported_capacity(current_buffer=current),
         )
         if live and (
             current is None
             or id(current) != getattr(self, "_hybridep_buffer_id", None)
             or int(current.configurer.buffer_config.max_num_of_tokens_per_rank)
-            < required_capacity
+            < resolved_capacity
         ):
             raise TrainerRankSlotStateError(
                 "Cannot grow or replace the HybridEP buffer while an earlier "
@@ -6194,7 +6225,7 @@ class TrainerRank:
             self.runtime,
             packed_sequence_length=sequence_length,
             context_parallel_size=int(topology.cp),
-            required_capacity=required_capacity,
+            required_capacity=max_rows,
         )
         current = fused_a2a._hybrid_ep_buffer
         if current is None:
