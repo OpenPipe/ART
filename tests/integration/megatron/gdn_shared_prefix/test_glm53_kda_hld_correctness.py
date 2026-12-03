@@ -36,7 +36,11 @@ from art.megatron.prefix_tree import parse_prefix_tree  # noqa: E402
 
 from .distributed_grad import all_reduce_parameter_grads_coalesced  # noqa: E402
 from .distributed_init import file_init_method  # noqa: E402
-from .metrics import mean_abs_pct  # noqa: E402
+from .metrics import (  # noqa: E402
+    REAL_GDN_GRAD_MEAN_ABS_PCT_THRESHOLD,
+    REAL_GDN_OUTPUT_MEAN_ABS_PCT_THRESHOLD,
+    mean_abs_pct,
+)
 
 
 def _skip_without_gpus(required: int) -> None:
@@ -49,6 +53,8 @@ def _comb_groups_and_parents(
     root_len: int,
     step_len: int,
     leaf_len: int,
+    *,
+    terminal_extras: tuple[int, int] = (0, 17),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     groups: list[int] = []
     parents: list[int] = []
@@ -68,7 +74,7 @@ def _comb_groups_and_parents(
         groups.extend([next_spine] * step_len)
         parents.extend([spine_gid] * step_len)
         spine_gid = next_spine
-    for extra in (0, 17):
+    for extra in terminal_extras:
         leaf_gid = next_gid
         next_gid += 1
         groups.extend([leaf_gid] * (leaf_len + extra))
@@ -202,8 +208,8 @@ def _assert_kda_parity(
     ref_x_grad: torch.Tensor,
     actual_param_grads: dict[str, torch.Tensor],
     ref_param_grads: dict[str, torch.Tensor],
-    out_tol_pct: float = 1.5,
-    grad_tol_pct: float = 3.0,
+    out_tol_pct: float = REAL_GDN_OUTPUT_MEAN_ABS_PCT_THRESHOLD,
+    grad_tol_pct: float = REAL_GDN_GRAD_MEAN_ABS_PCT_THRESHOLD,
 ) -> None:
     out_pct = mean_abs_pct(ref_out.float(), actual_out.float())
     x_grad_pct = mean_abs_pct(ref_x_grad.float(), actual_x_grad.float())
@@ -252,8 +258,8 @@ def _single_rank_kda_parity_worker(
         )
         device = torch.device("cuda", rank)
         cases = (
-            ("aligned_d16_k128", 16, 128, 128, 64, 128, 4, 128),
-            ("unaligned_d8_k64", 8, 73, 53, 41, 128, 4, 64),
+            ("aligned_d16_k128", 16, 128, 128, 64, 256, 8, 128),
+            ("unaligned_d8_k128", 8, 73, 53, 41, 256, 8, 128),
         )
         for idx, (
             name,
@@ -370,18 +376,24 @@ def _cp2_kda_hld_worker(
         )
         device = torch.device("cuda", rank)
         hidden_size, num_heads, head_dim = 256, 8, 128
-        # D=16 comb with 64-token aligned spine (4096 spine tokens + 16 leaves)
+        # D=16 comb with 64-token aligned 8K spine so CP=2 chains the spine and
+        # triggers both interior and exact rank-boundary (`final_snapshot_slot_by_seq`) snapshots.
         group_ids, parent_ids = _comb_groups_and_parents(
-            depth=16, root_len=256, step_len=256, leaf_len=128
+            depth=16,
+            root_len=512,
+            step_len=512,
+            leaf_len=512,
+            terminal_extras=(0, 0),
         )
         spec = parse_gdn_prefix_tree_segments(group_ids, parent_ids)
         seq_len = int(group_ids.shape[1])
         layout = _uniform_attention_layout(seq_len, cp_size)
+        # Use GLM-5.3's production KDA planner shape so CP=2 chains the spine.
         planner_cfg = GdnPlannerConfig.from_model_shape(
-            hidden_size=hidden_size,
+            hidden_size=4096,
             tensor_model_parallel_size=1,
-            linear_num_key_heads=num_heads,
-            linear_num_value_heads=num_heads,
+            linear_num_key_heads=64,
+            linear_num_value_heads=64,
             linear_key_head_dim=head_dim,
             linear_value_head_dim=head_dim,
         )
@@ -397,6 +409,13 @@ def _cp2_kda_hld_worker(
         plan = materialize_gdn_rank_execution_plan(
             spec, dec, device=device, cp_rank=rank, planner_config=planner_cfg
         )
+        chain_bucket = plan.tree_chain_buckets_by_depth[0][0]
+        assert chain_bucket.snapshot_plan is not None
+        assert chain_bucket.snapshot_plan.active_on_any_rank
+        if rank == 0:
+            assert chain_bucket.snapshot_plan.final_snapshot_slot_by_seq is not None, (
+                "rank 0 should exercise exact rank-boundary snapshot slot"
+            )
 
         layer = _make_kda_layer(
             hidden_size=hidden_size,
@@ -496,7 +515,7 @@ def _kda_hld_speedup_worker(
             expert_model_parallel_size=1,
         )
         device = torch.device("cuda", rank)
-        hidden_size, num_heads, head_dim = 512, 16, 128
+        hidden_size, num_heads, head_dim = 256, 8, 128
         # D=32 comb (~16K physical tokens): HLD collapses 32 serial epochs -> 2 epochs
         group_ids, parent_ids = _comb_groups_and_parents(
             depth=32, root_len=256, step_len=256, leaf_len=256
