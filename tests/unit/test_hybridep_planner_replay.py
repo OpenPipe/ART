@@ -188,3 +188,52 @@ def test_cp_report_replays_runtime_shape_and_layers(
     with pytest.raises(ValueError, match="CP runtime shape/layers not recorded"):
         reports.replay(report)
     assert not torch.cuda.is_initialized()
+
+
+def test_ensure_hybridep_capacity_passes_num_tokens_for_mcore_020(monkeypatch) -> None:
+    """Megatron-Core 0.20.1 / Bridge 0.7.1 expects `num_tokens=` (not `seq_len=`)."""
+    import inspect
+
+    from megatron.core import parallel_state as ps
+    from megatron.core.transformer.moe import fused_a2a
+
+    from art.megatron import train as megatron_train
+
+    sig = inspect.signature(fused_a2a.init_hybrid_ep_buffer)
+    assert "num_tokens" in sig.parameters
+    assert "seq_len" not in sig.parameters
+
+    calls: list[dict[str, object]] = []
+    resets: list[bool] = []
+    monkeypatch.setattr(fused_a2a, "_hybrid_ep_buffer", None)
+    monkeypatch.setattr(
+        fused_a2a, "reset_hybrid_ep_buffer", lambda: resets.append(True)
+    )
+    monkeypatch.setattr(
+        fused_a2a, "init_hybrid_ep_buffer", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(
+        ps, "get_expert_tensor_and_model_parallel_group", lambda: "ep-group"
+    )
+
+    runtime = SimpleNamespace(
+        provider=SimpleNamespace(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            expert_model_parallel_size=4,
+            hidden_size=2048,
+            num_moe_experts=256,
+            moe_hybridep_num_sms=16,
+        )
+    )
+    megatron_train._ensure_hybridep_capacity(
+        runtime,
+        packed_sequence_length=77676,
+        context_parallel_size=4,
+    )
+    assert resets == [True]
+    assert len(calls) == 1
+    assert calls[0]["num_tokens"] == 49152
+    assert "seq_len" not in calls[0]
+    assert calls[0]["num_local_experts"] == 64
+    assert calls[0]["group"] == "ep-group"

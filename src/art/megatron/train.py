@@ -1464,7 +1464,7 @@ def _ensure_hybridep_capacity(
     fused_a2a.init_hybrid_ep_buffer(
         group=ep_group,
         hidden_dim=int(runtime.provider.hidden_size),
-        seq_len=token_capacity,
+        num_tokens=token_capacity,
         num_local_experts=num_experts // expert_parallel_size,
         num_sms_dispatch_api=int(runtime.provider.moe_hybridep_num_sms),
         num_sms_combine_api=int(runtime.provider.moe_hybridep_num_sms),

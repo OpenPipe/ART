@@ -534,6 +534,17 @@ class FrozenFp8GroupedLinear(torch.nn.Module):
         return None
 
 
+def _expert_tp_group(tp_group: Any | None, pg_collection: Any | None) -> Any | None:
+    """Resolve the expert-TP group the way TE grouped linears do (`pg_collection.expt_tp`).
+
+    `TEGroupedMLP` builds its fc1/fc2 with `pg_collection=` (never `tp_group=`), so
+    ignoring it would silently build unsharded experts under expert tensor parallelism.
+    """
+    if tp_group is not None or pg_collection is None:
+        return tp_group
+    return pg_collection.expt_tp
+
+
 class FrozenFp8ColumnParallelGroupedLinear(FrozenFp8GroupedLinear):
     """Column-parallel (`fc1`) frozen FP8 grouped linear matching TE constructor signature."""
 
@@ -546,8 +557,10 @@ class FrozenFp8ColumnParallelGroupedLinear(FrozenFp8GroupedLinear):
         config: TransformerConfig,
         tp_group: Any | None = None,
         is_expert: bool = True,
+        pg_collection: Any | None = None,
         **_: Any,
     ) -> None:
+        tp_group = _expert_tp_group(tp_group, pg_collection)
         etp_size = get_pg_size(tp_group) if tp_group is not None else 1
         if output_size % etp_size != 0:
             raise ValueError(
@@ -577,8 +590,10 @@ class FrozenFp8RowParallelGroupedLinear(FrozenFp8GroupedLinear):
         config: TransformerConfig,
         tp_group: Any | None = None,
         is_expert: bool = True,
+        pg_collection: Any | None = None,
         **_: Any,
     ) -> None:
+        tp_group = _expert_tp_group(tp_group, pg_collection)
         etp_size = get_pg_size(tp_group) if tp_group is not None else 1
         if input_size % etp_size != 0:
             raise ValueError(
@@ -605,6 +620,7 @@ class FrozenFp8TEGroupedMLP(TEGroupedMLP):
         config: TransformerConfig,
         submodules: Any,
         pg_collection: Any | None = None,
+        name: str | None = None,
     ) -> None:
         fp8_submodules = copy(submodules)
         fp8_submodules.linear_fc1 = FrozenFp8ColumnParallelGroupedLinear
@@ -614,6 +630,7 @@ class FrozenFp8TEGroupedMLP(TEGroupedMLP):
             config,
             fp8_submodules,
             pg_collection=pg_collection,
+            name=name,
         )
 
 

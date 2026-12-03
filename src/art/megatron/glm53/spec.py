@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ from megatron.core.extensions.transformer_engine_spec_provider import TESpecProv
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_latent_attention import MLASelfAttentionSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -225,6 +227,71 @@ def build_glm53_context_parallel_profile(
     )
 
 
+def _builder_target(builder: Any) -> Any:
+    """Return the class an mcore MLP/experts builder instantiates.
+
+    mcore 0.20.1 builders are `functools.partial` objects, e.g.
+    `partial(MLP.as_mlp_submodule, submodules=...)` for dense MLPs (the target is the
+    classmethod's owner class) and `partial(MoELayer, submodules=...)` for MoE layers.
+    Legacy `ModuleSpec` builders and bare classes are still accepted.
+    """
+    if isinstance(builder, ModuleSpec):
+        return builder.module
+    if isinstance(builder, partial):
+        target = builder.func
+        owner = getattr(target, "__self__", None)
+        return owner if isinstance(owner, type) else target
+    return builder
+
+
+def _builds_subclass_of(builder: Any, base: type) -> bool:
+    target = _builder_target(builder)
+    return isinstance(target, type) and issubclass(target, base)
+
+
+def _builder_submodules(builder: Any) -> Any:
+    if isinstance(builder, ModuleSpec):
+        return builder.submodules
+    if isinstance(builder, partial) and "submodules" in builder.keywords:
+        return builder.keywords["submodules"]
+    raise TypeError(
+        f"GLM-5.3 MLP builder {builder!r} exposes no submodules: expected a "
+        "ModuleSpec or a functools.partial with a `submodules=` keyword."
+    )
+
+
+def _replace_builder_submodules(builder: Any, **changes: Any) -> Any:
+    """Copy an MLP builder with `dataclasses.replace(submodules, **changes)`.
+
+    Builders are rebuilt rather than mutated so a submodules dataclass shared across
+    layers by the upstream spec is never edited in place.
+    """
+    submodules = replace(_builder_submodules(builder), **changes)
+    if isinstance(builder, ModuleSpec):
+        rebuilt = copy(builder)
+        rebuilt.submodules = submodules
+        return rebuilt
+    keywords = {**builder.keywords, "submodules": submodules}
+    return partial(builder.func, *builder.args, **keywords)
+
+
+def _frozen_fp8_experts_builder(experts: Any, *, layer: int) -> Any:
+    """Retarget a `TEGroupedMLP` experts builder at `FrozenFp8TEGroupedMLP`."""
+    if not _builds_subclass_of(experts, TEGroupedMLP):
+        raise ValueError(
+            f"GLM-5.3 FP8 frozen experts require TEGroupedMLP experts at layer {layer}, "
+            f"got {_builder_target(experts)!r}. Enable moe_grouped_gemm with Transformer "
+            "Engine, or disable glm53_fp8_experts."
+        )
+    if isinstance(experts, ModuleSpec):
+        rebuilt = copy(experts)
+        rebuilt.module = FrozenFp8TEGroupedMLP
+        return rebuilt
+    if isinstance(experts, partial):
+        return partial(FrozenFp8TEGroupedMLP, *experts.args, **experts.keywords)
+    return FrozenFp8TEGroupedMLP
+
+
 def get_glm53_decoder_block_spec(config: Any, vp_stage: int | None = None) -> Any:
     """Build hybrid 3:1 KDA + NoPE-DSA-MLA + mHC + Dense/MoE GLM-5.3 decoder block spec."""
     layer_types = _layer_types_for_config(config)
@@ -299,26 +366,26 @@ def get_glm53_decoder_block_spec(config: Any, vp_stage: int | None = None) -> An
             )
 
         mlp_spec = submodules.mlp
-        if isinstance(mlp_spec, ModuleSpec) and mlp_spec.module == MLP:
+        if _builds_subclass_of(mlp_spec, MLP):
             # Unfuse pre_mlp_layernorm on dense layers (0..2) so mHC runs before
-            # pre_mlp_layernorm uniformly across both dense and MoE layers.
-            mlp_spec.submodules.linear_fc1 = dense_col_cls
-        elif (
-            use_fp8_experts
-            and isinstance(mlp_spec, ModuleSpec)
-            and mlp_spec.module == MoELayer
-        ):
-            experts_spec = mlp_spec.submodules.experts
-            if isinstance(experts_spec, ModuleSpec):
-                experts_spec.module = FrozenFp8TEGroupedMLP
-            elif isinstance(experts_spec, partial):
-                mlp_spec.submodules.experts = partial(
-                    FrozenFp8TEGroupedMLP,
-                    *experts_spec.args,
-                    **experts_spec.keywords,
+            # pre_mlp_layernorm uniformly across both dense and MoE layers. Keeping
+            # the fused TELayerNormColumnParallelLinear would norm twice and leave
+            # an unmapped `linear_fc1.layer_norm_weight`.
+            submodules.mlp = _replace_builder_submodules(
+                mlp_spec, linear_fc1=dense_col_cls
+            )
+        elif _builds_subclass_of(mlp_spec, MoELayer):
+            if use_fp8_experts:
+                experts = _builder_submodules(mlp_spec).experts
+                submodules.mlp = _replace_builder_submodules(
+                    mlp_spec,
+                    experts=_frozen_fp8_experts_builder(experts, layer=global_idx),
                 )
-            else:
-                mlp_spec.submodules.experts = FrozenFp8TEGroupedMLP
+        else:
+            raise ValueError(
+                f"Unrecognized GLM-5.3 MLP builder at layer {global_idx}: "
+                f"{_builder_target(mlp_spec)!r} is neither a dense MLP nor a MoELayer."
+            )
 
     return block_spec
 

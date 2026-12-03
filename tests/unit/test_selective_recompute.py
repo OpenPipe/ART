@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from art.megatron.selective_recompute import (
@@ -226,6 +228,7 @@ def test_checkpoint_tensor_only_call_preserves_non_tensor_args(
     class _SentinelState:
         scale = 2.5
 
+    torch.manual_seed(0)  # `(x * 2.5 + 1) - 0.5` vs `x * 2.5 + 0.5` rounds near zero
     x = torch.randn(4, 8, requires_grad=True)
     rpe = (torch.ones(4, 8), torch.full((4, 8), 0.5))
     state = _SentinelState()
@@ -241,7 +244,7 @@ def test_checkpoint_tensor_only_call_preserves_non_tensor_args(
     )
     assert bias is None
     expected = x * 2.5 + 0.5
-    assert torch.allclose(out, expected)
+    assert torch.allclose(out, expected, atol=1e-6)
     out.sum().backward()
     assert x.grad is not None
     assert torch.allclose(x.grad, torch.full_like(x, 2.5))
@@ -294,3 +297,349 @@ def test_install_selective_recompute_requires_full_recompute_granularity(
     provider = types.SimpleNamespace(art_selective_recompute_policy="skip_full_attn")
     with pytest.raises(ValueError, match="requires recompute_granularity='full'"):
         selective_recompute.install_selective_recompute([chunk], provider)
+
+
+# ---------------------------------------------------------------------------
+# megatron-core 0.20.1: module-level `transformer_block.checkpointed_forward`
+# ---------------------------------------------------------------------------
+
+
+def _fake_mcore_recompute_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Torch-only stand-ins for the mcore modules the selective dispatch imports."""
+    import sys
+    import types
+
+    from torch import nn
+
+    def module(name: str, **attrs: Any) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("not expected in this test")
+
+    class TransformerBlock(nn.Module):
+        pass
+
+    tensor_parallel = module(
+        "megatron.core.tensor_parallel",
+        checkpoint=unavailable,
+        random=types.SimpleNamespace(get_cuda_rng_tracker=lambda: None),
+    )
+    recompute = module("megatron.core.recompute", te_checkpoint=None)
+    transformer_block = module(
+        "megatron.core.transformer.transformer_block",
+        TransformerBlock=TransformerBlock,
+        checkpointed_forward=unavailable,
+    )
+    module("megatron.core.transformer", transformer_block=transformer_block)
+    module(
+        "megatron.core",
+        tensor_parallel=tensor_parallel,
+        recompute=recompute,
+    )
+    module("megatron")
+    module("megatron.core.fp8_utils", get_fp8_context=unavailable)
+    module("megatron.core.fp4_utils", get_fp4_context=unavailable)
+    module(
+        "megatron.core.tensor_observation",
+        observe_layer_residuals=lambda layer, residual, output: None,
+    )
+    return {
+        "tensor_parallel": tensor_parallel,
+        "recompute": recompute,
+        "transformer_block": transformer_block,
+    }
+
+
+def _assert_selective_checkpointed_forward_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tensor_parallel: Any,
+    recompute: Any,
+    transformer_block: Any,
+) -> None:
+    import contextvars
+    from types import SimpleNamespace
+
+    import torch
+    from torch import nn
+
+    from art.megatron import selective_recompute
+
+    upstream_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def upstream(block: Any, *args: Any, **kwargs: Any) -> Any:
+        upstream_calls.append((block, kwargs))
+        return kwargs["hidden_states"]
+
+    monkeypatch.setattr(transformer_block, "checkpointed_forward", upstream)
+    in_checkpoint = contextvars.ContextVar("in_checkpoint", default=False)
+    checkpoint_calls: list[int] = []
+
+    def fake_checkpoint(fn: Any, distribute: bool, *args: Any) -> Any:
+        assert distribute is False
+        checkpoint_calls.append(len(args))
+        token = in_checkpoint.set(True)
+        try:
+            return fn(*args)
+        finally:
+            in_checkpoint.reset(token)
+
+    monkeypatch.setattr(tensor_parallel, "checkpoint", fake_checkpoint)
+
+    class _Layer(nn.Module):
+        def __init__(self, index: int, *, hash_layer: bool) -> None:
+            super().__init__()
+            self.layer_number = index + 1
+            self.mlp = SimpleNamespace(router=SimpleNamespace(is_hash_layer=hash_layer))
+            self.calls: list[tuple[bool, dict[str, Any]]] = []
+
+        def forward(self, **kwargs: Any) -> tuple[torch.Tensor, Any]:
+            self.calls.append((in_checkpoint.get(), kwargs))
+            return kwargs["hidden_states"] * 2 + self.layer_number, kwargs["context"]
+
+    def decoder(num_layers: int) -> Any:
+        block = transformer_block.TransformerBlock.__new__(
+            transformer_block.TransformerBlock
+        )
+        nn.Module.__init__(block)
+        block.config = SimpleNamespace(
+            fp8=None, fp4=None, distribute_saved_activations=False
+        )
+        block.pg_collection = SimpleNamespace(tp="tp-group")
+        block.num_layers_per_pipeline_rank = num_layers
+        block.layers = nn.ModuleList(
+            _Layer(i, hash_layer=i == 0) for i in range(num_layers)
+        )
+        return block
+
+    # GDN, full attention, GDN: `skip_full_attn` keeps only the attention layer eager.
+    plan = selective_recompute.build_selective_recompute_plan(
+        "skip_full_attn", layer_is_gdn=[True, False, True]
+    )
+    assert plan is not None
+    assert [spec.mode for spec in plan.layer_specs] == ["full", "none", "full"]
+    block = decoder(3)
+    selective_recompute._install_decoder_selective_checkpointed_forward(block, plan)
+    dispatch = transformer_block.checkpointed_forward
+    assert getattr(dispatch, "__wrapped__", None) is upstream
+    assert "_checkpointed_forward" not in vars(block)
+    selective_recompute._install_decoder_selective_checkpointed_forward(block, plan)
+    assert transformer_block.checkpointed_forward is dispatch  # no double wrap
+
+    x = torch.ones(2, 1, 4)
+    rope = (torch.zeros(1), torch.ones(1))  # dual RoPE (local, global)
+    packed = object()
+    input_ids = torch.arange(2).view(1, 2)
+    call_kwargs: dict[str, Any] = {
+        "hidden_states": x,
+        "attention_mask": None,
+        "context": None,
+        "context_mask": None,
+        "rotary_pos_emb": rope,
+        "attention_bias": None,
+        "packed_seq_params": packed,
+        "use_inner_quantization_context": False,
+        "padding_mask": None,
+        "extract_layer_indices": {1},
+        "layer_offset": 0,
+    }
+    out, intermediates = transformer_block.checkpointed_forward(
+        block,
+        **call_kwargs,
+        cp_layout_state=None,
+        packed_sequence_cp_metadata=None,
+        input_ids=input_ids,
+    )
+    assert torch.equal(intermediates[0], (x * 2 + 1) * 2 + 2)
+    assert torch.equal(out, intermediates[0] * 2 + 3)
+    # The plan decides per layer: layers 0 and 2 checkpointed, layer 1 eager.
+    assert [layer.calls[0][0] for layer in block.layers] == [True, False, True]
+    assert checkpoint_calls == [8, 8]
+    for layer in block.layers:
+        ((_, kwargs),) = layer.calls
+        assert kwargs["rotary_pos_emb"] == rope
+        assert kwargs["packed_seq_params"] is packed
+        assert kwargs["inference_context"] is None
+        # Upstream hands token ids only to hash-routed MoE layers.
+        assert ("input_ids" in kwargs) is (layer.layer_number == 1)
+    assert not upstream_calls
+
+    # Decoders without a plan (or other models) keep the upstream path.
+    other = decoder(2)
+    transformer_block.checkpointed_forward(other, **call_kwargs)
+    assert upstream_calls == [(other, call_kwargs)]
+
+    # FP8 full layers use megatron.core.recompute.te_checkpoint, resolved at call time.
+    block.config.fp8 = "hybrid"
+    monkeypatch.setattr(recompute, "te_checkpoint", None)
+    with pytest.raises(RuntimeError, match="requires Transformer Engine"):
+        transformer_block.checkpointed_forward(block, **call_kwargs)
+    te_calls: list[tuple[Any, ...]] = []
+
+    def te_checkpoint(fn: Any, distribute: bool, rng: Any, tp: Any, *args: Any) -> Any:
+        te_calls.append((distribute, tp))
+        return fn(*args)
+
+    monkeypatch.setattr(recompute, "te_checkpoint", te_checkpoint)
+    transformer_block.checkpointed_forward(block, **call_kwargs)
+    assert te_calls == [(False, "tp-group"), (False, "tp-group")]
+
+    # A plan that does not match the decoder fails loudly.
+    block.num_layers_per_pipeline_rank = 2
+    with pytest.raises(RuntimeError, match="plan does not match the decoder"):
+        transformer_block.checkpointed_forward(block, **call_kwargs)
+
+
+def test_selective_dispatch_hooks_module_level_checkpointed_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    modules = _fake_mcore_recompute_modules(monkeypatch)
+    _assert_selective_checkpointed_forward_dispatch(monkeypatch, **modules)
+
+
+def test_selective_dispatch_matches_megatron_core_checkpointed_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    recompute = pytest.importorskip("megatron.core.recompute")
+    import inspect
+
+    from megatron.core import tensor_parallel
+    from megatron.core.transformer import transformer_block
+
+    from art.megatron import selective_recompute
+
+    # megatron-core 0.20.1 removed the per-instance hook ART used to patch.
+    assert not hasattr(transformer_block.TransformerBlock, "_checkpointed_forward")
+    upstream = transformer_block.checkpointed_forward
+    while hasattr(upstream, "__wrapped__"):
+        upstream = upstream.__wrapped__
+    assert upstream is recompute.checkpointed_forward
+
+    # The per-layer twin keeps upstream's exact parameters, kinds and defaults.
+    def params(fn: Any) -> list[tuple[str, Any, Any]]:
+        return [
+            (name, param.kind, param.default)
+            for name, param in inspect.signature(fn).parameters.items()
+        ]
+
+    assert params(selective_recompute._selective_checkpointed_forward) == params(
+        upstream
+    )
+    _assert_selective_checkpointed_forward_dispatch(
+        monkeypatch,
+        tensor_parallel=tensor_parallel,
+        recompute=recompute,
+        transformer_block=transformer_block,
+    )
+
+
+def test_install_selective_recompute_rejects_active_glm53_mhc_offload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selective recompute replaces the checkpointed forward wholesale; combined with
+    GLM-5.3 mHC offload it must raise instead of silently dropping the offload scope."""
+    pytest.importorskip("torch")
+    import sys
+    import types
+
+    from art.megatron import selective_recompute
+    from art.megatron.glm53.offload import Glm53MhcOffloadController
+
+    class _FakeGDN:
+        pass
+
+    class _FakeBlock:
+        def __init__(self) -> None:
+            self._art_glm53_mhc_offload_controller: Any = None
+            self.config = types.SimpleNamespace(recompute_granularity="full")
+            self.layers = [
+                types.SimpleNamespace(self_attention=_FakeGDN()),
+                types.SimpleNamespace(self_attention=object()),
+            ]
+
+    for name, mod in (
+        ("megatron", types.ModuleType("megatron")),
+        ("megatron.core", types.ModuleType("megatron.core")),
+        ("megatron.core.ssm", types.ModuleType("megatron.core.ssm")),
+        (
+            "megatron.core.ssm.gated_delta_net",
+            types.SimpleNamespace(GatedDeltaNet=_FakeGDN),
+        ),
+        ("megatron.core.transformer", types.ModuleType("megatron.core.transformer")),
+        (
+            "megatron.core.transformer.transformer_block",
+            types.SimpleNamespace(TransformerBlock=_FakeBlock),
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    decoder = _FakeBlock()
+    decoder._art_glm53_mhc_offload_controller = Glm53MhcOffloadController(
+        num_layers=2, offload_layers_override=1
+    )
+    provider = types.SimpleNamespace(art_selective_recompute_policy="skip_full_attn")
+    with pytest.raises(ValueError, match="cannot be combined with GLM-5.3 mHC"):
+        selective_recompute.install_selective_recompute(
+            [types.SimpleNamespace(decoder=decoder)], provider
+        )
+    # No offload layers resolved: no conflict.
+    selective_recompute._reject_glm53_mhc_offload_conflict(
+        types.SimpleNamespace(
+            _art_glm53_mhc_offload_controller=Glm53MhcOffloadController(
+                num_layers=2, offload_layers_override=0
+            )
+        )
+    )
+
+
+def test_core_attn_keep_forward_accepts_packed_sequence_cp_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """megatron-core 0.20.1 `Attention.forward` grew `packed_sequence_cp_metadata`."""
+    torch = pytest.importorskip("torch")
+    import sys
+    import types
+
+    from art.megatron import selective_recompute
+
+    class _FakeQwen3VLSelfAttention(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(flash_decode=False)
+            self.calls: list[dict[str, Any]] = []
+
+        def forward(
+            self, hidden_states: Any, attention_mask: Any, **kwargs: Any
+        ) -> Any:
+            self.calls.append(kwargs)
+            return hidden_states, None
+
+    attention_mod = types.ModuleType(
+        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention"
+    )
+    setattr(attention_mod, "Qwen3VLSelfAttention", _FakeQwen3VLSelfAttention)
+    setattr(attention_mod, "apply_rotary_pos_emb_absolute", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, attention_mod.__name__, attention_mod)
+
+    attn = _FakeQwen3VLSelfAttention()
+    assert selective_recompute._install_core_attn_keep_forward(attn)
+    hidden = torch.ones(2, 1, 4)
+    metadata = object()
+
+    attn.eval()  # non-training calls fall through to the original forward
+    attn(hidden, None, packed_sequence_cp_metadata=metadata)
+    assert attn.calls[-1]["packed_sequence_cp_metadata"] is metadata
+    attn(hidden, None)
+    # Left out when unset so pre-0.20.1 attention forwards keep working.
+    assert "packed_sequence_cp_metadata" not in attn.calls[-1]
+
+    attn.train()
+    with torch.enable_grad(), pytest.raises(ValueError, match="packed_sequence_cp"):
+        attn(hidden, None, packed_sequence_cp_metadata=metadata)

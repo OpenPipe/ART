@@ -109,14 +109,14 @@ def _install_moe_router_routing_workaround() -> None:
 
 
 def _install_gemma4_moe_router_routing_workaround() -> None:
-    from megatron.bridge.models.gemma import gemma4_provider
+    # Megatron Bridge 0.7.1 moved Gemma4TopKRouter from gemma4_provider into
+    # modeling_gemma4; a missing class must fail loudly, not skip the workaround.
+    from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4TopKRouter
 
     # Gemma4 overrides TopKRouter.routing to normalize selected probabilities
     # and apply per-expert scaling after calling TopKRouter.routing. Keep the
     # override eager for the same cross-rank reduction invariance.
-    gemma4_provider.Gemma4TopKRouter.routing = _disable(
-        gemma4_provider.Gemma4TopKRouter.routing
-    )
+    Gemma4TopKRouter.routing = _disable(Gemma4TopKRouter.routing)
 
 
 def _install_dsv4_moe_router_routing_workaround() -> None:
