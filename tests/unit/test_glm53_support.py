@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -998,3 +998,269 @@ def test_glm53_chunked_mhc_pre_and_kda_rms_norm_gated_parity() -> None:
     assert torch.equal(x_c.grad, x_e.grad)
     assert torch.equal(g_c.grad, g_e.grad)
     assert torch.allclose(w_c.grad.float(), w_e.grad.float(), atol=1e-2, rtol=1e-2)
+
+
+def _glm53_comb_groups_and_parents(
+    depth: int,
+    root_len: int,
+    step_len: int,
+    leaf_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    groups: list[int] = []
+    parents: list[int] = []
+    next_gid = 1
+    root_gid = next_gid
+    next_gid += 1
+    groups.extend([root_gid] * root_len)
+    parents.extend([root_gid] * root_len)
+    spine_gid = root_gid
+    for _ in range(1, depth - 1):
+        leaf_gid = next_gid
+        next_gid += 1
+        groups.extend([leaf_gid] * leaf_len)
+        parents.extend([spine_gid] * leaf_len)
+        next_spine = next_gid
+        next_gid += 1
+        groups.extend([next_spine] * step_len)
+        parents.extend([spine_gid] * step_len)
+        spine_gid = next_spine
+    for extra in (0, 17):
+        leaf_gid = next_gid
+        next_gid += 1
+        groups.extend([leaf_gid] * (leaf_len + extra))
+        parents.extend([spine_gid] * (leaf_len + extra))
+    return (
+        torch.tensor([groups], dtype=torch.long),
+        torch.tensor([parents], dtype=torch.long),
+    )
+
+
+def test_glm53_mla_prefix_tree_state_deep_comb_exact_offsets_and_linear_time() -> None:
+    """Deep D=128 comb MLA kpool planning runs in O(S) and matches exact logical offsets."""
+    import time
+
+    pytest.importorskip("megatron.core")
+    from art.megatron.glm53.mla_attention import build_glm53_prefix_tree_state
+
+    group_ids, parent_ids = _glm53_comb_groups_and_parents(
+        depth=128, root_len=16, step_len=16, leaf_len=12
+    )
+    t0 = time.perf_counter()
+    state = build_glm53_prefix_tree_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        device=torch.device("cpu"),
+        index_kpool=4,
+        always_select_tail=True,
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 2.0, f"Deep comb MLA planning took {elapsed_s:.3f}s"
+
+    row = state.rows[0]
+    assert row.valid_tokens == int(group_ids.shape[1])
+    # First turn root has logical positions 0..15; last spine node ends at 16 * 127 - 1 = 2031;
+    # terminal leaves start at logical offset 16 * 127 = 2032.
+    assert row.query_groups[0].q_end_ids[0].item() == 0
+    assert row.query_groups[0].q_end_ids[-1].item() == 15
+    last_group = row.query_groups[-1]
+    assert last_group.q_end_ids[0].item() == 16 * 127
+    assert last_group.q_end_ids[-1].item() == 16 * 127 + (12 + 17) - 1
+
+
+@pytest.mark.parametrize(
+    ("root_len", "step_len", "leaf_len"),
+    [(64, 64, 32), (19, 19, 23)],
+)
+def test_glm53_kda_hld_depth_buckets_dispatch_snapshots_and_resolve_parents(
+    monkeypatch: pytest.MonkeyPatch,
+    root_len: int,
+    step_len: int,
+    leaf_len: int,
+) -> None:
+    """Glm53KdaSelfAttention._run_depth_buckets handles HLD snapshot buckets on CP=1."""
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("triton")
+    from art.megatron.gdn.gdn_prefix_tree import (
+        build_gdn_global_execution_decision,
+        materialize_gdn_rank_execution_plan,
+        parse_gdn_prefix_tree_segments,
+    )
+    from art.megatron.glm53 import kda_cp
+
+    group_ids, parent_ids = _glm53_comb_groups_and_parents(
+        depth=12, root_len=root_len, step_len=step_len, leaf_len=leaf_len
+    )
+    spec = parse_gdn_prefix_tree_segments(group_ids, parent_ids)
+    dec = build_gdn_global_execution_decision(spec, cp_size=1)
+    assert dec.hld_plan is not None
+    assert dec.depth_count == 2
+    plan = materialize_gdn_rank_execution_plan(spec, dec, device="cpu", cp_rank=0)
+
+    heads, dim, conv_k = 2, 4, 4
+    qkv_dim = heads * dim
+    seq_len = int(group_ids.shape[1])
+
+    class _StubKda:
+        local_num_heads = heads
+        head_dim = dim
+        local_qkv_dim = qkv_dim
+        conv_kernel_size = conv_k
+        gate_lower_bound = -5.0
+        A_log = torch.zeros(heads)
+        dt_bias = torch.zeros(heads)
+
+        def __init__(self) -> None:
+            self.snapshot_calls: list[tuple[int, bool]] = []
+            self.plain_calls: list[bool] = []
+            self.seen_parent_ids: list[tuple[int, ...]] = []
+
+        def _zero_conv_state(
+            self, ref: torch.Tensor, *, batch_size: int
+        ) -> torch.Tensor:
+            return ref.new_zeros((batch_size, 3 * qkv_dim, conv_k - 1))
+
+        def _zero_recurrent_state(
+            self, ref: torch.Tensor, *, batch_size: int
+        ) -> torch.Tensor:
+            return ref.new_zeros((batch_size, heads, dim, dim), dtype=torch.float32)
+
+        def _run_kda_bucket_with_snapshots(
+            self,
+            bucket: Any,
+            qkv_flat: torch.Tensor,
+            g_raw_flat: torch.Tensor,
+            beta_flat: torch.Tensor,
+            parent_states: tuple[torch.Tensor, torch.Tensor],
+            *,
+            group: Any | None,
+            recurrent_cp: bool,
+            output_final_state: bool,
+        ) -> tuple[
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+            torch.Tensor,
+            torch.Tensor,
+        ]:
+            del g_raw_flat, beta_flat, group, recurrent_cp
+            snap = bucket.snapshot_plan
+            assert snap is not None
+            self.snapshot_calls.append((snap.snapshot_count, output_final_state))
+            conv_init, rec_init = parent_states
+            conv_snaps = kda_cp._extract_conv_snapshots(
+                qkv_flat,
+                snap.conv_snapshot_token_ends,
+                tail_width=int(conv_init.shape[-1]),
+            )
+            rec_snaps = rec_init.new_ones(
+                (snap.snapshot_count, heads, dim, dim), dtype=torch.float32
+            )
+            out = qkv_flat[:, :qkv_dim].reshape(-1, heads, dim) + 1.0
+            conv_final = conv_init if output_final_state else None
+            rec_final = rec_init if output_final_state else None
+            return out, conv_final, rec_final, conv_snaps, rec_snaps
+
+        def _run_kda_bucket(
+            self,
+            bucket: Any,
+            qkv_flat: torch.Tensor,
+            g_raw_flat: torch.Tensor,
+            beta_flat: torch.Tensor,
+            parent_states: tuple[torch.Tensor, torch.Tensor],
+            *,
+            group: Any | None,
+            recurrent_cp: bool,
+            output_final_state: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+            del g_raw_flat, beta_flat, group, recurrent_cp
+            self.plain_calls.append(output_final_state)
+            if bucket.parent_indices_cpu is not None:
+                self.seen_parent_ids.append(
+                    tuple(int(x) for x in bucket.parent_indices_cpu.tolist())
+                )
+            conv_init, rec_init = parent_states
+            # Verify every non-root child received non-zero snapshot recurrent state
+            assert float(rec_init.abs().sum().item()) > 0.0
+            out = qkv_flat[:, :qkv_dim].reshape(-1, heads, dim) + 2.0
+            conv_final = conv_init if output_final_state else None
+            rec_final = rec_init if output_final_state else None
+            return out, conv_final, rec_final
+
+    def _cpu_scatter(
+        output: torch.Tensor,
+        bucket_output: torch.Tensor,
+        row_indices: torch.Tensor,
+        position_indices: torch.Tensor,
+        output_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        out = output.clone()
+        src = bucket_output.squeeze(0)
+        for i in range(int(row_indices.numel())):
+            if bool(output_mask[i].item()):
+                out[int(row_indices[i].item()), int(position_indices[i].item())] = src[
+                    i
+                ]
+        return out
+
+    monkeypatch.setattr(kda_cp, "scatter_bucket_output_compact", _cpu_scatter)
+
+    stub = _StubKda()
+    qkv = torch.zeros(1, seq_len, 3 * qkv_dim, requires_grad=True)
+    g_raw = torch.zeros(1, seq_len, heads, dim, requires_grad=True)
+    beta = torch.zeros(1, seq_len, heads, requires_grad=True)
+    rec_out, dep = kda_cp.Glm53KdaSelfAttention._run_depth_buckets(
+        cast(Any, stub),
+        qkv,
+        g_raw,
+        beta,
+        plan,
+        group=None,
+        cp_dependency=None,
+    )
+    assert dep is not None
+    assert len(stub.snapshot_calls) == 1
+    assert stub.snapshot_calls[0][0] > 0
+    assert stub.snapshot_calls[0][1] is False
+    assert len(stub.plain_calls) == 1
+    assert stub.plain_calls[0] is False
+    assert rec_out.shape == (1, seq_len, heads, dim)
+    # Every real token was written by either Epoch 0 (+1) or Epoch 1 (+2)
+    assert bool((rec_out.abs() > 0.5).all().item())
+    rec_out.sum().backward()
+    assert qkv.grad is not None
+
+
+def test_fla_hld_kernels_reject_both_g_and_gk() -> None:
+    pytest.importorskip("triton")
+    from art.megatron.gdn.fla_hld_kernels import (
+        chunk_gated_delta_rule_bwd_dhu_with_snapshots,
+        chunk_gated_delta_rule_fwd_h_with_snapshots,
+        pre_process_bwd_summary_with_snapshots,
+    )
+
+    q = torch.zeros(1, 64, 2, 64)
+    g = torch.zeros(1, 64, 2)
+    gk = torch.zeros(1, 64, 2, 64)
+    snaps = torch.zeros(1, 2, 64, 64)
+
+    with pytest.raises(ValueError, match="not both"):
+        chunk_gated_delta_rule_fwd_h_with_snapshots(k=q, w=q, u=q, g=g, gk=gk)
+    with pytest.raises(ValueError, match="not both"):
+        chunk_gated_delta_rule_bwd_dhu_with_snapshots(
+            q=q, k=q, w=q, do=q, dv=q, g=g, gk=gk, scale=0.125
+        )
+    with pytest.raises(ValueError, match="not both"):
+        pre_process_bwd_summary_with_snapshots(
+            q=q,
+            k=q,
+            w=q,
+            g=g,
+            gk=gk,
+            do=q,
+            dv=q,
+            d_snapshots=snaps,
+            snapshot_slot_by_chunk=None,
+            final_snapshot_slot_by_seq=None,
+            cu_seqlens=None,
+            scale=0.125,
+        )

@@ -112,7 +112,7 @@ def _build_logical_pools_and_tails_for_row(
     list[tuple[int, ...]],
     list[int],
     dict[int, list[int]],
-    list[tuple[int, int, tuple[int, ...]]],
+    list[tuple[int, int, int, tuple[int, ...]]],
     list[list[int]],
 ]:
     """Derive exact logical kpool definitions and per-token tails for one packed prefix-tree row.
@@ -121,7 +121,7 @@ def _build_logical_pools_and_tails_for_row(
       - `pool_tokens`: list of `kp`-tuples of packed token indices for every complete pool
       - `pool_end_pos`: list of logical 0-based end positions (`4p + 3`) for each pool
       - `pools_by_segment`: mapping `group_id -> list[pool_id]` of pools ending in that segment
-      - `segment_info`: list of `(start, end, ancestor_group_ids_plus_self)` per segment
+      - `segment_info`: list of `(start, end, logical_offset, ancestor_group_ids_plus_self)` per segment
       - `tails_by_token`: per packed token `t`, list of up to `kp - 1` trailing token indices (`-1` pad)
     """
     kp = int(index_kpool)
@@ -135,21 +135,23 @@ def _build_logical_pools_and_tails_for_row(
     pool_tokens: list[tuple[int, ...]] = []
     pool_end_pos: list[int] = []
     pools_by_segment: dict[int, list[int]] = {}
-    segment_info: list[tuple[int, int, tuple[int, ...]]] = []
+    segment_info: list[tuple[int, int, int, tuple[int, ...]]] = []
     tail_slots = max(0, kp - 1)
     tails_by_token: list[list[int]] = [[-1] * tail_slots for _ in range(seq_len)]
 
-    # Precompute ancestor chain token lists lazily by segment
+    # Propagate exact logical token offsets in O(1) per segment (parents precede children).
     seg_offset: dict[int, int] = {}
     for seg in parsed.segments:
-        offset = sum(
-            seg_by_gid[anc].end - seg_by_gid[anc].start for anc in seg.ancestors
-        )
+        if not seg.ancestors:
+            offset = 0
+        else:
+            parent_seg = seg_by_gid[seg.parent_id]
+            offset = seg_offset[seg.parent_id] + (parent_seg.end - parent_seg.start)
         seg_offset[seg.group_id] = offset
         chain_gids = (*seg.ancestors, seg.group_id)
-        segment_info.append((seg.start, seg.end, chain_gids))
+        segment_info.append((seg.start, seg.end, offset, chain_gids))
 
-        # Helper to retrieve the last `count` packed token indices on the ancestor path before `seg.start`
+        # Retrieve the last `count` packed token indices on the ancestor path before `seg.start`.
         def _ancestor_tail(
             count: int, ancestors: tuple[int, ...] = seg.ancestors
         ) -> list[int]:
@@ -239,15 +241,8 @@ def build_glm53_prefix_tree_state(
         groups: list[Glm53KpoolQueryGroup] = []
         # Compute logical position per packed token for causal cutoff (`pool_end_pos <= q_logical_pos`)
         logical_pos_by_tok = [-1] * seq_len
-        for start, end, chain_gids in segment_info:
+        for start, end, anc_len, chain_gids in segment_info:
             seg_len = end - start
-            # Compute logical offset from ancestor segment lengths
-            # (we know chain_gids[-1] is this segment)
-            anc_len = sum(
-                (s_end - s_start)
-                for s_start, s_end, s_chain in segment_info
-                if s_chain[-1] in chain_gids[:-1]
-            )
             for j in range(seg_len):
                 logical_pos_by_tok[start + j] = anc_len + j
             cand_pools: list[int] = []
@@ -380,17 +375,12 @@ def build_glm53_context_parallel_state(
                     local_tail_routes[local_q][slot_i] = route_list[t_gid]
 
     logical_pos_by_tok = [-1] * int(group_ids_cpu.shape[1])
-    for start, end, chain_gids in segment_info:
-        anc_len = sum(
-            (s_end - s_start)
-            for s_start, s_end, s_chain in segment_info
-            if s_chain[-1] in chain_gids[:-1]
-        )
+    for start, end, anc_len, _chain_gids in segment_info:
         for j in range(end - start):
             logical_pos_by_tok[start + j] = anc_len + j
 
     groups: list[Glm53KpoolQueryGroup] = []
-    for start, end, chain_gids in segment_info:
+    for start, end, _anc_len, chain_gids in segment_info:
         owned_pairs = [
             (owner_q_by_global_id[t], logical_pos_by_tok[t])
             for t in range(start, end)

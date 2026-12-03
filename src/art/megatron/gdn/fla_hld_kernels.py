@@ -79,6 +79,7 @@ def _bwd_dhu_snapshot_autotune_configs() -> list[triton.Config]:
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
+        "USE_GK": lambda args: args["gk"] is not None,
         "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
@@ -97,6 +98,8 @@ def _bwd_dhu_snapshot_autotune_configs() -> list[triton.Config]:
         "K",
         "V",
         "BT",
+        "USE_G",
+        "USE_GK",
         "USE_EXP2",
         "HAS_SNAPSHOTS",
         "HAS_FINAL_SNAPSHOT_SLOTS",
@@ -111,6 +114,7 @@ def _chunk_gdr_fwd_kernel_h_snapshot_blockdim64(
     w,
     v_new,
     g,
+    gk,
     h,
     h0,
     ht,
@@ -127,6 +131,7 @@ def _chunk_gdr_fwd_kernel_h_snapshot_blockdim64(
     BT: tl.constexpr,
     BV: tl.constexpr,
     USE_G: tl.constexpr,
+    USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
@@ -295,6 +300,48 @@ def _chunk_gdr_fwd_kernel_h_snapshot_blockdim64(
             if K > 192:
                 b_h4 *= b_g_last
 
+        if USE_GK:
+            gk_last_base = ((bos + last_idx.to(tl.int64)) * HV + i_h) * K
+            o_k1 = tl.arange(0, 64)
+            b_gk_last1 = tl.load(gk + gk_last_base + o_k1, mask=o_k1 < K, other=0.0).to(
+                tl.float32
+            )
+            if USE_EXP2:
+                b_gk_last1 = exp2(b_gk_last1)
+            else:
+                b_gk_last1 = exp(b_gk_last1)
+            b_h1 *= b_gk_last1[:, None]
+            if K > 64:
+                o_k2 = 64 + o_k1
+                b_gk_last2 = tl.load(
+                    gk + gk_last_base + o_k2, mask=o_k2 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last2 = exp2(b_gk_last2)
+                else:
+                    b_gk_last2 = exp(b_gk_last2)
+                b_h2 *= b_gk_last2[:, None]
+            if K > 128:
+                o_k3 = 128 + o_k1
+                b_gk_last3 = tl.load(
+                    gk + gk_last_base + o_k3, mask=o_k3 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last3 = exp2(b_gk_last3)
+                else:
+                    b_gk_last3 = exp(b_gk_last3)
+                b_h3 *= b_gk_last3[:, None]
+            if K > 192:
+                o_k4 = 192 + o_k1
+                b_gk_last4 = tl.load(
+                    gk + gk_last_base + o_k4, mask=o_k4 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last4 = exp2(b_gk_last4)
+                else:
+                    b_gk_last4 = exp(b_gk_last4)
+                b_h4 *= b_gk_last4[:, None]
+
         b_v = b_v.to(k.dtype.element_ty)
 
         p_k = tl.make_block_ptr(k, (K, T), (1, H * K), (0, i_t * BT), (64, BT), (0, 1))
@@ -366,6 +413,7 @@ def _chunk_gdr_fwd_kernel_h_snapshot_blockdim64(
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
+        "USE_GK": lambda args: args["gk"] is not None,
         "USE_INITIAL_STATE": lambda args: args["dh0"] is not None,
         "USE_FINAL_STATE_GRADIENT": lambda args: args["dht"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
@@ -384,6 +432,7 @@ def _chunk_gdr_fwd_kernel_h_snapshot_blockdim64(
         "V",
         "BT",
         "USE_G",
+        "USE_GK",
         "USE_EXP2",
         "HAS_SNAPSHOTS",
         "HAS_FINAL_SNAPSHOT_SLOTS",
@@ -397,6 +446,7 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
     k,
     w,
     g,
+    gk,
     dht,
     dh0,
     d_snapshots,
@@ -417,6 +467,7 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
     BT: tl.constexpr,
     BV: tl.constexpr,
     USE_G: tl.constexpr,
+    USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     USE_FINAL_STATE_GRADIENT: tl.constexpr,
     USE_EXP2: tl.constexpr,
@@ -632,6 +683,17 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_g_exp[None, :]
+        gk_last_base = ((bos + last_idx.to(tl.int64)) * HV + i_h) * K
+        o_k1 = tl.arange(0, 64)
+        if USE_GK:
+            b_gk_last1 = tl.load(gk + gk_last_base + o_k1, mask=o_k1 < K, other=0.0).to(
+                tl.float32
+            )
+            if USE_EXP2:
+                b_gk_last1 = exp2(b_gk_last1)
+            else:
+                b_gk_last1 = exp(b_gk_last1)
+            b_dh1 *= b_gk_last1[:, None]
         b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
             b_w, b_dv.to(b_w.dtype)
         )
@@ -647,6 +709,16 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
             if USE_G:
                 b_dh2 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k2 = 64 + o_k1
+                b_gk_last2 = tl.load(
+                    gk + gk_last_base + o_k2, mask=o_k2 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last2 = exp2(b_gk_last2)
+                else:
+                    b_gk_last2 = exp(b_gk_last2)
+                b_dh2 *= b_gk_last2[:, None]
             b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -662,6 +734,16 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
             if USE_G:
                 b_dh3 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k3 = 128 + o_k1
+                b_gk_last3 = tl.load(
+                    gk + gk_last_base + o_k3, mask=o_k3 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last3 = exp2(b_gk_last3)
+                else:
+                    b_gk_last3 = exp(b_gk_last3)
+                b_dh3 *= b_gk_last3[:, None]
             b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -677,6 +759,16 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
             if USE_G:
                 b_dh4 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k4 = 192 + o_k1
+                b_gk_last4 = tl.load(
+                    gk + gk_last_base + o_k4, mask=o_k4 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last4 = exp2(b_gk_last4)
+                else:
+                    b_gk_last4 = exp(b_gk_last4)
+                b_dh4 *= b_gk_last4[:, None]
             b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -731,6 +823,7 @@ def _chunk_gdr_bwd_kernel_dhu_snapshot_blockdim64(
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
+        "USE_GK": lambda args: args["gk"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "HAS_SNAPSHOTS": lambda args: args["snapshot_slot_by_chunk"] is not None,
         "HAS_FINAL_SNAPSHOT_SLOTS": lambda args: (
@@ -744,6 +837,7 @@ def _pre_process_bwd_summary_snapshot_kernel(
     k,
     w,
     g,
+    gk,
     do,
     dhm,
     dv,
@@ -761,6 +855,7 @@ def _pre_process_bwd_summary_snapshot_kernel(
     BT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     USE_G: tl.constexpr,
+    USE_GK: tl.constexpr,
     USE_EXP2: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HAS_SNAPSHOTS: tl.constexpr,
@@ -965,6 +1060,17 @@ def _pre_process_bwd_summary_snapshot_kernel(
         if USE_G:
             b_dh1 *= bg_last_exp
             b_q = b_q * b_g_exp[None, :]
+        gk_last_base = ((bos + last_idx.to(tl.int64)) * HV + i_h) * K
+        o_k1 = tl.arange(0, 64)
+        if USE_GK:
+            b_gk_last1 = tl.load(gk + gk_last_base + o_k1, mask=o_k1 < K, other=0.0).to(
+                tl.float32
+            )
+            if USE_EXP2:
+                b_gk_last1 = exp2(b_gk_last1)
+            else:
+                b_gk_last1 = exp(b_gk_last1)
+            b_dh1 *= b_gk_last1[:, None]
         b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
             b_w, b_dv.to(b_w.dtype)
         )
@@ -980,6 +1086,16 @@ def _pre_process_bwd_summary_snapshot_kernel(
             if USE_G:
                 b_dh2 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k2 = 64 + o_k1
+                b_gk_last2 = tl.load(
+                    gk + gk_last_base + o_k2, mask=o_k2 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last2 = exp2(b_gk_last2)
+                else:
+                    b_gk_last2 = exp(b_gk_last2)
+                b_dh2 *= b_gk_last2[:, None]
             b_dh2 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -995,6 +1111,16 @@ def _pre_process_bwd_summary_snapshot_kernel(
             if USE_G:
                 b_dh3 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k3 = 128 + o_k1
+                b_gk_last3 = tl.load(
+                    gk + gk_last_base + o_k3, mask=o_k3 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last3 = exp2(b_gk_last3)
+                else:
+                    b_gk_last3 = exp(b_gk_last3)
+                b_dh3 *= b_gk_last3[:, None]
             b_dh3 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -1010,6 +1136,16 @@ def _pre_process_bwd_summary_snapshot_kernel(
             if USE_G:
                 b_dh4 *= bg_last_exp
                 b_q = b_q * b_g_exp[None, :]
+            if USE_GK:
+                o_k4 = 192 + o_k1
+                b_gk_last4 = tl.load(
+                    gk + gk_last_base + o_k4, mask=o_k4 < K, other=0.0
+                ).to(tl.float32)
+                if USE_EXP2:
+                    b_gk_last4 = exp2(b_gk_last4)
+                else:
+                    b_gk_last4 = exp(b_gk_last4)
+                b_dh4 *= b_gk_last4[:, None]
             b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(
                 b_w, b_dv.to(b_w.dtype)
             )
@@ -1086,6 +1222,7 @@ def chunk_gated_delta_rule_fwd_h_with_snapshots(
     w: Tensor,
     u: Tensor,
     g: Tensor | None = None,
+    gk: Tensor | None = None,
     initial_state: Tensor | None = None,
     output_final_state: bool = False,
     snapshot_slot_by_chunk: Tensor | None = None,
@@ -1101,6 +1238,11 @@ def chunk_gated_delta_rule_fwd_h_with_snapshots(
     from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
     from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 
+    if g is not None and gk is not None:
+        raise ValueError(
+            "chunk_gated_delta_rule_fwd_h_with_snapshots accepts g or gk, not both"
+        )
+
     batch_size, token_count, num_k_heads, key_dim = k.shape
     num_v_heads = int(u.shape[2])
     value_dim = int(u.shape[-1])
@@ -1113,6 +1255,7 @@ def chunk_gated_delta_rule_fwd_h_with_snapshots(
             w=w,
             u=u,
             g=g,
+            gk=gk,
             initial_state=initial_state,
             output_final_state=output_final_state,
             chunk_size=chunk_size,
@@ -1169,6 +1312,7 @@ def chunk_gated_delta_rule_fwd_h_with_snapshots(
         w=w,
         v_new=v_new,
         g=g,
+        gk=gk,
         h=h,
         h0=initial_state,
         ht=final_state,
@@ -1196,6 +1340,7 @@ def chunk_gated_delta_rule_bwd_dhu_with_snapshots(
     do: Tensor,
     dv: Tensor,
     g: Tensor | None = None,
+    gk: Tensor | None = None,
     h0: Tensor | None = None,
     dht: Tensor | None = None,
     d_snapshots: Tensor | None = None,
@@ -1211,6 +1356,11 @@ def chunk_gated_delta_rule_bwd_dhu_with_snapshots(
     from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu
     from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 
+    if g is not None and gk is not None:
+        raise ValueError(
+            "chunk_gated_delta_rule_bwd_dhu_with_snapshots accepts g or gk, not both"
+        )
+
     has_active_snaps = (
         d_snapshots is not None
         and int(d_snapshots.shape[0]) > 0
@@ -1224,6 +1374,7 @@ def chunk_gated_delta_rule_bwd_dhu_with_snapshots(
             k=k,
             w=w,
             g=g,
+            gk=gk,
             h0=h0,
             dht=dht,
             do=do,
@@ -1274,6 +1425,7 @@ def chunk_gated_delta_rule_bwd_dhu_with_snapshots(
         k=k,
         w=w,
         g=g,
+        gk=gk,
         dht=dht,
         dh0=dh0,
         d_snapshots=d_snapshots_f32,
@@ -1302,7 +1454,8 @@ def pre_process_bwd_summary_with_snapshots(
     q: Tensor,
     k: Tensor,
     w: Tensor,
-    g: Tensor,
+    g: Tensor | None = None,
+    gk: Tensor | None = None,
     do: Tensor,
     dv: Tensor,
     d_snapshots: Tensor,
@@ -1311,11 +1464,18 @@ def pre_process_bwd_summary_with_snapshots(
     cu_seqlens: Tensor | None,
     scale: float,
     chunk_size: int = 64,
+    use_exp2: bool = False,
+    fill_transition: bool = True,
 ) -> Tensor:
     """Compute CP backward summaries `[N, HV, K, V+K]` (or `[HV, K, V+K]`) with `d_snapshots`."""
     from fla.ops.utils import prepare_chunk_offsets
 
     from .fla_cp_kernels import fill_summary_transition
+
+    if g is not None and gk is not None:
+        raise ValueError(
+            "pre_process_bwd_summary_with_snapshots accepts g or gk, not both"
+        )
 
     _, token_count, num_k_heads, key_dim = q.shape
     num_v_heads = int(do.shape[2])
@@ -1350,6 +1510,7 @@ def pre_process_bwd_summary_with_snapshots(
         k=k,
         w=w,
         g=g,
+        gk=gk,
         do=do,
         dhm=summary,
         dv=dv,
@@ -1366,9 +1527,16 @@ def pre_process_bwd_summary_with_snapshots(
         V=int(value_dim),
         BT=int(chunk_size),
         BLOCK_SIZE=block_size,
-        USE_EXP2=False,
+        USE_EXP2=use_exp2,
     )
-    fill_summary_transition(summary, k=k, w=w, g=g, cu_seqlens=cu_seqlens, reverse=True)
+    if fill_transition:
+        if g is None:
+            raise ValueError(
+                "fill_transition=True requires scalar gate g; set fill_transition=False for gk"
+            )
+        fill_summary_transition(
+            summary, k=k, w=w, g=g, cu_seqlens=cu_seqlens, reverse=True
+        )
     return summary
 
 
