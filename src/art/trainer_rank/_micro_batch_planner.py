@@ -189,7 +189,11 @@ def _use_forward_item_cache(
 ) -> Generator[None, None, None]:
     had_attr = "_forward_item_cache" in self.__dict__
     previous = self.__dict__.get("_forward_item_cache")
+    had_route_attr = "_route_prefix_cache" in self.__dict__
+    previous_route = self.__dict__.get("_route_prefix_cache")
     self._forward_item_cache = cache
+    if not had_route_attr or previous_route is None:
+        self.__dict__["_route_prefix_cache"] = {}
     try:
         yield
     finally:
@@ -197,6 +201,10 @@ def _use_forward_item_cache(
             self._forward_item_cache = previous
         else:
             self.__dict__.pop("_forward_item_cache", None)
+        if had_route_attr:
+            self.__dict__["_route_prefix_cache"] = previous_route
+        else:
+            self.__dict__.pop("_route_prefix_cache", None)
 
 
 def _cached_forward_item(

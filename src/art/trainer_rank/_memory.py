@@ -1409,7 +1409,11 @@ def _plan_hybridep_dimensions(
         return None
     from megatron.core.transformer.moe import fused_a2a
 
-    from art.megatron.train import _hybridep_token_capacity
+    from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
+    from art.megatron.train import (
+        _hybridep_max_supported_capacity,
+        _hybridep_token_capacity,
+    )
 
     topology = self._topology()
     sequence = max(
@@ -1421,7 +1425,6 @@ def _plan_hybridep_dimensions(
         for group in plan.groups
     )
     rows = max(rows for rows, _ in self._plan_group_rows(plan))
-    capacity = max(_hybridep_token_capacity(sequence, int(topology.cp)), rows)
     current = fused_a2a._hybrid_ep_buffer
     held = (
         0
@@ -1430,6 +1433,15 @@ def _plan_hybridep_dimensions(
     )
     etp = int(getattr(provider, "expert_tensor_parallel_size", 1) or 1)
     ranks = ep * etp
+    max_capacity = _hybridep_max_supported_capacity(
+        group_size=ranks,
+        current_buffer=current,
+    )
+    capacity = resolve_hybridep_token_capacity(
+        _hybridep_token_capacity(sequence, int(topology.cp)),
+        rows,
+        max_capacity=max_capacity,
+    )
     return (
         capacity,
         ranks,
