@@ -32,6 +32,9 @@ test -x "${runtime_python}"
 "${runtime_python}" -m pytest --tb=short \
   tests/integration/megatron/test_shared_expert_stream_handoff.py::test_compiled_shared_expert_handoff
 
+"${runtime_python}" -m pytest -s --tb=short \
+  tests/integration/megatron/gdn_shared_prefix/test_glm53_kda_hld_correctness.py
+
 ART_MEGATRON_CONTEXT_PARALLEL_SIZE=2 \
   "${runtime_python}" -m torch.distributed.run --standalone --nproc-per-node=2 \
     dev/trainer_rank_check.py \

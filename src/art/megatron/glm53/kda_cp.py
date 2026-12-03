@@ -71,6 +71,7 @@ from art.megatron.gdn.operator import (
     _couple_parent_states,
     _default_cp_group,
     _empty_autograd_dependency,
+    _extract_conv_snapshots,
     _make_autograd_dependency,
     _make_zero_autograd_dependency,
     _scale_state_gradient,
@@ -600,6 +601,49 @@ def _kda_bwd_summary(
     return summary
 
 
+def _kda_bwd_summary_with_snapshots(
+    *,
+    qg: Tensor,
+    kg: Tensor,
+    w: Tensor,
+    gk: Tensor,
+    do: Tensor,
+    dv: Tensor,
+    d_snapshots: Tensor,
+    snapshot_slot_by_chunk: Tensor | None,
+    final_snapshot_slot_by_seq: Tensor | None,
+    scale: float,
+    cu_seqlens: Tensor | None,
+) -> Tensor:
+    from art.megatron.gdn.fla_hld_kernels import pre_process_bwd_summary_with_snapshots
+
+    summary = pre_process_bwd_summary_with_snapshots(
+        q=qg,
+        k=kg,
+        w=w,
+        g=None,
+        gk=gk,
+        do=do,
+        dv=dv,
+        d_snapshots=d_snapshots,
+        snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+        final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        use_exp2=True,
+        fill_transition=False,
+    )
+    fill_summary_transition_gk(
+        summary,
+        k=kg,
+        w=w,
+        gk=gk,
+        cu_seqlens=cu_seqlens,
+        reverse=True,
+    )
+    return summary
+
+
 def _identity_summary(
     *,
     reference: Tensor,
@@ -621,6 +665,8 @@ def _identity_summary(
 
 
 class _NativeCpChunkKDA(torch.autograd.Function):
+    """CP-sharded FLA KDA recurrence with optional fused chunk-boundary FP32 snapshots."""
+
     @staticmethod
     def forward(
         ctx: Any,
@@ -639,15 +685,21 @@ class _NativeCpChunkKDA(torch.autograd.Function):
         scale: float,
         lower_bound: float,
         use_qk_l2norm_in_kernel: bool,
-    ) -> tuple[Tensor, Tensor | None]:
+        snapshot_slot_by_chunk: Tensor | None,
+        final_snapshot_slot_by_seq: Tensor | None,
+        num_snapshots: int,
+    ) -> tuple[Tensor, Tensor | None, Tensor]:
         _ensure_kda_runtime_compat()
         from fla.modules.l2norm import l2norm_fwd
-        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
         from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
         from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
         from fla.ops.kda.gate import kda_gate_chunk_cumsum
         from fla.ops.utils import prepare_chunk_indices
         from fla.ops.utils.constant import RCP_LN2
+
+        from art.megatron.gdn.fla_hld_kernels import (
+            chunk_gated_delta_rule_fwd_h_with_snapshots,
+        )
 
         token_count = int(q.shape[1])
         head_count = int(q.shape[2])
@@ -657,6 +709,10 @@ class _NativeCpChunkKDA(torch.autograd.Function):
 
         q_rstd = k_rstd = None
         if token_count == 0:
+            if int(num_snapshots) != 0:
+                raise ValueError(
+                    f"empty CP KDA shard cannot emit {int(num_snapshots)} snapshots"
+                )
             summary = _identity_summary(
                 reference=q,
                 head_count=head_count,
@@ -674,6 +730,9 @@ class _NativeCpChunkKDA(torch.autograd.Function):
                 if output_final_state
                 else None
             )
+            empty_snaps = q.new_empty(
+                (0, head_count, key_dim, value_dim), dtype=torch.float32
+            )
             empty_tensor = q.new_empty(0)
             ctx.save_for_backward(
                 q,
@@ -689,6 +748,8 @@ class _NativeCpChunkKDA(torch.autograd.Function):
                 empty_tensor,
                 empty_tensor,
                 local_initial,
+                snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq,
             )
             ctx.cu_seqlens = cu_seqlens
             ctx.chunk_indices = None
@@ -698,7 +759,7 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             ctx.output_final_state = output_final_state
             ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
             ctx.empty_shard = True
-            return q.new_empty((1, 0, head_count, value_dim)), final_state
+            return q.new_empty((1, 0, head_count, value_dim)), final_state, empty_snaps
 
         q_norm, k_norm = q, k
         if use_qk_l2norm_in_kernel:
@@ -738,17 +799,21 @@ class _NativeCpChunkKDA(torch.autograd.Function):
         local_initial = _scan_fwd_initial_state(
             prefix_summary, initial_state
         ).contiguous()
-        h, v_new, local_final_state = chunk_gated_delta_rule_fwd_h(
-            k=kg,
-            w=w,
-            u=u,
-            gk=g_cumsum,
-            initial_state=local_initial,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-            chunk_indices=chunk_indices,
-            use_exp2=True,
+        h, v_new, local_final_state, snapshots = (
+            chunk_gated_delta_rule_fwd_h_with_snapshots(
+                k=kg,
+                w=w,
+                u=u,
+                gk=g_cumsum,
+                initial_state=local_initial,
+                output_final_state=output_final_state,
+                snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+                num_snapshots=int(num_snapshots),
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                use_exp2=True,
+            )
         )
         out = chunk_gla_fwd_o_gk(
             q=q_norm,
@@ -781,6 +846,8 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             Aqk,
             Akk,
             local_initial,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
         )
         ctx.cu_seqlens = cu_seqlens
         ctx.chunk_indices = chunk_indices
@@ -790,16 +857,13 @@ class _NativeCpChunkKDA(torch.autograd.Function):
         ctx.output_final_state = output_final_state
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
         ctx.empty_shard = False
-        return out.to(q.dtype), final_state
+        return out.to(q.dtype), final_state, snapshots
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
         _ensure_kda_runtime_compat()
         from fla.modules.l2norm import l2norm_bwd
-        from fla.ops.common.chunk_delta_h import (
-            chunk_gated_delta_rule_bwd_dhu,
-            chunk_gated_delta_rule_fwd_h,
-        )
+        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
         from fla.ops.kda.chunk_bwd import (
             chunk_kda_bwd_dAv,
             chunk_kda_bwd_wy_dqkg_fused,
@@ -808,6 +872,10 @@ class _NativeCpChunkKDA(torch.autograd.Function):
         from fla.ops.kda.gate import kda_gate_bwd
         from fla.ops.kda.wy_fast import recompute_w_u_fwd
         from fla.ops.utils import chunk_local_cumsum
+
+        from art.megatron.gdn.fla_hld_kernels import (
+            chunk_gated_delta_rule_bwd_dhu_with_snapshots,
+        )
 
         (
             q_norm,
@@ -823,12 +891,15 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             Aqk,
             Akk,
             local_initial,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
         ) = ctx.saved_tensors
         do = grad_outputs[0]
         if do is None:
             do = v.new_zeros(v.shape)
         do = cast(Tensor, do).contiguous()
         dht = grad_outputs[1]
+        d_snapshots = grad_outputs[2]
 
         external_dht = _external_final_state_grad(
             dht,
@@ -871,7 +942,24 @@ class _NativeCpChunkKDA(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             )
+
+        has_d_snapshots = (
+            d_snapshots is not None
+            and int(d_snapshots.shape[0]) > 0
+            and (
+                snapshot_slot_by_chunk is not None
+                or final_snapshot_slot_by_seq is not None
+            )
+        )
+        d_snapshots_f32 = (
+            d_snapshots.contiguous().float()
+            if has_d_snapshots and d_snapshots is not None
+            else None
+        )
 
         w, u, qg, kg = recompute_w_u_fwd(
             q=q_norm,
@@ -905,27 +993,45 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             chunk_size=64,
             chunk_indices=ctx.chunk_indices,
         )
-        bwd_summary = _kda_bwd_summary(
-            qg=qg,
-            kg=kg,
-            w=w,
-            gk=g_cumsum,
-            do=do,
-            dv=dv_local,
-            scale=ctx.scale,
-            cu_seqlens=ctx.cu_seqlens,
-        )
+        if d_snapshots_f32 is not None:
+            bwd_summary = _kda_bwd_summary_with_snapshots(
+                qg=qg,
+                kg=kg,
+                w=w,
+                gk=g_cumsum,
+                do=do,
+                dv=dv_local,
+                d_snapshots=d_snapshots_f32,
+                snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+                scale=ctx.scale,
+                cu_seqlens=ctx.cu_seqlens,
+            )
+        else:
+            bwd_summary = _kda_bwd_summary(
+                qg=qg,
+                kg=kg,
+                w=w,
+                gk=g_cumsum,
+                do=do,
+                dv=dv_local,
+                scale=ctx.scale,
+                cu_seqlens=ctx.cu_seqlens,
+            )
         suffix_summary, full_bwd_summary = _suffix_summary_exclusive_and_full(
             bwd_summary, ctx.group
         )
         local_dht = _scan_bwd_local_final_grad(suffix_summary, external_dht)
-        dh, _dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+        dh, _dh0, dv = chunk_gated_delta_rule_bwd_dhu_with_snapshots(
             q=qg,
             k=kg,
             w=w,
             gk=g_cumsum,
             h0=local_initial,
             dht=local_dht,
+            d_snapshots=d_snapshots_f32,
+            snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
             do=do,
             dv=dv_local,
             scale=ctx.scale,
@@ -1000,29 +1106,25 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
 
 
-def chunk_kda_native_cp(
+def _validate_kda_cp_inputs(
     q: Tensor,
     k: Tensor,
     v: Tensor,
     *,
     g_raw: Tensor,
     beta: Tensor,
-    A_log: Tensor,
-    dt_bias: Tensor,
     initial_state: Tensor,
     group: Any,
-    output_final_state: bool,
-    cu_seqlens: Tensor | None = None,
-    cu_seqlens_cpu: Tensor | None = None,
-    lengths_by_rank_cpu: Tensor | None = None,
-    scale: float | None = None,
-    lower_bound: float = -5.0,
-    use_qk_l2norm_in_kernel: bool = True,
-) -> tuple[Tensor, Tensor | None]:
-    """Run FLA KDA recurrence on a CP-sharded logical chain (single or varlen)."""
+    cu_seqlens: Tensor | None,
+    cu_seqlens_cpu: Tensor | None,
+    lengths_by_rank_cpu: Tensor | None,
+) -> None:
     if group is None:
         raise ValueError("native FLA CP KDA requires a process group")
     if not dist.is_available() or not dist.is_initialized():  # ty: ignore[possibly-missing-attribute]
@@ -1060,6 +1162,87 @@ def chunk_kda_native_cp(
             "native FLA CP KDA requires 64-token aligned non-final rank boundaries; "
             f"lengths_by_rank={lengths_by_rank_cpu.tolist()}"
         )
+
+
+def chunk_kda_native_cp(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    g_raw: Tensor,
+    beta: Tensor,
+    A_log: Tensor,
+    dt_bias: Tensor,
+    initial_state: Tensor,
+    group: Any,
+    output_final_state: bool,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_cpu: Tensor | None = None,
+    lengths_by_rank_cpu: Tensor | None = None,
+    scale: float | None = None,
+    lower_bound: float = -5.0,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[Tensor, Tensor | None]:
+    """Run FLA KDA recurrence on a CP-sharded logical chain (single or varlen)."""
+    out, final_state, _snapshots = chunk_kda_native_cp_with_snapshots(
+        q,
+        k,
+        v,
+        g_raw=g_raw,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=initial_state,
+        group=group,
+        output_final_state=output_final_state,
+        snapshot_slot_by_chunk=None,
+        final_snapshot_slot_by_seq=None,
+        num_snapshots=0,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        lengths_by_rank_cpu=lengths_by_rank_cpu,
+        scale=scale,
+        lower_bound=lower_bound,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    return out, final_state
+
+
+def chunk_kda_native_cp_with_snapshots(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    g_raw: Tensor,
+    beta: Tensor,
+    A_log: Tensor,
+    dt_bias: Tensor,
+    initial_state: Tensor,
+    group: Any,
+    output_final_state: bool,
+    snapshot_slot_by_chunk: Tensor | None,
+    final_snapshot_slot_by_seq: Tensor | None,
+    num_snapshots: int,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_cpu: Tensor | None = None,
+    lengths_by_rank_cpu: Tensor | None = None,
+    scale: float | None = None,
+    lower_bound: float = -5.0,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[Tensor, Tensor | None, Tensor]:
+    """Run CP-sharded FLA KDA returning `(out, final_state, snapshots)`."""
+    _validate_kda_cp_inputs(
+        q,
+        k,
+        v,
+        g_raw=g_raw,
+        beta=beta,
+        initial_state=initial_state,
+        group=group,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        lengths_by_rank_cpu=lengths_by_rank_cpu,
+    )
     if scale is None:
         scale = float(q.shape[-1] ** -0.5)
     return _NativeCpChunkKDA.apply(
@@ -1074,6 +1257,347 @@ def chunk_kda_native_cp(
         cu_seqlens,
         cu_seqlens_cpu,
         group,
+        bool(output_final_state),
+        float(scale),
+        float(lower_bound),
+        bool(use_qk_l2norm_in_kernel),
+        snapshot_slot_by_chunk,
+        final_snapshot_slot_by_seq,
+        int(num_snapshots),
+    )
+
+
+class _ChunkKdaWithSnapshots(torch.autograd.Function):
+    """Single-rank FLA KDA recurrence with fused chunk-boundary FP32 snapshots."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g_raw: Tensor,
+        beta: Tensor,
+        A_log: Tensor,
+        dt_bias: Tensor,
+        initial_state: Tensor | None,
+        cu_seqlens: Tensor | None,
+        cu_seqlens_cpu: Tensor | None,
+        snapshot_slot_by_chunk: Tensor | None,
+        final_snapshot_slot_by_seq: Tensor | None,
+        num_snapshots: int,
+        output_final_state: bool,
+        scale: float,
+        lower_bound: float,
+        use_qk_l2norm_in_kernel: bool,
+    ) -> tuple[Tensor, Tensor | None, Tensor]:
+        _ensure_kda_runtime_compat()
+        from fla.modules.l2norm import l2norm_fwd
+        from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
+        from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
+        from fla.ops.kda.gate import kda_gate_chunk_cumsum
+        from fla.ops.utils import prepare_chunk_indices
+        from fla.ops.utils.constant import RCP_LN2
+
+        from art.megatron.gdn.fla_hld_kernels import (
+            chunk_gated_delta_rule_fwd_h_with_snapshots,
+        )
+
+        q_norm, k_norm = q, k
+        q_rstd = k_rstd = None
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        g_cumsum = kda_gate_chunk_cumsum(
+            g=g_raw,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=RCP_LN2,
+            chunk_size=64,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            lower_bound=lower_bound,
+        )
+        w, u, _qg, kg, Aqk, Akk = chunk_kda_fwd_intra(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            gk=g_cumsum,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=64,
+            chunk_indices=chunk_indices,
+            safe_gate=True,
+            disable_recompute=False,
+        )
+        h, v_new, final_state, snapshots = chunk_gated_delta_rule_fwd_h_with_snapshots(
+            k=kg,
+            w=w,
+            u=u,
+            gk=g_cumsum,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+            num_snapshots=int(num_snapshots),
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_exp2=True,
+        )
+        out = chunk_gla_fwd_o_gk(
+            q=q_norm,
+            v=v_new,
+            g=g_cumsum,
+            A=Aqk,
+            h=h,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=64,
+            chunk_indices=chunk_indices,
+            use_exp2=True,
+        )
+        ctx.save_for_backward(
+            q_norm,
+            q_rstd if q_rstd is not None else q.new_empty(0),
+            k_norm,
+            k_rstd if k_rstd is not None else k.new_empty(0),
+            v,
+            g_raw,
+            g_cumsum,
+            beta,
+            A_log,
+            dt_bias,
+            Aqk,
+            Akk,
+            initial_state,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
+        )
+        ctx.cu_seqlens = cu_seqlens
+        ctx.chunk_indices = chunk_indices
+        ctx.scale = scale
+        ctx.lower_bound = lower_bound
+        ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+        return out.to(q.dtype), final_state, snapshots
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
+        _ensure_kda_runtime_compat()
+        from fla.modules.l2norm import l2norm_bwd
+        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+        from fla.ops.kda.chunk_bwd import (
+            chunk_kda_bwd_dAv,
+            chunk_kda_bwd_wy_dqkg_fused,
+        )
+        from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra
+        from fla.ops.kda.gate import kda_gate_bwd
+        from fla.ops.kda.wy_fast import recompute_w_u_fwd
+        from fla.ops.utils import chunk_local_cumsum
+
+        from art.megatron.gdn.fla_hld_kernels import (
+            chunk_gated_delta_rule_bwd_dhu_with_snapshots,
+        )
+
+        (
+            q_norm,
+            q_rstd,
+            k_norm,
+            k_rstd,
+            v,
+            g_raw,
+            g_cumsum,
+            beta,
+            A_log,
+            dt_bias,
+            Aqk,
+            Akk,
+            initial_state,
+            snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq,
+        ) = ctx.saved_tensors
+        do = grad_outputs[0]
+        if do is None:
+            do = v.new_zeros(v.shape)
+        do = cast(Tensor, do).contiguous()
+        dht = grad_outputs[1]
+        if dht is not None:
+            dht = dht.contiguous()
+        d_snapshots = grad_outputs[2]
+        if d_snapshots is not None:
+            d_snapshots = d_snapshots.contiguous()
+
+        w, u, qg, kg = recompute_w_u_fwd(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            beta=beta,
+            A=Akk,
+            gk=g_cumsum,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+        )
+        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+            k=kg,
+            w=w,
+            u=u,
+            gk=g_cumsum,
+            initial_state=initial_state,
+            output_final_state=False,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=True,
+        )
+        dAqk, dv_local = chunk_kda_bwd_dAv(
+            q=q_norm,
+            k=k_norm,
+            v=v_new,
+            do=do,
+            A=Aqk,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_size=64,
+            chunk_indices=ctx.chunk_indices,
+        )
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu_with_snapshots(
+            q=qg,
+            k=kg,
+            w=w,
+            gk=g_cumsum,
+            h0=initial_state,
+            dht=dht,
+            d_snapshots=d_snapshots,
+            snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+            do=do,
+            dv=dv_local,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+            use_exp2=True,
+        )
+        dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg_fused(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            v_new=v_new,
+            g=g_cumsum,
+            beta=beta,
+            A=Akk,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=ctx.scale,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_size=64,
+            chunk_indices=ctx.chunk_indices,
+        )
+        dq, dk, db, dg = chunk_kda_bwd_intra(
+            q=q_norm,
+            k=k_norm,
+            g=g_cumsum,
+            beta=beta,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq=dq,
+            dk=dk,
+            db=db,
+            dg=dg,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_size=64,
+            chunk_indices=ctx.chunk_indices,
+            safe_gate=True,
+        )
+        dg = chunk_local_cumsum(
+            dg,
+            chunk_size=64,
+            reverse=True,
+            cu_seqlens=ctx.cu_seqlens,
+            chunk_indices=ctx.chunk_indices,
+        )
+        dg_raw, dA_log, ddt_bias = kda_gate_bwd(
+            g=g_raw,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            dyg=dg,
+            lower_bound=ctx.lower_bound,
+        )
+        if ctx.use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q_norm, q_rstd, dq)
+            dk = l2norm_bwd(k_norm, k_rstd, dk)
+        dh0_out = (
+            dh0.to(initial_state.dtype)
+            if dh0 is not None and initial_state is not None
+            else None
+        )
+        return (
+            dq.to(q_norm.dtype),
+            dk.to(k_norm.dtype),
+            dv.to(v.dtype),
+            dg_raw.to(g_raw.dtype),
+            db.to(beta.dtype),
+            dA_log.to(A_log.dtype) if dA_log is not None else None,
+            ddt_bias.to(dt_bias.dtype) if ddt_bias is not None else None,
+            dh0_out,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def chunk_kda_with_snapshots(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    g_raw: Tensor,
+    beta: Tensor,
+    A_log: Tensor,
+    dt_bias: Tensor,
+    initial_state: Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: Tensor | None = None,
+    cu_seqlens_cpu: Tensor | None = None,
+    snapshot_slot_by_chunk: Tensor | None = None,
+    final_snapshot_slot_by_seq: Tensor | None = None,
+    num_snapshots: int = 0,
+    scale: float | None = None,
+    lower_bound: float = -5.0,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[Tensor, Tensor | None, Tensor]:
+    """Run single-rank FLA KDA returning `(out, final_state, snapshots)`."""
+    if scale is None:
+        scale = float(q.shape[-1] ** -0.5)
+    init_state = (
+        initial_state.float().contiguous() if initial_state is not None else None
+    )
+    return _ChunkKdaWithSnapshots.apply(
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        g_raw.contiguous(),
+        beta.contiguous(),
+        A_log.contiguous(),
+        dt_bias.contiguous(),
+        init_state,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        snapshot_slot_by_chunk,
+        final_snapshot_slot_by_seq,
+        int(num_snapshots),
         bool(output_final_state),
         float(scale),
         float(lower_bound),
@@ -1829,6 +2353,140 @@ class Glm53KdaSelfAttention(MegatronModule):
                 rec_final = _add_autograd_dependency(rec_final, chain_grad_dep)
         return rec_out[0], conv_final, rec_final
 
+    def _run_kda_bucket_with_snapshots(
+        self,
+        bucket: GdnSegmentBucketPlan,
+        qkv_flat: Tensor,
+        g_raw_flat: Tensor,
+        beta_flat: Tensor,
+        parent_states: tuple[Tensor, Tensor],
+        *,
+        group: Any | None,
+        recurrent_cp: bool,
+        output_final_state: bool,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor, Tensor]:
+        """Run an HLD KDA bucket emitting fused chunk-boundary recurrent & conv snapshots."""
+        snapshot_plan = bucket.snapshot_plan
+        if snapshot_plan is None:
+            raise ValueError(
+                "_run_kda_bucket_with_snapshots requires bucket.snapshot_plan"
+            )
+        conv_initial, recurrent_initial = parent_states
+        token_count = int(qkv_flat.shape[0])
+
+        # Gather causal-conv tail windows from RAW pre-conv qkv so backward autograd
+        # accumulates light-child conv tail gradients directly onto raw qkv.
+        conv_snapshots = _extract_conv_snapshots(
+            qkv_flat,
+            snapshot_plan.conv_snapshot_token_ends,
+            tail_width=int(conv_initial.shape[-1]),
+        )
+
+        conv_output_final_state = output_final_state
+        chain_conv_final: Tensor | None = None
+        chain_grad_dep: Tensor | None = None
+        if recurrent_cp:
+            conv_initial, chain_conv_final, chain_grad_dep = (
+                _chain_conv_initial_and_final(
+                    qkv_flat,
+                    bucket.cu_seqlens_cpu,
+                    bucket.lengths_by_rank_cpu,
+                    conv_initial,
+                    group=group,
+                    output_final_state=output_final_state,
+                )
+            )
+            conv_output_final_state = False
+
+        conv_w = self._conv_weight_flat(qkv_flat.dtype)
+        if token_count > 0:
+            qkv_conv, conv_final = packed_varlen_causal_conv(
+                qkv_flat,
+                bucket.cu_seqlens,
+                conv_initial,
+                conv_w,
+                None,
+                activation=PackedConvActivation.SILU,
+                output_final_state=conv_output_final_state,
+            )
+        else:
+            qkv_conv = qkv_flat
+            conv_final = conv_initial if conv_output_final_state else None
+        if recurrent_cp:
+            conv_final = chain_conv_final
+
+        q_seg, k_seg, v_seg = qkv_conv.split(self.local_qkv_dim, dim=-1)
+        q_in = q_seg.view(1, token_count, self.local_num_heads, self.head_dim)
+        k_in = k_seg.view(1, token_count, self.local_num_heads, self.head_dim)
+        v_in = v_seg.view(1, token_count, self.local_num_heads, self.head_dim)
+        g_in = g_raw_flat.view(1, token_count, self.local_num_heads, self.head_dim)
+        beta_in = beta_flat.view(1, token_count, self.local_num_heads)
+
+        if recurrent_cp:
+            rec_out, rec_final, rec_snapshots = chunk_kda_native_cp_with_snapshots(
+                q_in,
+                k_in,
+                v_in,
+                g_raw=g_in,
+                beta=beta_in,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                initial_state=recurrent_initial,
+                group=group,
+                output_final_state=output_final_state,
+                snapshot_slot_by_chunk=snapshot_plan.snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=snapshot_plan.final_snapshot_slot_by_seq,
+                num_snapshots=snapshot_plan.snapshot_count,
+                cu_seqlens=bucket.cu_seqlens,
+                cu_seqlens_cpu=bucket.cu_seqlens_cpu,
+                lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
+                lower_bound=self.gate_lower_bound,
+                use_qk_l2norm_in_kernel=True,
+            )
+        elif token_count == 0:
+            if snapshot_plan.snapshot_count != 0:
+                raise ValueError(
+                    f"empty local KDA bucket cannot emit {snapshot_plan.snapshot_count} snapshots"
+                )
+            rec_out = q_in
+            rec_final = recurrent_initial if output_final_state else None
+            rec_snapshots = q_in.new_empty(
+                (0, self.local_num_heads, self.head_dim, self.head_dim),
+                dtype=torch.float32,
+            )
+        else:
+            rec_out, rec_final, rec_snapshots = chunk_kda_with_snapshots(
+                q_in,
+                k_in,
+                v_in,
+                g_raw=g_in,
+                beta=beta_in,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                initial_state=recurrent_initial,
+                output_final_state=output_final_state,
+                cu_seqlens=bucket.cu_seqlens,
+                cu_seqlens_cpu=bucket.cu_seqlens_cpu,
+                snapshot_slot_by_chunk=snapshot_plan.snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=snapshot_plan.final_snapshot_slot_by_seq,
+                num_snapshots=snapshot_plan.snapshot_count,
+                lower_bound=self.gate_lower_bound,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+        if chain_grad_dep is not None:
+            rec_out = _add_autograd_dependency(rec_out, chain_grad_dep)
+            if conv_final is not None:
+                conv_final = _add_autograd_dependency(conv_final, chain_grad_dep)
+            if rec_final is not None:
+                rec_final = _add_autograd_dependency(rec_final, chain_grad_dep)
+            if snapshot_plan.snapshot_count > 0:
+                conv_snapshots = _add_autograd_dependency(
+                    conv_snapshots, chain_grad_dep
+                )
+                rec_snapshots = _add_autograd_dependency(rec_snapshots, chain_grad_dep)
+        return rec_out[0], conv_final, rec_final, conv_snapshots, rec_snapshots
+
     def _run_depth_buckets(
         self,
         qkv: Tensor,
@@ -1877,26 +2535,54 @@ class Glm53KdaSelfAttention(MegatronModule):
                 parent_conv = _add_autograd_dependency(parent_conv, cp_dependency)
                 parent_rec = _add_autograd_dependency(parent_rec, cp_dependency)
 
-            seg_out, seg_conv, seg_rec = self._run_kda_bucket(
-                bucket,
-                seg_qkv,
-                seg_g,
-                seg_beta,
-                (parent_conv, parent_rec),
-                group=group,
-                recurrent_cp=recurrent_cp,
-                output_final_state=bucket.needs_final_state or recurrent_cp,
-            )
+            snapshot_plan = bucket.snapshot_plan
+            conv_snapshots: Tensor | None = None
+            rec_snapshots: Tensor | None = None
+            if snapshot_plan is not None:
+                (
+                    seg_out,
+                    seg_conv,
+                    seg_rec,
+                    conv_snapshots,
+                    rec_snapshots,
+                ) = self._run_kda_bucket_with_snapshots(
+                    bucket,
+                    seg_qkv,
+                    seg_g,
+                    seg_beta,
+                    (parent_conv, parent_rec),
+                    group=group,
+                    recurrent_cp=recurrent_cp,
+                    output_final_state=bucket.needs_final_state,
+                )
+            else:
+                seg_out, seg_conv, seg_rec = self._run_kda_bucket(
+                    bucket,
+                    seg_qkv,
+                    seg_g,
+                    seg_beta,
+                    (parent_conv, parent_rec),
+                    group=group,
+                    recurrent_cp=recurrent_cp,
+                    output_final_state=bucket.needs_final_state,
+                )
             if bucket.needs_final_state and (seg_conv is None or seg_rec is None):
                 raise RuntimeError("KDA tree bucket failed to return final states")
+            dep_tensors: list[Tensor | None] = [seg_out]
             if (
                 bucket.needs_final_state
                 and seg_conv is not None
                 and seg_rec is not None
             ):
-                cp_dependency = _make_autograd_dependency(seg_out, seg_conv, seg_rec)
-            else:
-                cp_dependency = _make_autograd_dependency(seg_out)
+                dep_tensors.extend((seg_conv, seg_rec))
+            if (
+                snapshot_plan is not None
+                and snapshot_plan.snapshot_count > 0
+                and conv_snapshots is not None
+                and rec_snapshots is not None
+            ):
+                dep_tensors.extend((conv_snapshots, rec_snapshots))
+            cp_dependency = _make_autograd_dependency(*dep_tensors)
 
             if int(bucket.real_token_count) > 0:
                 rec_out = scatter_bucket_output_compact(
@@ -1909,6 +2595,14 @@ class Glm53KdaSelfAttention(MegatronModule):
             if bucket.needs_final_state:
                 state_cache.append(
                     bucket, cast(Tensor, seg_conv), cast(Tensor, seg_rec)
+                )
+            if snapshot_plan is not None and snapshot_plan.snapshot_count > 0:
+                if conv_snapshots is None or rec_snapshots is None:
+                    raise RuntimeError("HLD KDA snapshot bucket must return snapshots")
+                state_cache.append_families(
+                    snapshot_plan.snapshot_family_indices,
+                    conv_snapshots,
+                    rec_snapshots,
                 )
 
         for depth, buckets in enumerate(plan.tree_segment_buckets_by_depth):
@@ -2090,6 +2784,8 @@ __all__ = [
     "Glm53KdaRmsNormGated",
     "Glm53KdaSelfAttention",
     "chunk_kda_native_cp",
+    "chunk_kda_native_cp_with_snapshots",
+    "chunk_kda_with_snapshots",
     "fill_summary_transition_gk",
     "glm53_kda_submodules",
 ]
