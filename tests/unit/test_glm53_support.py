@@ -1135,6 +1135,7 @@ def test_glm53_kda_hld_depth_buckets_dispatch_snapshots_and_resolve_parents(
             group: Any | None,
             recurrent_cp: bool,
             output_final_state: bool,
+            recompute_local_initial_cache: Any = None,
         ) -> tuple[
             torch.Tensor,
             torch.Tensor | None,
@@ -1142,7 +1143,13 @@ def test_glm53_kda_hld_depth_buckets_dispatch_snapshots_and_resolve_parents(
             torch.Tensor,
             torch.Tensor,
         ]:
-            del g_raw_flat, beta_flat, group, recurrent_cp
+            del (
+                g_raw_flat,
+                beta_flat,
+                group,
+                recurrent_cp,
+                recompute_local_initial_cache,
+            )
             snap = bucket.snapshot_plan
             assert snap is not None
             self.snapshot_calls.append((snap.snapshot_count, output_final_state))
@@ -1171,8 +1178,15 @@ def test_glm53_kda_hld_depth_buckets_dispatch_snapshots_and_resolve_parents(
             group: Any | None,
             recurrent_cp: bool,
             output_final_state: bool,
+            recompute_local_initial_cache: Any = None,
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-            del g_raw_flat, beta_flat, group, recurrent_cp
+            del (
+                g_raw_flat,
+                beta_flat,
+                group,
+                recurrent_cp,
+                recompute_local_initial_cache,
+            )
             self.plain_calls.append(output_final_state)
             if bucket.parent_indices_cpu is not None:
                 self.seen_parent_ids.append(
@@ -1264,3 +1278,175 @@ def test_fla_hld_kernels_reject_both_g_and_gk() -> None:
             cu_seqlens=None,
             scale=0.125,
         )
+
+
+def test_glm53_kda_recompute_local_initial_cache_capture_and_pop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CP KDA buckets capture `local_initial` under no_grad and pop it on recompute."""
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from art.megatron.glm53 import kda_cp
+
+    heads, dim = 2, 4
+    qkv_dim = heads * dim
+    seq_len = 8
+
+    bucket = SimpleNamespace(
+        segment_count=1,
+        length=seq_len,
+        cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32),
+        cu_seqlens_cpu=torch.tensor([0, seq_len], dtype=torch.int32),
+        lengths_by_rank_cpu=torch.tensor([[seq_len], [seq_len]], dtype=torch.int32),
+        snapshot_plan=SimpleNamespace(
+            conv_snapshot_token_ends=torch.tensor([3], dtype=torch.int64),
+            snapshot_slot_by_chunk=torch.tensor([0], dtype=torch.int32),
+            final_snapshot_slot_by_seq=None,
+            snapshot_count=1,
+        ),
+    )
+
+    class _StubKda:
+        local_qkv_dim = qkv_dim
+        local_num_heads = heads
+        head_dim = dim
+        gate_lower_bound = -5.0
+        A_log = torch.zeros(heads)
+        dt_bias = torch.zeros(heads)
+
+        def _conv_weight_flat(self, dtype: torch.dtype) -> torch.Tensor:
+            return torch.zeros(3 * qkv_dim, 4, dtype=dtype)
+
+    monkeypatch.setattr(
+        kda_cp,
+        "_chain_conv_initial_and_final",
+        lambda qkv, cu, lbr, conv_init, group, output_final_state: (
+            conv_init,
+            conv_init if output_final_state else None,
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        kda_cp,
+        "packed_varlen_causal_conv",
+        lambda qkv, cu, conv_init, w, bias, activation, output_final_state: (
+            qkv,
+            conv_init if output_final_state else None,
+        ),
+    )
+
+    recorded: list[tuple[str, torch.Tensor | None, bool]] = []
+    cached_value = torch.full((1, heads, dim, dim), 7.5, dtype=torch.float32)
+
+    def _fake_cp(
+        q: torch.Tensor,
+        *args: Any,
+        precomputed_local_initial: torch.Tensor | None = None,
+        capture_local_initial: list[torch.Tensor] | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del args, kwargs
+        recorded.append(
+            ("plain", precomputed_local_initial, capture_local_initial is not None)
+        )
+        if capture_local_initial is not None:
+            capture_local_initial.append(cached_value.clone())
+        return q, None
+
+    def _fake_cp_snaps(
+        q: torch.Tensor,
+        *args: Any,
+        precomputed_local_initial: torch.Tensor | None = None,
+        capture_local_initial: list[torch.Tensor] | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        del args, kwargs
+        recorded.append(
+            ("snaps", precomputed_local_initial, capture_local_initial is not None)
+        )
+        if capture_local_initial is not None:
+            capture_local_initial.append(cached_value.clone())
+        return q, None, torch.zeros((1, heads, dim, dim), dtype=torch.float32)
+
+    monkeypatch.setattr(kda_cp, "chunk_kda_native_cp", _fake_cp)
+    monkeypatch.setattr(kda_cp, "chunk_kda_native_cp_with_snapshots", _fake_cp_snaps)
+
+    stub = _StubKda()
+    qkv = torch.zeros(seq_len, 3 * qkv_dim)
+    g_raw = torch.zeros(seq_len, heads, dim)
+    beta = torch.zeros(seq_len, heads)
+    parent = (
+        torch.zeros(1, 3 * qkv_dim, 3),
+        torch.zeros(1, heads, dim, dim),
+    )
+
+    # Plain CP bucket: capture during no_grad, pop during enable_grad recompute
+    cache: dict[tuple[int, int], torch.Tensor] = {}
+    with torch.no_grad():
+        kda_cp.Glm53KdaSelfAttention._run_kda_bucket(
+            cast(Any, stub),
+            cast(Any, bucket),
+            qkv,
+            g_raw,
+            beta,
+            parent,
+            group=None,
+            recurrent_cp=True,
+            output_final_state=False,
+            recompute_local_initial_cache=cache,
+        )
+    assert (id(stub), id(bucket)) in cache
+    with torch.enable_grad():
+        kda_cp.Glm53KdaSelfAttention._run_kda_bucket(
+            cast(Any, stub),
+            cast(Any, bucket),
+            qkv,
+            g_raw,
+            beta,
+            parent,
+            group=None,
+            recurrent_cp=True,
+            output_final_state=False,
+            recompute_local_initial_cache=cache,
+        )
+    assert cache == {}
+
+    # HLD snapshot CP bucket: capture during no_grad, pop during enable_grad recompute
+    with torch.no_grad():
+        kda_cp.Glm53KdaSelfAttention._run_kda_bucket_with_snapshots(
+            cast(Any, stub),
+            cast(Any, bucket),
+            qkv,
+            g_raw,
+            beta,
+            parent,
+            group=None,
+            recurrent_cp=True,
+            output_final_state=False,
+            recompute_local_initial_cache=cache,
+        )
+    assert (id(stub), id(bucket)) in cache
+    with torch.enable_grad():
+        kda_cp.Glm53KdaSelfAttention._run_kda_bucket_with_snapshots(
+            cast(Any, stub),
+            cast(Any, bucket),
+            qkv,
+            g_raw,
+            beta,
+            parent,
+            group=None,
+            recurrent_cp=True,
+            output_final_state=False,
+            recompute_local_initial_cache=cache,
+        )
+    assert cache == {}
+
+    assert [tag for tag, _, _ in recorded] == ["plain", "plain", "snaps", "snaps"]
+    assert recorded[0][1] is None and recorded[0][2] is True
+    assert recorded[1][1] is not None and torch.equal(recorded[1][1], cached_value)
+    assert recorded[1][2] is False
+    assert recorded[2][1] is None and recorded[2][2] is True
+    assert recorded[3][1] is not None and torch.equal(recorded[3][1], cached_value)
+    assert recorded[3][2] is False

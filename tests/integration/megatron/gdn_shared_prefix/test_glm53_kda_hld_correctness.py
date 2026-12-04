@@ -495,6 +495,168 @@ def test_glm53_kda_hld_cp2_chained_comb_matches_flattened_oracle(
         assert (tmp_path / f"cp{cp_size}_rank_{rank}.ok").read_text() == "ok\n"
 
 
+def _cp2_kda_hld_recompute_worker(
+    rank: int,
+    cp_size: int,
+    init_method: str,
+    output_dir: str,
+) -> None:
+    from megatron.core import tensor_parallel
+
+    from art.megatron.gdn.operator import _gdn_runtime_state
+    from art.megatron.glm53 import kda_cp
+
+    torch.cuda.set_device(rank)
+    init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        rank=rank,
+        world_size=cp_size,
+    )
+    try:
+        ps.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=cp_size,
+            expert_model_parallel_size=1,
+        )
+        device = torch.device("cuda", rank)
+        hidden_size, num_heads, head_dim = 256, 8, 128
+
+        group_ids, parent_ids = _comb_groups_and_parents(
+            depth=16,
+            root_len=512,
+            step_len=512,
+            leaf_len=512,
+            terminal_extras=(0, 0),
+        )
+        spec = parse_gdn_prefix_tree_segments(group_ids, parent_ids)
+        seq_len = int(group_ids.shape[1])
+        layout = _uniform_attention_layout(seq_len, cp_size)
+        planner_cfg = GdnPlannerConfig.from_model_shape(
+            hidden_size=4096,
+            tensor_model_parallel_size=1,
+            linear_num_key_heads=64,
+            linear_num_value_heads=64,
+            linear_key_head_dim=head_dim,
+            linear_value_head_dim=head_dim,
+        )
+        dec = build_gdn_global_execution_decision(
+            spec,
+            cp_size=cp_size,
+            attention_token_layout_index=layout,
+            planner_config=planner_cfg,
+        )
+        assert dec.hld_plan is not None and any(dec.chained_nodes)
+        plan = materialize_gdn_rank_execution_plan(
+            spec, dec, device=device, cp_rank=rank, planner_config=planner_cfg
+        )
+
+        layer = _make_kda_layer(
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            device=device,
+            seed=9100,
+        )
+        gen = torch.Generator(device="cpu").manual_seed(9200)
+        hidden_full = (
+            torch.randn(seq_len, 1, hidden_size, dtype=torch.bfloat16, generator=gen)
+            * 0.5
+        ).to(device)
+        output_grad_full = torch.randn(
+            seq_len, 1, hidden_size, dtype=torch.bfloat16, generator=gen
+        ).to(device)
+
+        ref_out, ref_x_grad, ref_p_grads = _flattened_kda_reference(
+            layer, hidden_full, group_ids, parent_ids, output_grad_full
+        )
+
+        layer.zero_grad(set_to_none=True)
+        local_ranges = layout.ownership_ranges_by_rank[rank]
+        local_idx = torch.tensor(
+            [pos for start, end, _ in local_ranges for pos in range(start, end)],
+            dtype=torch.long,
+            device=device,
+        )
+        local_x = (
+            hidden_full.index_select(0, local_idx).detach().clone().requires_grad_(True)
+        )
+        local_go = output_grad_full.index_select(0, local_idx)
+        bias = SimpleNamespace(gdn_execution_plan=plan)
+
+        summary_calls = 0
+        orig_fwd_summary = kda_cp._kda_fwd_summary
+
+        def _counting_fwd_summary(*args: Any, **kwargs: Any) -> Any:
+            nonlocal summary_calls
+            summary_calls += 1
+            return orig_fwd_summary(*args, **kwargs)
+
+        def _ckpt_forward(x_in: torch.Tensor) -> torch.Tensor:
+            out, _ = layer(x_in, attention_mask=None, attention_bias=bias)
+            return out
+
+        with patch.object(kda_cp, "_kda_fwd_summary", _counting_fwd_summary):
+            local_out = tensor_parallel.checkpoint(_ckpt_forward, False, local_x)
+            assert summary_calls == 1, (
+                f"rank {rank}: expected 1 _kda_fwd_summary call in forward, got {summary_calls}"
+            )
+            assert len(_gdn_runtime_state(bias).recompute_local_initial) == 1, (
+                f"rank {rank}: expected cached local_initial after checkpointed forward"
+            )
+            (local_out.float() * local_go.float()).sum().backward()
+            assert summary_calls == 1, (
+                f"rank {rank}: recompute should reuse cached local_initial and skip "
+                f"_kda_fwd_summary (got {summary_calls} calls)"
+            )
+            assert not _gdn_runtime_state(bias).recompute_local_initial, (
+                f"rank {rank}: recompute_local_initial cache should be empty after backward"
+            )
+
+        assert local_x.grad is not None
+        all_reduce_parameter_grads_coalesced(
+            layer, group=ps.get_context_parallel_group()
+        )
+        cp_p_grads = {
+            pname: param.grad.detach().float().clone()
+            for pname, param in layer.named_parameters()
+            if param.grad is not None
+        }
+        _assert_kda_parity(
+            tag=f"cp{cp_size}_recompute_rank{rank}",
+            actual_out=local_out.detach(),
+            ref_out=ref_out.index_select(0, local_idx),
+            actual_x_grad=local_x.grad.detach(),
+            ref_x_grad=ref_x_grad.index_select(0, local_idx),
+            actual_param_grads=cp_p_grads,
+            ref_param_grads=ref_p_grads,
+        )
+        Path(output_dir, f"cp{cp_size}_recompute_rank_{rank}.ok").write_text("ok\n")
+    finally:
+        if getattr(ps, "model_parallel_is_initialized", lambda: False)():
+            ps.destroy_model_parallel()
+        destroy_process_group()
+
+
+def test_glm53_kda_hld_cp2_recompute_caches_local_initial_and_matches_oracle(
+    tmp_path: Path,
+) -> None:
+    cp_size = 2
+    _skip_without_gpus(cp_size)
+    init_method = file_init_method(tmp_path, "glm53_kda_hld_cp2_recompute")
+    mp.spawn(
+        _cp2_kda_hld_recompute_worker,
+        args=(cp_size, init_method, str(tmp_path)),
+        nprocs=cp_size,
+        join=True,
+    )
+    for rank in range(cp_size):
+        assert (
+            tmp_path / f"cp{cp_size}_recompute_rank_{rank}.ok"
+        ).read_text() == "ok\n"
+
+
 def _kda_hld_speedup_worker(
     rank: int,
     init_method: str,

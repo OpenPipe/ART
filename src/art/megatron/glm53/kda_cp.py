@@ -41,6 +41,7 @@ import triton.language as tl
 from art.megatron.gdn.conv_gelu import PackedConvActivation, packed_varlen_causal_conv
 from art.megatron.gdn.fla_autotune import ensure_blackwell_fwd_h_configs
 from art.megatron.gdn.fla_cp import (
+    _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES,
     _broadcast_chain_final_state,
     _external_final_state_grad,
     _fla_chunk_boundaries_aligned_cpu,
@@ -72,6 +73,8 @@ from art.megatron.gdn.operator import (
     _default_cp_group,
     _empty_autograd_dependency,
     _extract_conv_snapshots,
+    _gdn_runtime_state,
+    _is_megatron_checkpointing,
     _make_autograd_dependency,
     _make_zero_autograd_dependency,
     _scale_state_gradient,
@@ -688,6 +691,8 @@ class _NativeCpChunkKDA(torch.autograd.Function):
         snapshot_slot_by_chunk: Tensor | None,
         final_snapshot_slot_by_seq: Tensor | None,
         num_snapshots: int,
+        precomputed_local_initial: Tensor | None = None,
+        capture_local_initial: list[Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor]:
         _ensure_kda_runtime_compat()
         from fla.modules.l2norm import l2norm_fwd
@@ -713,18 +718,31 @@ class _NativeCpChunkKDA(torch.autograd.Function):
                 raise ValueError(
                     f"empty CP KDA shard cannot emit {int(num_snapshots)} snapshots"
                 )
-            summary = _identity_summary(
-                reference=q,
-                head_count=head_count,
-                key_dim=key_dim,
-                value_dim=value_dim,
-                sequence_count=sequence_count,
-                multi=cu_seqlens is not None,
-            )
-            prefix_summary = _prefix_summary_exclusive(summary, group)
-            local_initial = _scan_fwd_initial_state(
-                prefix_summary, initial_state
-            ).contiguous()
+            if (
+                precomputed_local_initial is not None
+                and tuple(precomputed_local_initial.shape) == tuple(initial_state.shape)
+                and precomputed_local_initial.device == initial_state.device
+            ):
+                local_initial = precomputed_local_initial.float().contiguous()
+            else:
+                summary = _identity_summary(
+                    reference=q,
+                    head_count=head_count,
+                    key_dim=key_dim,
+                    value_dim=value_dim,
+                    sequence_count=sequence_count,
+                    multi=cu_seqlens is not None,
+                )
+                prefix_summary = _prefix_summary_exclusive(summary, group)
+                local_initial = _scan_fwd_initial_state(
+                    prefix_summary, initial_state
+                ).contiguous()
+                if (
+                    capture_local_initial is not None
+                    and int(local_initial.numel()) * int(local_initial.element_size())
+                    <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
+                ):
+                    capture_local_initial.append(local_initial.detach())
             final_state = (
                 _broadcast_chain_final_state(local_initial, group)
                 if output_final_state
@@ -794,11 +812,26 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             safe_gate=True,
             disable_recompute=False,
         )
-        summary = _kda_fwd_summary(kg=kg, w=w, u=u, gk=g_cumsum, cu_seqlens=cu_seqlens)
-        prefix_summary = _prefix_summary_exclusive(summary, group)
-        local_initial = _scan_fwd_initial_state(
-            prefix_summary, initial_state
-        ).contiguous()
+        if (
+            precomputed_local_initial is not None
+            and tuple(precomputed_local_initial.shape) == tuple(initial_state.shape)
+            and precomputed_local_initial.device == initial_state.device
+        ):
+            local_initial = precomputed_local_initial.float().contiguous()
+        else:
+            summary = _kda_fwd_summary(
+                kg=kg, w=w, u=u, gk=g_cumsum, cu_seqlens=cu_seqlens
+            )
+            prefix_summary = _prefix_summary_exclusive(summary, group)
+            local_initial = _scan_fwd_initial_state(
+                prefix_summary, initial_state
+            ).contiguous()
+            if (
+                capture_local_initial is not None
+                and int(local_initial.numel()) * int(local_initial.element_size())
+                <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
+            ):
+                capture_local_initial.append(local_initial.detach())
         h, v_new, local_final_state, snapshots = (
             chunk_gated_delta_rule_fwd_h_with_snapshots(
                 k=kg,
@@ -935,6 +968,8 @@ class _NativeCpChunkKDA(torch.autograd.Function):
                 torch.zeros_like(A_log),
                 torch.zeros_like(dt_bias),
                 dh0.to(local_initial),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -1109,6 +1144,8 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
         )
 
 
@@ -1182,6 +1219,8 @@ def chunk_kda_native_cp(
     scale: float | None = None,
     lower_bound: float = -5.0,
     use_qk_l2norm_in_kernel: bool = True,
+    precomputed_local_initial: Tensor | None = None,
+    capture_local_initial: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run FLA KDA recurrence on a CP-sharded logical chain (single or varlen)."""
     out, final_state, _snapshots = chunk_kda_native_cp_with_snapshots(
@@ -1204,6 +1243,8 @@ def chunk_kda_native_cp(
         scale=scale,
         lower_bound=lower_bound,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        precomputed_local_initial=precomputed_local_initial,
+        capture_local_initial=capture_local_initial,
     )
     return out, final_state
 
@@ -1229,6 +1270,8 @@ def chunk_kda_native_cp_with_snapshots(
     scale: float | None = None,
     lower_bound: float = -5.0,
     use_qk_l2norm_in_kernel: bool = True,
+    precomputed_local_initial: Tensor | None = None,
+    capture_local_initial: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor]:
     """Run CP-sharded FLA KDA returning `(out, final_state, snapshots)`."""
     _validate_kda_cp_inputs(
@@ -1264,6 +1307,8 @@ def chunk_kda_native_cp_with_snapshots(
         snapshot_slot_by_chunk,
         final_snapshot_slot_by_seq,
         int(num_snapshots),
+        precomputed_local_initial,
+        capture_local_initial,
     )
 
 
@@ -2241,6 +2286,7 @@ class Glm53KdaSelfAttention(MegatronModule):
         group: Any | None,
         recurrent_cp: bool,
         output_final_state: bool,
+        recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         from fla.ops.kda import chunk_kda
 
@@ -2302,6 +2348,16 @@ class Glm53KdaSelfAttention(MegatronModule):
             beta_in = beta_flat.view(1, token_count, self.local_num_heads)
 
         if recurrent_cp:
+            precomputed_local_initial: Tensor | None = None
+            capture_local_initial: list[Tensor] | None = None
+            cache_key = (id(self), id(bucket))
+            if recompute_local_initial_cache is not None:
+                if torch.is_grad_enabled():
+                    precomputed_local_initial = recompute_local_initial_cache.pop(
+                        cache_key, None
+                    )
+                else:
+                    capture_local_initial = []
             rec_out, rec_final = chunk_kda_native_cp(
                 q_in,
                 k_in,
@@ -2318,7 +2374,11 @@ class Glm53KdaSelfAttention(MegatronModule):
                 lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
                 lower_bound=self.gate_lower_bound,
                 use_qk_l2norm_in_kernel=True,
+                precomputed_local_initial=precomputed_local_initial,
+                capture_local_initial=capture_local_initial,
             )
+            if recompute_local_initial_cache is not None and capture_local_initial:
+                recompute_local_initial_cache[cache_key] = capture_local_initial[0]
         elif token_count == 0:
             rec_out = q_in
             rec_final = recurrent_initial if output_final_state else None
@@ -2364,6 +2424,7 @@ class Glm53KdaSelfAttention(MegatronModule):
         group: Any | None,
         recurrent_cp: bool,
         output_final_state: bool,
+        recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor, Tensor]:
         """Run an HLD KDA bucket emitting fused chunk-boundary recurrent & conv snapshots."""
         snapshot_plan = bucket.snapshot_plan
@@ -2423,6 +2484,16 @@ class Glm53KdaSelfAttention(MegatronModule):
         beta_in = beta_flat.view(1, token_count, self.local_num_heads)
 
         if recurrent_cp:
+            precomputed_local_initial: Tensor | None = None
+            capture_local_initial: list[Tensor] | None = None
+            cache_key = (id(self), id(bucket))
+            if recompute_local_initial_cache is not None:
+                if torch.is_grad_enabled():
+                    precomputed_local_initial = recompute_local_initial_cache.pop(
+                        cache_key, None
+                    )
+                else:
+                    capture_local_initial = []
             rec_out, rec_final, rec_snapshots = chunk_kda_native_cp_with_snapshots(
                 q_in,
                 k_in,
@@ -2442,7 +2513,11 @@ class Glm53KdaSelfAttention(MegatronModule):
                 lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
                 lower_bound=self.gate_lower_bound,
                 use_qk_l2norm_in_kernel=True,
+                precomputed_local_initial=precomputed_local_initial,
+                capture_local_initial=capture_local_initial,
             )
+            if recompute_local_initial_cache is not None and capture_local_initial:
+                recompute_local_initial_cache[cache_key] = capture_local_initial[0]
         elif token_count == 0:
             if snapshot_plan.snapshot_count != 0:
                 raise ValueError(
@@ -2496,6 +2571,7 @@ class Glm53KdaSelfAttention(MegatronModule):
         *,
         group: Any | None,
         cp_dependency: Tensor | None,
+        recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         batch, seq_len = qkv.shape[:2]
         qkv_2d = qkv.reshape(batch * seq_len, 3 * self.local_qkv_dim)
@@ -2554,6 +2630,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                     group=group,
                     recurrent_cp=recurrent_cp,
                     output_final_state=bucket.needs_final_state,
+                    recompute_local_initial_cache=recompute_local_initial_cache,
                 )
             else:
                 seg_out, seg_conv, seg_rec = self._run_kda_bucket(
@@ -2565,6 +2642,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                     group=group,
                     recurrent_cp=recurrent_cp,
                     output_final_state=bucket.needs_final_state,
+                    recompute_local_initial_cache=recompute_local_initial_cache,
                 )
             if bucket.needs_final_state and (seg_conv is None or seg_rec is None):
                 raise RuntimeError("KDA tree bucket failed to return final states")
@@ -2696,8 +2774,19 @@ class Glm53KdaSelfAttention(MegatronModule):
                         gate[:, :n],
                     )
                 cp_dep = _empty_autograd_dependency(qkv)
+            recompute_local_initial_cache = (
+                _gdn_runtime_state(attention_bias).recompute_local_initial
+                if attention_bias is not None and _is_megatron_checkpointing()
+                else None
+            )
             core_out, cp_dep = self._run_depth_buckets(
-                qkv, g_raw, beta, plan, group=cp_group, cp_dependency=cp_dep
+                qkv,
+                g_raw,
+                beta,
+                plan,
+                group=cp_group,
+                cp_dependency=cp_dep,
+                recompute_local_initial_cache=recompute_local_initial_cache,
             )
             gdn_out = self._project_output(core_out, gate, dependency=cp_dep)
             attn_out = gdn_cp_gdn_to_attention_layout(
