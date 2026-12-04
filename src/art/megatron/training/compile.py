@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import os
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from megatron.core.transformer.transformer_layer import TransformerLayer
 import torch
 from torch._dynamo import config as dynamo_config
 
@@ -11,8 +10,10 @@ from art.megatron.compile_workarounds import (
     _isolate_moe_compile_cache,
     install_torch_compile_workarounds,
 )
-from art.megatron.provider import ProviderBundle
-from art.megatron.training.model_chunks import ModelChunks
+
+if TYPE_CHECKING:
+    from art.megatron.provider import ProviderBundle
+    from art.megatron.training.model_chunks import ModelChunks
 
 _DYNAMO_CONFIG = cast(Any, dynamo_config)
 
@@ -41,32 +42,62 @@ def compile_enabled() -> bool:
     }
 
 
-def _set_child_module(
-    parent: torch.nn.Module,
-    name: str,
-    child: torch.nn.Module,
+def _transformer_layer_type() -> type[Any]:
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+
+    return TransformerLayer
+
+
+def _is_compiled_callable(fn: Any) -> bool:
+    return getattr(fn, "_torchdynamo_orig_callable", None) is not None
+
+
+def _compile_transformer_layers(
+    module: torch.nn.Module,
+    *,
+    layer_type: type[Any] | None = None,
+    **compile_kwargs: Any,
 ) -> None:
-    if isinstance(parent, torch.nn.ModuleList | torch.nn.Sequential):
-        parent[int(name)] = child
-        return
-    setattr(parent, name, child)
-
-
-def _compile_transformer_layers(module: torch.nn.Module) -> None:
-    for name, child in list(module.named_children()):
-        if isinstance(child, TransformerLayer):
+    resolved_layer_type = (
+        _transformer_layer_type() if layer_type is None else layer_type
+    )
+    for child in module.children():
+        if isinstance(child, resolved_layer_type):
             physical_forward = getattr(child, "_art_gdn_island_physical_forward", None)
             if callable(physical_forward):
-                setattr(
-                    child,
-                    "_art_gdn_island_physical_forward",
-                    torch.compile(physical_forward),
-                )
+                if getattr(
+                    child, "_art_gdn_island_compiled_physical_forward", None
+                ) is not physical_forward and not _is_compiled_callable(
+                    physical_forward
+                ):
+                    compiled_forward = torch.compile(physical_forward, **compile_kwargs)
+                    setattr(
+                        child,
+                        "_art_gdn_island_physical_forward",
+                        compiled_forward,
+                    )
+                    setattr(
+                        child,
+                        "_art_gdn_island_compiled_physical_forward",
+                        compiled_forward,
+                    )
                 continue
-            compiled_child = cast(torch.nn.Module, torch.compile(child))
-            _set_child_module(parent=module, name=name, child=compiled_child)
+            if getattr(child, "_compiled_call_impl", None) is None:
+                # Compile the TransformerLayer in place via nn.Module.compile() so the
+                # decoder retains the real TransformerLayer instance instead of an
+                # OptimizedModule wrapper. megatron-core >= 0.20.1 full recompute
+                # (`megatron.core.recompute.checkpointed_forward`) dispatches on
+                # `isinstance(layer, TransformerLayer)`; replacing layers with
+                # OptimizedModule silently routes them into the MambaLayer branch and
+                # strips `attention_bias`, `padding_mask`, `context`, `context_mask`,
+                # and `input_ids`.
+                child.compile(**compile_kwargs)
             continue
-        _compile_transformer_layers(child)
+        _compile_transformer_layers(
+            child,
+            layer_type=resolved_layer_type,
+            **compile_kwargs,
+        )
 
 
 def configure_training_compile(
