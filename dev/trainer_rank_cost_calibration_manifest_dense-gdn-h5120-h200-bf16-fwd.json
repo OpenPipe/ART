@@ -1,0 +1,47 @@
+{
+ "campaign_labels": [
+
+ ],
+ "cells": [
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-agent8","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-agent8","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-agent8","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-bal5","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-bal5","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-bal5","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-flat","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-flat","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-flat","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g16","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g16","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g16","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g4x4","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g4x4","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g4x4","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g8","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g8","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-grpo-g8","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero2","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero2","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero2","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero3","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero3","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero3","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero","cp":2,"ep":1,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.8-27B|L64|tp1|cp2","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero","cp":4,"ep":1,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.8-27B|L64|tp1|cp4","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1},
+  {"campaign":"tr-a5-27b-cp-fwd","cell":"cal-hetero","cp":8,"ep":1,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.8-27B|L64|tp1|cp8","layers":64,"model":"Qwen/Qwen3.8-27B","tp":1}
+ ],
+ "description": "Expected calibration cells for the Qwen3.5/3.8-27B (dense GDN + attention, hidden 5,120) forward-only (grad_enabled=False) execution class on H200 bf16 post-#1198/#1204, measured at TP1 x CP2, TP1 x CP4, and TP1 x CP8 across flat GRPO, hierarchical GRPO, heterogeneous controls, balanced depth-5 trees (cal-bal5) and 8-turn agentic combs (cal-agent8).",
+ "excluded": [
+  {"key":"cal-agent8|Qwen/Qwen3.8-27B|L64|tp1|cp4","reason":"GDN chaining on uniform_depth_7 vs uniform_depth_8 creates a non-monotone 14% step at CP4 that the ten O(segments) features cannot express"},
+  {"key":"cal-grpo-g16|Qwen/Qwen3.8-27B|L64|tp1|cp8","reason":"unchained 3,071-token prompt segments sit on 2 of 8 CP ranks in minimum_effective_span_961 while uniform_depth_2 splits them to 2,111 tokens (-14% bottleneck GDN load)"},
+  {"key":"cal-grpo-g8|Qwen/Qwen3.8-27B|L64|tp1|cp4","reason":"GDN scheduling split between minimum_effective_span_961 and uniform_depth_2 at CP4 differs in direction from CP8 (unchained-segment bottleneck)"},
+  {"key":"cal-grpo-g8|Qwen/Qwen3.8-27B|L64|tp1|cp8","reason":"unchained 3,071-token prompt segments sit on 2 of 8 CP ranks in minimum_effective_span_961 while uniform_depth_2 splits them to 2,111 tokens (-27% bottleneck GDN load)"}
+ ],
+ "launches": {"tr-a5-27b-cp-fwd":{"cells":["cal-grpo-flat:0","cal-grpo-g8:0","cal-grpo-g16:0","cal-grpo-g4x4:0","cal-hetero:0","cal-hetero2:0","cal-hetero3:0","cal-bal5:0","cal-agent8:0"],"extra_args":"--no-grad","model":"Qwen/Qwen3.8-27B","recipe":"dev/trainer_rank_cost_calibration_lattice.sky.yaml","repeat":6,"shapes":[[1,2,1,1],[1,4,1,1],[1,8,1,1]]}},
+ "recipes": [
+
+ ],
+ "schema": "art.dev.trainer_rank_cost_calibration_manifest.v1",
+ "table_id": "dense-gdn-h5120-h200-bf16-fwd"
+}

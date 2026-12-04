@@ -163,6 +163,13 @@ class DkvReduceWork:
     def wait_post_process(self) -> tuple[torch.Tensor, torch.Tensor]:
         self.wait()
         if self.packed_buffer is not None and int(self.packed_buffer.shape[0]) > 0:
+            if self.input_layout == "head_major" and _try_direct_reduce_dkv_head_major(
+                packed_buffer=self.packed_buffer,
+                plan=self.plan,
+                dk_local=self.dk_local,
+                dv_local=self.dv_local,
+            ):
+                return self.dk_local, self.dv_local
             dk_remote, dv_remote = _unpack_packed_tensor_per_peer(
                 self.packed_buffer,
                 self.plan.recv_splits,
@@ -590,6 +597,83 @@ def range_gather_per_peer(
     return torch.cat(chunks, dim=0).contiguous()
 
 
+def _try_direct_reduce_dkv_head_major(
+    *,
+    packed_buffer: torch.Tensor,
+    plan: DkvReducePlan,
+    dk_local: torch.Tensor,
+    dv_local: torch.Tensor,
+) -> bool:
+    """Reduce peer dK/dV directly from ``packed_buffer`` without unpack copies or bf16 atomics."""
+    if len(plan.recv_splits) != len(plan.recv_ranges_by_peer):
+        return False
+    active_peers: list[tuple[int, tuple[TokenRange, ...]]] = []
+    expected_packed_rows = 0
+    for split, peer_ranges in zip(
+        plan.recv_splits, plan.recv_ranges_by_peer, strict=True
+    ):
+        split_int = int(split)
+        if split_int <= 0:
+            continue
+        nonempty = tuple(range_ for range_ in peer_ranges if range_.size() > 0)
+        if sum(range_.size() for range_ in nonempty) != split_int:
+            return False
+        active_peers.append((split_int, nonempty))
+        expected_packed_rows += split_int * 2
+    if not active_peers or expected_packed_rows != int(packed_buffer.shape[0]):
+        return False
+
+    # Fast path 1: all active peers reduce into the exact same single contiguous range
+    # (folded causal CP on 1x128K / 2x128K / 1x256K). Zero-copy view + FP32 sum.
+    if all(len(ranges) == 1 for _, ranges in active_peers):
+        first_range = active_peers[0][1][0]
+        if all(
+            ranges[0].start == first_range.start and ranges[0].end == first_range.end
+            for _, ranges in active_peers
+        ):
+            num_peers = len(active_peers)
+            length = first_range.size()
+            view = packed_buffer.view(num_peers, 2, length, *packed_buffer.shape[1:])
+            if num_peers == 1:
+                dk_sum = view[0, 0].movedim(0, 1)
+                dv_sum = view[0, 1].movedim(0, 1)
+            else:
+                dk_sum = view[:, 0].sum(dim=0, dtype=torch.float32).movedim(0, 1)
+                dv_sum = view[:, 1].sum(dim=0, dtype=torch.float32).movedim(0, 1)
+            if dk_sum.dtype != dk_local.dtype:
+                dk_sum = dk_sum.to(dtype=dk_local.dtype)
+            if dv_sum.dtype != dv_local.dtype:
+                dv_sum = dv_sum.to(dtype=dv_local.dtype)
+            dk_local[:, first_range.start : first_range.end].add_(dk_sum)
+            dv_local[:, first_range.start : first_range.end].add_(dv_sum)
+            return True
+
+    # Fast path 2: small number of contiguous peer ranges — direct sequential non-atomic
+    # slice accumulation without allocating intermediate unpacked dK/dV buffers.
+    total_ranges = sum(len(ranges) for _, ranges in active_peers)
+    if total_ranges <= 16:
+        cursor = 0
+        for split_int, ranges in active_peers:
+            dk_peer = packed_buffer[cursor : cursor + split_int]
+            dv_peer = packed_buffer[cursor + split_int : cursor + split_int * 2]
+            r_cursor = 0
+            for range_ in ranges:
+                size = range_.size()
+                dk_slice = dk_peer[r_cursor : r_cursor + size].movedim(0, 1)
+                dv_slice = dv_peer[r_cursor : r_cursor + size].movedim(0, 1)
+                if dk_slice.dtype != dk_local.dtype:
+                    dk_slice = dk_slice.to(dtype=dk_local.dtype)
+                if dv_slice.dtype != dv_local.dtype:
+                    dv_slice = dv_slice.to(dtype=dv_local.dtype)
+                dk_local[:, range_.start : range_.end].add_(dk_slice)
+                dv_local[:, range_.start : range_.end].add_(dv_slice)
+                r_cursor += size
+            cursor += split_int * 2
+        return True
+
+    return False
+
+
 def _pack_gathered_tensors_per_peer(
     *,
     left_tensor: torch.Tensor,
@@ -609,27 +693,36 @@ def _pack_gathered_tensors_per_peer(
             input_layout=input_layout,
         )
     )
+    gathered_cache: dict[
+        tuple[tuple[int, int], ...], tuple[torch.Tensor, torch.Tensor]
+    ] = {}
     cursor = 0
     for peer_ranges in ranges_by_peer:
         split = sum(range_.size() for range_ in peer_ranges)
         if split <= 0:
             continue
-        packed[cursor : cursor + split].copy_(
-            _gather_peer_rows(
+        range_key = tuple(
+            (range_.start, range_.end) for range_ in peer_ranges if range_.size() > 0
+        )
+        cached = gathered_cache.get(range_key)
+        if cached is None:
+            left_rows = _gather_peer_rows(
                 left_tensor,
                 peer_ranges,
                 input_layout=input_layout,
                 range_meta_cache=range_meta_cache,
             )
-        )
-        packed[cursor + split : cursor + split * 2].copy_(
-            _gather_peer_rows(
+            right_rows = _gather_peer_rows(
                 right_tensor,
                 peer_ranges,
                 input_layout=input_layout,
                 range_meta_cache=range_meta_cache,
             )
-        )
+            cached = (left_rows, right_rows)
+            gathered_cache[range_key] = cached
+        left_rows, right_rows = cached
+        packed[cursor : cursor + split].copy_(left_rows)
+        packed[cursor + split : cursor + split * 2].copy_(right_rows)
         cursor += split * 2
     return packed
 

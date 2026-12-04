@@ -1,0 +1,53 @@
+{
+ "campaign_labels": [
+
+ ],
+ "cells": [
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-agent8","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-agent8","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-agent8","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-agent8","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-agent8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-bal5","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-bal5","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-bal5","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-bal5","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-bal5|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-flat","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-flat","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-flat","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-flat","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-grpo-flat|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g16","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g16","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g16","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g16","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-grpo-g16|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g4x4","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g4x4","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g4x4","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g4x4","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-grpo-g4x4|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g8","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g8","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g8","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-grpo-g8","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-grpo-g8|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero2","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero2","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero2","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero2","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-hetero2|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero3","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero3","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero3","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero3","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-hetero3|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero","cp":2,"ep":2,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero","cp":4,"ep":2,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep2","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero","cp":4,"ep":4,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp4|ep4","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1},
+  {"campaign":"tr-a5-35b-cp-fwd","cell":"cal-hetero","cp":8,"ep":8,"etp":1,"group":null,"key":"cal-hetero|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp8|ep8","layers":40,"model":"Qwen/Qwen3.6-35B-A3B","tp":1}
+ ],
+ "description": "Expected calibration cells for the Qwen3.5/3.6-35B-A3B (GDN + MoE, hidden 2,048) forward-only (grad_enabled=False) execution class on H200 bf16 post-#1198/#1204, measured at TP1 x CP2/EP2, CP4/EP2, CP4/EP4, and CP8/EP8 across flat GRPO, hierarchical GRPO, heterogeneous controls, balanced depth-5 trees (cal-bal5) and 8-turn agentic combs (cal-agent8).",
+ "excluded": [
+  {"key":"cal-hetero|Qwen/Qwen3.6-35B-A3B|L40|tp1|cp2|ep2","reason":"GDN planner owner/chaining decision makes minimum_effective_span_513 11.0% faster than depth_one in forward-only mode at CP2/EP2 despite identical CP2 tiny-segment count (<256) and 1,536 more tokens; O(segments) features cannot express that per-segment GDN scheduling split"}
+ ],
+ "launches": {"tr-a5-35b-cp-fwd":{"cells":["cal-grpo-flat:0","cal-grpo-g8:0","cal-grpo-g16:0","cal-grpo-g4x4:0","cal-hetero:0","cal-hetero2:0","cal-hetero3:0","cal-bal5:0","cal-agent8:0"],"extra_args":"--no-grad","model":"Qwen/Qwen3.6-35B-A3B","recipe":"dev/trainer_rank_cost_calibration_lattice.sky.yaml","repeat":6,"shapes":[[1,2,2,1],[1,4,2,1],[1,4,4,1],[1,8,8,1]]}},
+ "recipes": [
+
+ ],
+ "schema": "art.dev.trainer_rank_cost_calibration_manifest.v1",
+ "table_id": "gdn-moe-h2048-h200-bf16-fwd"
+}

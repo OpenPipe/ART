@@ -12,6 +12,8 @@ test -x "${runtime_python}"
   tests/unit/test_trainer_rank_head_recompute.py \
   tests/unit/test_trainer_rank_custom_tensors.py \
   tests/integration/megatron/cp_attn/test_attention_packed_vs_flattened.py \
+  tests/integration/megatron/cp_attn/test_flash_fallback_cp2.py::test_compiled_flash_cp2_lse_and_gradients \
+  tests/integration/megatron/cp_attn/test_flash_fallback_cp2.py::test_mixed_flash_fallback_cp2_lse_and_gradients \
   tests/integration/megatron/gdn_shared_prefix/test_gdn_conv_gelu.py \
   tests/integration/megatron/gdn_shared_prefix/test_fla_cp_summary_precision.py \
   'tests/integration/megatron/gdn_shared_prefix/test_gdn_cp_packed_correctness.py::test_gdn_cp_packed_sibling_order_matches_cp1_oracle[2]' \
@@ -29,6 +31,9 @@ test -x "${runtime_python}"
 
 "${runtime_python}" -m pytest --tb=short \
   tests/integration/megatron/test_shared_expert_stream_handoff.py::test_compiled_shared_expert_handoff
+
+"${runtime_python}" -m pytest -s --tb=short \
+  tests/integration/megatron/gdn_shared_prefix/test_glm53_kda_hld_correctness.py
 
 ART_MEGATRON_CONTEXT_PARALLEL_SIZE=2 \
   "${runtime_python}" -m torch.distributed.run --standalone --nproc-per-node=2 \

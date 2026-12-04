@@ -96,8 +96,9 @@ def expert_lora(
 ) -> torch.Tensor:
     """Per-adapter math for per-expert or compact shared-outer A/B factors.
 
-    H200 reuses the ordinary native kernels with the adapter's own row geometry.
-    Other devices and FP32 use the Torch reference below.
+    Hopper (SM90) and datacenter Blackwell (SM100/SM103) reuse the ordinary
+    native kernels with the adapter's own row geometry. Other devices and FP32
+    use the Torch reference below.
 
     Shared A projects all of an adapter's rows together before expert B. Shared
     B projects all intermediate rows together after expert A. This avoids both
@@ -123,7 +124,7 @@ def expert_lora(
         x.shape[0] > 0
         and x.is_cuda
         and x.dtype in {torch.bfloat16, torch.float16}
-        and torch.cuda.get_device_capability(x.device)[0] == 9
+        and torch.cuda.get_device_capability(x.device)[0] in {9, 10}
     ):
         if a.shape[0] == b.shape[0] == experts:
             from .kernels.cute_grouped_lora_quack import quack_grouped_lora
@@ -266,19 +267,39 @@ def _ep1_dispatch_postprocess(dispatcher, original, hidden_states, probs):
     return result
 
 
-def _router_forward(original, hidden_states, padding_mask=None):
-    """Keep native gate geometry, capacity and auxiliary losses per adapter."""
+def _router_forward(
+    original,
+    hidden_states,
+    padding_mask=None,
+    input_ids=None,
+    packed_seq_params=None,
+):
+    """Keep native gate geometry, capacity and auxiliary losses per adapter.
+
+    megatron-core 0.20.1 ``MoELayer.route`` also passes ``input_ids`` (``[batch,
+    sequence]``, for hash routing) and ``packed_seq_params`` (only selects aux-loss
+    process groups). Token ids are sliced with their rows; packed params pass through.
+    """
     from .segmented_lora import _CURRENT_LORA_SEGMENTS, slice_lora_segments
 
     segments = _CURRENT_LORA_SEGMENTS.get()
     if segments is None:
-        return original(hidden_states, padding_mask=padding_mask)
+        return original(
+            hidden_states,
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+            packed_seq_params=packed_seq_params,
+        )
     if (
         hidden_states.ndim != 3
         or hidden_states.shape[1] != 1
         or hidden_states.shape[0] != segments.rows
         or not segments.rows
         or (padding_mask is not None and padding_mask.shape != hidden_states.shape[:2])
+        or (
+            input_ids is not None
+            and tuple(input_ids.shape) != (hidden_states.shape[1], segments.rows)
+        )
     ):
         raise ValueError("segmented router requires complete batch-one adapter rows")
     results = []
@@ -293,6 +314,10 @@ def _router_forward(original, hidden_states, padding_mask=None):
                         padding_mask=None
                         if padding_mask is None
                         else padding_mask[start:stop],
+                        input_ids=None
+                        if input_ids is None
+                        else input_ids[:, start:stop].contiguous(),
+                        packed_seq_params=packed_seq_params,
                     )
                 )
         start = stop

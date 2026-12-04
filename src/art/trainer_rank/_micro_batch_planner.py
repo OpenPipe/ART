@@ -21,13 +21,16 @@ from dataclasses import (
     replace,
 )
 import hashlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from art.trainer_rank import _impl
 from art.trainer_rank._backward_work import region as _backward_region
+from art.trainer_rank._memory import _with_planning_inventory
 from art.trainer_rank._planner_cost import COEFFICIENT_VERSION_FALLBACK
 from art.trainer_rank._prefix_tree_planner import (
     build_canonical_prefix_tree,
+    canonical_prefix_tree_chunk_size,
+    canonical_prefix_tree_dfs_order,
     prefix_tree_layout_candidates,
     select_prefix_tree_layout,
 )
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
         _CandidateMicroBatch,
         _FlatForwardPlan,
         _ForwardGroupPlan,
+        _ForwardItem,
         _ForwardRefusal,
         _LayoutKey,
         _MemoryCheck,
@@ -70,6 +74,152 @@ if TYPE_CHECKING:
         CanonicalPrefixTree,
         PrefixTreeLayout,
     )
+
+
+def _order_micro_batch_items(
+    self: TrainerRank,
+    items: Sequence[ForwardInputs],
+    active_groups: Sequence[tuple[tuple[Any, bool], tuple[int, ...]]],
+) -> tuple[int, ...] | None:
+    """Return a prefix-local wave ordering over top-level items, or None.
+
+    Only flat sequences of CPU ``ForwardInput`` items are
+    reordered: nested groups stay untouched so caller grouping is preserved,
+    and CUDA inputs are never inspected to avoid per-token D2H syncs.
+
+    Active requests are grouped in first-seen ``(checkpoint_slot_ref,
+    grad_enabled)`` order (matching ``_group_active_request_indices``) and
+    ordered within each group by token-ordered radix DFS, with inactive items
+    appended in input order. Return ``None`` for the identity permutation.
+
+    When ``dp_size > 1`` and an active group contains proper shared subtrees
+    (shared segments covering strictly fewer than all items in that group),
+    its DFS order is partitioned into contiguous per-DP-rank chunks and
+    interleaved onto the strided lanes ``_local_wave_indices`` selects. This
+    keeps prefix subtrees intact on each DP rank while preserving wave-width
+    monotonicity and collective synchronization. Unshared groups are
+    distributed across strided lanes in token order.
+    """
+
+    item_count = len(items)
+    if item_count <= 1:
+        return None
+    if not all(_impl._is_forward_input(item) for item in items):
+        return None
+    flat_items = cast("Sequence[AnyForwardInput]", items)
+    if any(item.input_tokens.device.type != "cpu" for item in flat_items):
+        return None
+    if not active_groups:
+        return None
+
+    started = _impl.time.perf_counter()
+    try:
+        ordered_groups: list[tuple[tuple[int, ...], bool]] = []
+        seen: set[int] = set()
+        for _group_key, group_indices in active_groups:
+            seen.update(group_indices)
+            if len(group_indices) == 1:
+                ordered_groups.append((group_indices, False))
+                continue
+            group_rows = tuple(
+                flat_items[index].input_tokens for index in group_indices
+            )
+            group_images = tuple(flat_items[index].images for index in group_indices)
+            summary = (
+                canonical_prefix_tree_dfs_order(group_rows, images=group_images)
+                if any(group_images)
+                else canonical_prefix_tree_dfs_order(group_rows)
+            )
+            ordered_groups.append(
+                (
+                    tuple(group_indices[pos] for pos in summary.order),
+                    summary.has_proper_shared_subtree,
+                )
+            )
+
+        inactive = tuple(index for index in range(item_count) if index not in seen)
+        _, dp_size = self._dp_rank_and_size()
+
+        if dp_size <= 1:
+            order_list: list[int] = []
+            for group_order, _ in ordered_groups:
+                order_list.extend(group_order)
+            order_list.extend(inactive)
+            order = tuple(order_list)
+        else:
+            lanes: list[list[int]] = [[] for _ in range(dp_size)]
+            offset = 0
+            for group_order, has_proper_shared_subtree in ordered_groups:
+                group_len = len(group_order)
+                if has_proper_shared_subtree and group_len > 1:
+                    end = offset + group_len
+                    cursor = 0
+                    for dp_rank in range(dp_size):
+                        lane_count = (end - dp_rank + dp_size - 1) // dp_size - (
+                            offset - dp_rank + dp_size - 1
+                        ) // dp_size
+                        if lane_count > 0:
+                            lanes[dp_rank].extend(
+                                group_order[cursor : cursor + lane_count]
+                            )
+                            cursor += lane_count
+                    offset = end
+                else:
+                    for index in group_order:
+                        lanes[offset % dp_size].append(index)
+                        offset += 1
+            for index in inactive:
+                lanes[offset % dp_size].append(index)
+                offset += 1
+            order = tuple(
+                lanes[pos % dp_size][pos // dp_size] for pos in range(item_count)
+            )
+
+        if all(order[index] == index for index in range(item_count)):
+            return None
+        return order
+    finally:
+        self._planning_seconds_accum += _impl.time.perf_counter() - started
+
+
+@contextmanager
+def _use_forward_item_cache(
+    self: TrainerRank,
+    cache: dict[int, _ForwardItem],
+) -> Generator[None, None, None]:
+    had_attr = "_forward_item_cache" in self.__dict__
+    previous = self.__dict__.get("_forward_item_cache")
+    had_route_attr = "_route_prefix_cache" in self.__dict__
+    previous_route = self.__dict__.get("_route_prefix_cache")
+    self._forward_item_cache = cache
+    if not had_route_attr or previous_route is None:
+        self.__dict__["_route_prefix_cache"] = {}
+    try:
+        yield
+    finally:
+        if had_attr:
+            self._forward_item_cache = previous
+        else:
+            self.__dict__.pop("_forward_item_cache", None)
+        if had_route_attr:
+            self.__dict__["_route_prefix_cache"] = previous_route
+        else:
+            self.__dict__.pop("_route_prefix_cache", None)
+
+
+def _cached_forward_item(
+    self: TrainerRank,
+    request: AnyForwardInput,
+) -> _ForwardItem:
+    cache: dict[int, _ForwardItem] | None = getattr(self, "_forward_item_cache", None)
+    if cache is None:
+        return self._forward_item(request)
+    key = id(request)
+    item = cache.get(key)
+    if item is None:
+        item = self._forward_item(request)
+        cache[key] = item
+    return item
 
 
 def _forward_micro_batches(
@@ -85,118 +235,130 @@ def _forward_micro_batches(
     items = [_impl._materialize(item) for item in inputs]
     requests = list(_impl._flatten(items))
     self._validate_replicated_top_level_count(len(items), yield_empty=yield_empty)
-    for _, indices in self._group_active_request_indices(
-        requests, checkpoint=checkpoint
-    ):
-        for index in indices:
-            self._forward_item(requests[index])
-    start = 0
-    self._reset_planning_telemetry()
-    while start < len(items):
-        with _impl._telemetry_phase(
-            "plan",
-            {"global_start": start, "global_remaining": len(items) - start},
-        ):
-            candidate = self._select_next_micro_batch(
-                items, start, checkpoint=checkpoint
-            )
-        self._snapshot_planning_telemetry(candidate.plan, candidate.check)
-        tracked_outputs: list[AnyForwardOutput] = []
-        outputs: list[Any] = []
-        flat_outputs = iter(tracked_outputs)
-        error: BaseException | None = None
-        interval: tuple[int, int] | None = None
-        try:
-            if isinstance(candidate.plan, _impl._FlatForwardPlan):
-                tracked_outputs, memory_baseline = (
-                    self._run_flat_plan_with_memory_tracking(
-                        candidate.plan,
-                        check=candidate.check,
-                        context="forward_micro_batches",
-                    )
-                )
-                # This wave's peak interval, which its caller phase continues.
-                interval = self.__dict__.get("_peak_reading")
-            else:
-                tracked_outputs, memory_baseline, forward_peak = (
-                    self._execute_split_plan_with_memory_tracking(
-                        candidate.plan,
-                        check=candidate.check,
-                        context="forward_micro_batches",
-                    )
-                )
-            flat_outputs = iter(tracked_outputs)
-            outputs = [
-                _impl._unflatten(item, flat_outputs) for item in candidate.inputs
-            ]
-        except BaseException as exc:
-            error = exc
-        try:
-            self._release_cached_memory_for_backward(candidate.plan, error=error)
-        except BaseException:
-            # Do not retain our completed graph through a new handoff traceback.
-            del tracked_outputs, flat_outputs, outputs
-            raise
-        if backward is not None:
-            backward.attach(tracked_outputs)
-        stop = start + candidate.stats_global_count
-        if stop < len(items):
-            self._last_global_micro_batch_size = max(
-                self._last_global_micro_batch_size or 0,
-                candidate.stats_global_count,
-            )
-            # Overlap next-wave planning with the caller's GPU time: the
-            # width search seeds from the last wave's width, so pre-plan
-            # that slice while this generator is suspended at the yield.
-            self._submit_speculative_wave_planning(items, stop, checkpoint=checkpoint)
-        self._snapshot_planning_telemetry(candidate.plan, candidate.check)
-        with _impl._telemetry_phase(
-            # This interval is controlled by the caller and normally contains
-            # loss construction and backward for the yielded microbatch.
-            "caller",
-            self._telemetry_signature(candidate.plan),
-            dedup_signature=self._telemetry_plan_signature(candidate.plan),
-        ):
-            yield _impl.MicroBatch(
-                inputs=candidate.inputs,
-                outputs=outputs,
-                indices=candidate.indices,
-                stats=_impl.MicroBatchStats(
-                    global_start=start,
-                    global_stop=stop,
-                    global_count=candidate.stats_global_count,
-                    local_count=len(candidate.inputs),
-                    packed_tokens=candidate.plan.packed_tokens,
-                    logical_tokens=candidate.plan.logical_tokens,
-                    estimated_required_bytes=candidate.check.estimated_required_bytes,
-                    available_bytes=candidate.check.available_bytes,
-                    rejected_candidates=candidate.rejected_candidates,
-                    cold_start=candidate.cold_start,
-                    subforward_count=candidate.plan.subforward_count,
+    active_groups = self._group_active_request_indices(requests, checkpoint=checkpoint)
+    item_cache: dict[int, _ForwardItem] = {}
+    try:
+        with _use_forward_item_cache(self, item_cache):
+            for _, indices in active_groups:
+                for index in indices:
+                    _cached_forward_item(self, requests[index])
+        start = 0
+        self._reset_planning_telemetry()
+        order = self._order_micro_batch_items(items, active_groups)
+        ordered_items = items if order is None else [items[index] for index in order]
+        while start < len(ordered_items):
+            with (
+                _impl._telemetry_phase(
+                    "plan",
+                    {
+                        "global_start": start,
+                        "global_remaining": len(ordered_items) - start,
+                    },
                 ),
-            )
-        if backward is not None:
-            backward.harvest()
-        # The caller normally runs backward while the micro-batch is yielded.
-        # Include that peak in future planning; forward-only profiling can
-        # otherwise admit a later micro-batch that leaves no collective or
-        # optimizer headroom. Peak only: the retained observation belongs
-        # to the forward's return, already recorded for this same plan.
-        if isinstance(candidate.plan, _impl._FlatForwardPlan):
-            self._update_peak_memory_profile(
-                candidate.plan,
-                memory_baseline,
-                caller_phase=True,
-                interval=interval,
-            )
-        elif memory_baseline is not None:
-            self._record_split_memory_floor(
-                candidate.plan, memory_baseline, forward_peak
-            )
-        # Only the caller may retain completed outputs into the next wave.
-        self._complete_planner_observation()
-        del tracked_outputs, flat_outputs, outputs
-        start = stop
+                _use_forward_item_cache(self, item_cache),
+            ):
+                candidate = self._select_next_micro_batch(
+                    ordered_items, start, checkpoint=checkpoint
+                )
+            self._snapshot_planning_telemetry(candidate.plan, candidate.check)
+            tracked_outputs: list[AnyForwardOutput] = []
+            outputs: list[Any] = []
+            flat_outputs = iter(tracked_outputs)
+            error: BaseException | None = None
+            interval: tuple[int, int] | None = None
+            try:
+                if isinstance(candidate.plan, _impl._FlatForwardPlan):
+                    tracked_outputs, memory_baseline = (
+                        self._run_flat_plan_with_memory_tracking(
+                            candidate.plan,
+                            check=candidate.check,
+                            context="forward_micro_batches",
+                        )
+                    )
+                    # This wave's peak interval, which its caller phase continues.
+                    interval = self.__dict__.get("_peak_reading")
+                else:
+                    tracked_outputs, memory_baseline, forward_peak = (
+                        self._execute_split_plan_with_memory_tracking(
+                            candidate.plan,
+                            check=candidate.check,
+                            context="forward_micro_batches",
+                        )
+                    )
+                flat_outputs = iter(tracked_outputs)
+                outputs = [
+                    _impl._unflatten(item, flat_outputs) for item in candidate.inputs
+                ]
+            except BaseException as exc:
+                error = exc
+            try:
+                self._release_cached_memory_for_backward(candidate.plan, error=error)
+            except BaseException:
+                # Do not retain our completed graph through a new handoff traceback.
+                del tracked_outputs, flat_outputs, outputs
+                raise
+            if backward is not None:
+                backward.attach(tracked_outputs)
+            stop = start + candidate.stats_global_count
+            if stop < len(ordered_items):
+                self._last_global_micro_batch_size = max(
+                    self._last_global_micro_batch_size or 0,
+                    candidate.stats_global_count,
+                )
+                # Overlap next-wave planning with the caller's GPU time: the
+                # width search seeds from the last wave's width, so pre-plan
+                # that slice while this generator is suspended at the yield.
+                self._submit_speculative_wave_planning(
+                    ordered_items, stop, checkpoint=checkpoint
+                )
+            self._snapshot_planning_telemetry(candidate.plan, candidate.check)
+            try:
+                with _impl._telemetry_phase(
+                    "caller",
+                    self._telemetry_signature(candidate.plan),
+                    dedup_signature=self._telemetry_plan_signature(candidate.plan),
+                ):
+                    yield _impl.MicroBatch(
+                        inputs=candidate.inputs,
+                        outputs=outputs,
+                        indices=candidate.indices
+                        if order is None
+                        else tuple(order[index] for index in candidate.indices),
+                        stats=_impl.MicroBatchStats(
+                            global_start=start,
+                            global_stop=stop,
+                            global_count=candidate.stats_global_count,
+                            local_count=len(candidate.inputs),
+                            packed_tokens=candidate.plan.packed_tokens,
+                            logical_tokens=candidate.plan.logical_tokens,
+                            estimated_required_bytes=candidate.check.estimated_required_bytes,
+                            available_bytes=candidate.check.available_bytes,
+                            rejected_candidates=candidate.rejected_candidates,
+                            cold_start=candidate.cold_start,
+                            subforward_count=candidate.plan.subforward_count,
+                        ),
+                    )
+                if backward is not None:
+                    backward.harvest()
+                # Normal resume alone closes the caller's measured interval.
+                # Close/throw/GC must remain local and preserve pending OOM context.
+                from . import _memory
+
+                if _memory._try_update_caller_memory_profile(
+                    self,
+                    candidate.plan,
+                    memory_baseline,
+                    interval,
+                    0
+                    if isinstance(candidate.plan, _impl._FlatForwardPlan)
+                    else forward_peak,
+                ):
+                    self._complete_planner_observation()
+            finally:
+                del tracked_outputs, flat_outputs, outputs
+            start = stop
+    finally:
+        item_cache.clear()
 
 
 def _plan_admissible_forward(
@@ -208,19 +370,24 @@ def _plan_admissible_forward(
 ) -> tuple[_AnyForwardPlan, _MemoryCheck]:
     # DP-local recovery may retry asymmetrically; checkpoint setup is WORLD.
     self._ensure_checkpoint_slots_for(requests, checkpoint=checkpoint)
-    result = self._recover_admission(
-        lambda: self._find_admissible_forward(
-            requests,
-            checkpoint=checkpoint,
-            refusal_prefix="forward is predicted to exceed available memory",
-            ensure_slots=False,
-        ),
-        lambda value: value,
-        lambda value, check: (value[0], check),
-        context=context,
-        sync_across_dp=False,
-        admit_refusal=lambda refusal: (refusal.plan, refusal.check),
-    )
+    item_cache: dict[int, _ForwardItem] = {}
+    try:
+        with _use_forward_item_cache(self, item_cache):
+            result = self._recover_admission(
+                lambda: self._find_admissible_forward(
+                    requests,
+                    checkpoint=checkpoint,
+                    refusal_prefix="forward is predicted to exceed available memory",
+                    ensure_slots=False,
+                ),
+                lambda value: value,
+                lambda value, check: (value[0], check),
+                context=context,
+                sync_across_dp=False,
+                admit_refusal=lambda refusal: (refusal.plan, refusal.check),
+            )
+    finally:
+        item_cache.clear()
     self._snapshot_planning_telemetry(*result)
     return result
 
@@ -386,13 +553,11 @@ def _admit_split_rung(
             for chunk in chunks
         ]
         costs = [self._plan_cost(plan) for plan in plans]
-        # Bind original request mappings; floor keys normalize execution order.
+        # Global pre-shard packed sizes are replicated; learned memory costs
+        # are rank-local and must not determine the order of collectives.
         order = sorted(
             range(len(plans)),
-            key=lambda i: (
-                -(costs[i].ephemeral - costs[i].checkpoint_peak_increment),
-                i,
-            ),
+            key=lambda i: (-plans[i].packed_tokens, i),
         )
         split = _impl._SplitForwardPlan(
             subforwards=tuple(plans[i] for i in order),
@@ -433,10 +598,18 @@ def _split_chunk_lower_cost(
     head_workspace_bytes = 0
     group_rows: list[tuple[int, bool]] = []
     for (_slot, grad_enabled), group_indices in groups:
-        estimated = _impl.estimate_prefix_tree_packed_tokens(
-            (rows[index] for index in group_indices),
-            max_depth=len(group_indices),
-        )
+        group_images = tuple(requests[index].images for index in group_indices)
+        if any(group_images):
+            estimated = _impl.estimate_prefix_tree_packed_tokens(
+                (rows[index] for index in group_indices),
+                max_depth=len(group_indices),
+                images=group_images,
+            )
+        else:
+            estimated = _impl.estimate_prefix_tree_packed_tokens(
+                (rows[index] for index in group_indices),
+                max_depth=len(group_indices),
+            )
         assert estimated is not None  # rows are CPU copies
         physical_rows = self._physical_tokens(estimated)
         packed_tokens += physical_rows
@@ -477,11 +650,16 @@ def _split_chunk_lower_cost(
         // signature.topology[2],
     )
     profile = self._memory_profiles.get(signature)
+    ratio_trust = (
+        _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if _impl._no_grad_packed_priced(signature)
+        else _impl._MEMORY_PROFILE_TRUST_GROWTH
+    )
     if (
         profile is not None
         and profile.retained_compute_bytes_per_token is not None
         and logical_tokens / max(1, packed_tokens)
-        > profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH
+        > profile.logical_per_packed * ratio_trust
         and logical_tokens
         / max(
             1,
@@ -490,7 +668,7 @@ def _split_chunk_lower_cost(
                 profile.packed_tokens * _impl._MEMORY_PROFILE_TRUST_GROWTH,
             ),
         )
-        <= profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH
+        <= profile.logical_per_packed * ratio_trust
     ):
         # A larger layout may trust retained compute where full sharing
         # cannot. Its full-required retention is not a pruning lower bound.
@@ -548,6 +726,7 @@ def _plan_cost(self: TrainerRank, plan: _FlatForwardPlan) -> _SubforwardCost:
         checkpoint_floor=_impl._gdn_memory.plan_floor(self, plan),
         retained_tokens=self._plan_retained_tokens(plan),
         hybridep_growth_bytes=self._plan_hybridep_growth_bytes(plan),
+        caller_cp_workload=getattr(plan, "caller_cp_workload", None),
     )
 
 
@@ -571,10 +750,18 @@ def _split_request_order(
     for (_slot, grad_enabled), group_indices in self._group_active_request_indices(
         requests, checkpoint=checkpoint, ensure_slots=False
     ):
-        tree, _layout = self._select_group_layout(
-            tuple(rows[index] for index in group_indices),
-            grad_enabled=grad_enabled,
-        )
+        group_images = tuple(requests[index].images for index in group_indices)
+        if any(group_images):
+            tree, _layout = self._select_group_layout(
+                tuple(rows[index] for index in group_indices),
+                grad_enabled=grad_enabled,
+                images=group_images,
+            )
+        else:
+            tree, _layout = self._select_group_layout(
+                tuple(rows[index] for index in group_indices),
+                grad_enabled=grad_enabled,
+            )
         for sequence_indices in tree.sequence_indices_by_terminal:
             for position in sequence_indices:
                 ordered.append(group_indices[position])
@@ -644,6 +831,7 @@ def _select_next_micro_batch(
     )
 
 
+@_with_planning_inventory
 def _search_next_micro_batch(
     self: TrainerRank,
     items: Sequence[ForwardInputsT],
@@ -795,37 +983,142 @@ def _search_next_micro_batch(
         return result
 
     rejected_widths: set[int] = set()
+    width_recovery_attempted = False
+
+    def _can_reclaim_native_cache(check: _MemoryCheck) -> bool:
+        if self.device.type != "cuda" or not _impl.torch.cuda.is_available():
+            return False
+        state = self._recovery_state()
+        local_eligible = float(state.owner is None and not state.invalid)
+        local_required = (
+            check.estimated_required_bytes
+            if check.local_required_bytes is None
+            else check.local_required_bytes
+        )
+        local_available = (
+            check.available_bytes
+            if check.local_available_bytes is None
+            else check.local_available_bytes
+        )
+        local_needs = 0.0
+        if local_available >= local_required:
+            local_can_fit = 1.0
+        else:
+            local_can_fit = 0.0
+            try:
+                if _impl.torch.cuda.get_allocator_backend() == "native":
+                    allocated = int(_impl.torch.cuda.memory_allocated(self.device))
+                    reserved = int(_impl.torch.cuda.memory_reserved(self.device))
+                    reclaimable = max(0, reserved - allocated)
+                    cap_blocks = False
+                    if _impl.os.environ.get(_impl._TEST_HOOKS_ENV) == "1":
+                        limit = _impl.os.environ.get(_impl._TEST_MEMORY_LIMIT_ENV)
+                        if limit:
+                            cap_blocks = local_required > max(0, int(limit) - allocated)
+                    if reclaimable > 0 and not cap_blocks:
+                        local_needs = 1.0
+                        if local_available + reclaimable >= local_required:
+                            local_can_fit = 1.0
+            except Exception:
+                local_can_fit = 0.0
+                local_needs = 0.0
+        reduced = self._recovery_reduce(
+            [local_can_fit, -local_needs, local_eligible],
+            op="MIN",
+            sync_across_dp=True,
+        )
+        return reduced[0] == 1.0 and reduced[1] < 0.0 and reduced[2] == 1.0
+
+    def _recovery_target_check(width: int, check: _MemoryCheck) -> _MemoryCheck:
+        """Prefer reclaiming up to the full remaining wave when it fits after
+        reclaim so peers sitting just above a smaller probe width's demand
+        flush their idle native cache in the same synchronized pass."""
+        if width < remaining:
+            rem_est = estimate(remaining)
+            rem_check = (
+                rem_est[0]
+                if rem_est is not None
+                else self._memory_check(
+                    materialize(remaining),
+                    sync_across_dp=True,
+                    sync_planning_errors=True,
+                )
+            )
+            if not rem_check.fits and _can_reclaim_native_cache(rem_check):
+                return rem_check
+        return check
 
     def fits(width: int) -> tuple[bool, bool]:
+        nonlocal exact_failed_width, width_recovery_attempted
         width = normalize(width)
-        result = estimate(width)
-        if result is None:
-            # Estimator unavailable (device inputs, or CP per-rank floors):
-            # admit on the materialized plan, trying the cost-optimal
-            # layouts first and the memory-minimal layouts if those do not
-            # fit or fall outside the profile's trust window.
-            def price(plan: _FlatForwardPlan) -> tuple[_MemoryCheck, bool, bool]:
-                check = self._memory_check(
-                    plan, sync_across_dp=True, sync_planning_errors=True
-                )
-                trusted = self._all_ranks_have_memory_profile(
-                    packed_tokens=plan.packed_tokens,
-                    signature=plan.signature,
-                )
-                profiled = self._all_ranks_true(plan.signature in self._memory_profiles)
-                return check, trusted, profiled
+        for attempt in range(2):
+            prev_layout_mode = layout_modes.get(width)
+            result = estimate(width)
+            if result is None:
+                # Estimator unavailable (device inputs, or CP per-rank floors):
+                # admit on the materialized plan, trying the cost-optimal
+                # layouts first and the memory-minimal layouts if those do not
+                # fit or fall outside the profile's trust window.
+                def price(plan: _FlatForwardPlan) -> tuple[_MemoryCheck, bool, bool]:
+                    check = self._memory_check(
+                        plan, sync_across_dp=True, sync_planning_errors=True
+                    )
+                    trusted = self._all_ranks_have_memory_profile(
+                        packed_tokens=plan.packed_tokens,
+                        signature=plan.signature,
+                    )
+                    profiled = self._all_ranks_true(
+                        plan.signature in self._memory_profiles
+                    )
+                    return check, trusted, profiled
 
-            plan = materialize(width)
-            check, trusted, profiled = price(plan)
-            if (not check.fits or (profiled and not trusted)) and not layout_modes.get(
-                width, False
-            ):
-                layout_modes[width] = True
-                plans.pop(width, None)
                 plan = materialize(width)
                 check, trusted, profiled = price(plan)
-        else:
-            check, trusted, profiled = result
+                if (
+                    not check.fits or (profiled and not trusted)
+                ) and not layout_modes.get(width, False):
+                    layout_modes[width] = True
+                    plans.pop(width, None)
+                    plan = materialize(width)
+                    check, trusted, profiled = price(plan)
+            else:
+                check, trusted, profiled = result
+            if (
+                attempt == 0
+                and not check.fits
+                and not width_recovery_attempted
+                and _can_reclaim_native_cache(check)
+            ):
+                # A wider microbatch failed only because PyTorch's native
+                # caching allocator retains idle reserved blocks that are
+                # excluded from physical free memory. Reclaim once under the
+                # shared recovery budget before splitting the batch.
+                recovery_check = _recovery_target_check(width, check)
+                width_recovery_attempted = True
+                with self._cache_recovery_episode(sync_across_dp=True) as (
+                    owner,
+                    started,
+                ):
+                    recovered = self._try_cache_recovery(
+                        recovery_check,
+                        sync_across_dp=True,
+                        owner=owner,
+                        started=started,
+                    )
+                if recovered:
+                    estimates.clear()
+                    checked_plans.clear()
+                    exact_failed_width = None
+                    if prev_layout_mode is None:
+                        layout_modes.pop(width, None)
+                    else:
+                        layout_modes[width] = prev_layout_mode
+                    plans.pop(width, None)
+                    if width < remaining:
+                        layout_modes.pop(remaining, None)
+                        plans.pop(remaining, None)
+                    continue
+            break
         if width in plans:
             checked_plans[width] = check
         if not check.fits:
@@ -894,6 +1187,7 @@ def _search_next_micro_batch(
         return selected
 
     first_estimate = estimate(min_width)
+    first: _CandidateMicroBatch[ForwardInputsT] | None = None
     if first_estimate is None or not (first_estimate[0].fits and first_estimate[1]):
         first = candidate(min_width)
         if (
@@ -909,7 +1203,73 @@ def _search_next_micro_batch(
             layout_modes[min_width] = True
             plans.pop(min_width, None)
             first = candidate(min_width)
-        if not first.check.fits:
+        if (
+            not first.check.fits
+            and remaining > min_width
+            and not width_recovery_attempted
+            and self.device.type == "cuda"
+            and _impl.torch.cuda.is_available()
+        ):
+            # When idle native cache pushes even min_width below physical free
+            # on one rank while peers sit just above min_width's tiny demand,
+            # falling through to _recover_admission only flushes ranks below
+            # min_width and holds recovery ownership during retry, stranding
+            # wider widths on peers' un-flushed cache. Price the target wave
+            # width once so all ranks reclaim together before splitting.
+            cached_width = self._last_global_micro_batch_size or 0
+            target_width = normalize(
+                cached_width if cached_width > min_width else remaining
+            )
+            if target_width > min_width:
+                target_est = estimate(target_width)
+                target_check = (
+                    target_est[0]
+                    if target_est is not None
+                    else self._memory_check(
+                        materialize(target_width),
+                        sync_across_dp=True,
+                        sync_planning_errors=True,
+                    )
+                )
+                if not target_check.fits and _can_reclaim_native_cache(target_check):
+                    width_recovery_attempted = True
+                    with self._cache_recovery_episode(sync_across_dp=True) as (
+                        owner,
+                        started,
+                    ):
+                        recovered = self._try_cache_recovery(
+                            target_check,
+                            sync_across_dp=True,
+                            owner=owner,
+                            started=started,
+                        )
+                    if recovered:
+                        estimates.clear()
+                        checked_plans.clear()
+                        exact_failed_width = None
+                        for w in (min_width, target_width):
+                            layout_modes.pop(w, None)
+                            plans.pop(w, None)
+                        first_estimate = estimate(min_width)
+                        if first_estimate is None or not (
+                            first_estimate[0].fits and first_estimate[1]
+                        ):
+                            first = candidate(min_width)
+                            if (
+                                first_estimate is None
+                                and first.check.fits
+                                and first.cold_start
+                                and not layout_modes.get(min_width, False)
+                                and self._all_ranks_true(
+                                    first.plan.signature in self._memory_profiles
+                                )
+                            ):
+                                layout_modes[min_width] = True
+                                plans.pop(min_width, None)
+                                first = candidate(min_width)
+                        else:
+                            first = None
+        if first is not None and not first.check.fits:
             # The smallest wave cannot run unsplit: best effort is the
             # bounded split ladder. Each DP rank runs it on its own share,
             # then all ranks agree on the outcome (one collective, always)
@@ -963,7 +1323,7 @@ def _search_next_micro_batch(
                 rejected_candidates=len(rejected_widths),
                 cold_start=True,
             )
-        if first.cold_start:
+        if first is not None and first.cold_start:
             return first
 
     best = min_width
@@ -1009,6 +1369,14 @@ def _planner_topology_facts(
     uses_gdn = bool(
         getattr(self.runtime.model_support_handler, "build_gdn_execution_spec", False)
     )
+    if grad_enabled:
+        coefficient_version = self._coefficient_version
+        coefficient_table = self._coefficient_table
+    else:
+        coefficient_version = getattr(
+            self, "_forward_only_coefficient_version", COEFFICIENT_VERSION_FALLBACK
+        )
+        coefficient_table = getattr(self, "_forward_only_coefficient_table", None)
     return _impl._PlannerFacts(
         cp_size=cp_size,
         tp_size=tp_size,
@@ -1017,10 +1385,8 @@ def _planner_topology_facts(
         uses_gdn=uses_gdn,
         ep_size=self._parallel_shape.ep,
         etp_size=self._parallel_shape.etp,
-        coefficient_version=(
-            self._coefficient_version if grad_enabled else COEFFICIENT_VERSION_FALLBACK
-        ),
-        coefficient_table=self._coefficient_table if grad_enabled else None,
+        coefficient_version=coefficient_version,
+        coefficient_table=coefficient_table,
         grad_enabled=grad_enabled,
     )
 
@@ -1040,6 +1406,7 @@ def _layout_cache_key(
     *,
     memory_minimal: bool = False,
     grad_enabled: bool = True,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> "_LayoutKey":
     facts = self._planner_topology_facts(grad_enabled=grad_enabled)
     hasher = hashlib.sha256()
@@ -1048,6 +1415,20 @@ def _layout_cache_key(
         hasher.update(str(row.dtype).encode("ascii"))
         hasher.update(_impl._U64_STRUCT.pack(int(row.numel())))
         hasher.update(row.numpy())
+    if images is not None and any(images):
+        hasher.update(b"\0images.v1\0")
+        for seq_images in images:
+            ordered = sorted(seq_images, key=lambda img: (img.offset, img.num_tokens))
+            hasher.update(_impl._U64_STRUCT.pack(len(ordered)))
+            for img in ordered:
+                hasher.update(_impl._U64_STRUCT.pack(img.offset))
+                hasher.update(_impl._U64_STRUCT.pack(img.num_tokens))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[0]))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[1]))
+                hasher.update(_impl._U64_STRUCT.pack(img.grid_thw[2]))
+                sha_bytes = img.sha256.encode("utf-8")
+                hasher.update(_impl._U64_STRUCT.pack(len(sha_bytes)))
+                hasher.update(sha_bytes)
     return (
         hasher.hexdigest(),
         facts,
@@ -1070,6 +1451,8 @@ def _compute_group_layout(
     self: TrainerRank,
     input_ids: Sequence[torch.Tensor],
     key: "_LayoutKey",
+    *,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> tuple[CanonicalPrefixTree, PrefixTreeLayout]:
     """Plan one group and memoize the result.
 
@@ -1081,14 +1464,25 @@ def _compute_group_layout(
     """
 
     content_key, facts, anchor = key
+    tree_chunk_size = canonical_prefix_tree_chunk_size(
+        uses_gdn=facts.uses_gdn,
+        cp_size=facts.cp_size,
+    )
+    tree_cache_key = (
+        content_key if tree_chunk_size == 1 else f"{content_key}:c{tree_chunk_size}"
+    )
     with self._layout_cache_lock:
-        tree = self._tree_cache.get(content_key)
+        tree = self._tree_cache.get(tree_cache_key)
         if tree is not None:
-            self._tree_cache.move_to_end(content_key)
+            self._tree_cache.move_to_end(tree_cache_key)
     if tree is None:
-        tree = build_canonical_prefix_tree(input_ids)
+        tree = build_canonical_prefix_tree(
+            input_ids,
+            chunk_size=tree_chunk_size,
+            images=images,
+        )
         with self._layout_cache_lock:
-            self._tree_cache[content_key] = tree
+            self._tree_cache[tree_cache_key] = tree
             while len(self._tree_cache) > _impl._LAYOUT_SELECTION_CACHE_LIMIT:
                 self._tree_cache.popitem(last=False)
     if anchor is not None:
@@ -1098,6 +1492,16 @@ def _compute_group_layout(
             raise ValueError(f"unknown forced layout anchor {anchor!r}")
         layout = matching[0].layout
     else:
+        planner_coefficients = (
+            self._planner_coefficients
+            if facts.grad_enabled
+            else getattr(self, "_forward_only_planner_coefficients", None)
+        )
+        planner_reranker = (
+            self._planner_reranker
+            if facts.grad_enabled
+            else getattr(self, "_forward_only_planner_reranker", None)
+        )
         layout = select_prefix_tree_layout(
             tree,
             cp_size=facts.cp_size,
@@ -1107,17 +1511,15 @@ def _compute_group_layout(
             gdn_layers=facts.gdn_layers,
             coefficient_version=facts.coefficient_version,
             coefficients=(
-                self._planner_coefficients
-                if facts.coefficient_table is not None
-                else None
+                planner_coefficients if facts.coefficient_table is not None else None
             ),
             refinement_work_budget=_impl._PLANNER_REFINEMENT_BUDGET,
             reranker=(
-                self._planner_reranker if facts.coefficient_table is not None else None
+                planner_reranker if facts.coefficient_table is not None else None
             ),
             plan_structure=(
                 None
-                if self._planner_reranker is None or facts.coefficient_table is None
+                if planner_reranker is None or facts.coefficient_table is None
                 else lambda candidate: self._plan_structure(input_ids, tree, candidate)
             ),
         ).layout
@@ -1170,6 +1572,7 @@ def _select_group_layout(
     *,
     memory_minimal: bool = False,
     grad_enabled: bool = True,
+    images: Sequence[Sequence[Any]] | None = None,
 ) -> tuple[CanonicalPrefixTree, PrefixTreeLayout]:
     """Select one group's prefix-sharing layout, cached by content identity.
 
@@ -1184,12 +1587,25 @@ def _select_group_layout(
     """
 
     started = _impl.time.perf_counter()
-    key = self._layout_cache_key(
-        input_ids, memory_minimal=memory_minimal, grad_enabled=grad_enabled
-    )
-    cached = self._cached_group_layout(key)
-    if cached is None:
-        cached = self._compute_group_layout(input_ids, key)
+    if images is not None and any(images):
+        key = self._layout_cache_key(
+            input_ids,
+            memory_minimal=memory_minimal,
+            grad_enabled=grad_enabled,
+            images=images,
+        )
+        cached = self._cached_group_layout(key)
+        if cached is None:
+            cached = self._compute_group_layout(input_ids, key, images=images)
+    else:
+        key = self._layout_cache_key(
+            input_ids,
+            memory_minimal=memory_minimal,
+            grad_enabled=grad_enabled,
+        )
+        cached = self._cached_group_layout(key)
+        if cached is None:
+            cached = self._compute_group_layout(input_ids, key)
     self._planning_seconds_accum += _impl.time.perf_counter() - started
     return cached
 
@@ -1256,6 +1672,7 @@ def _submit_speculative_wave_planning(
         pending: list[
             tuple[
                 tuple[torch.Tensor, ...],
+                tuple[tuple[Any, ...], ...] | None,
                 _LayoutKey,
             ]
         ] = []
@@ -1268,9 +1685,17 @@ def _submit_speculative_wave_planning(
                 .clone()
                 for index in group_indices
             )
-            key = self._layout_cache_key(snapshots, grad_enabled=grad_enabled)
+            group_images_raw = tuple(requests[index].images for index in group_indices)
+            group_images = group_images_raw if any(group_images_raw) else None
+            key = (
+                self._layout_cache_key(
+                    snapshots, grad_enabled=grad_enabled, images=group_images
+                )
+                if group_images is not None
+                else self._layout_cache_key(snapshots, grad_enabled=grad_enabled)
+            )
             if self._cached_group_layout(key) is None:
-                pending.append((snapshots, key))
+                pending.append((snapshots, group_images, key))
     except Exception:
         # Prediction is best-effort; the real wave surfaces any genuine
         # input problem on the main thread.
@@ -1282,9 +1707,12 @@ def _submit_speculative_wave_planning(
 
     def warm() -> None:
         worker_started = _impl.time.perf_counter()
-        for snapshots, key in pending:
+        for snapshots, group_images, key in pending:
             if self._cached_group_layout(key) is None:
-                self._compute_group_layout(snapshots, key)
+                if group_images is not None:
+                    self._compute_group_layout(snapshots, key, images=group_images)
+                else:
+                    self._compute_group_layout(snapshots, key)
         with self._layout_cache_lock:
             self._speculative_planning_seconds += (
                 _impl.time.perf_counter() - worker_started
@@ -1319,19 +1747,43 @@ def _plan_flat_forward(
         selected_max_depth = 0
         for (slot_ref, grad_enabled), group_indices in groups:
             items = tuple(
-                self._forward_item(requests[index]) for index in group_indices
+                _cached_forward_item(self, requests[index]) for index in group_indices
             )
             group_input_ids = tuple(item.input_ids for item in items)
-            tree, layout = self._select_group_layout(
-                group_input_ids,
-                memory_minimal=memory_minimal,
-                grad_enabled=grad_enabled,
-            )
+            group_images = tuple(item.images for item in items)
+            has_group_images = any(group_images)
+            if has_group_images:
+                tree, layout = self._select_group_layout(
+                    group_input_ids,
+                    memory_minimal=memory_minimal,
+                    grad_enabled=grad_enabled,
+                    images=group_images,
+                )
+            else:
+                tree, layout = self._select_group_layout(
+                    group_input_ids,
+                    memory_minimal=memory_minimal,
+                    grad_enabled=grad_enabled,
+                )
             selected_max_depth = max(selected_max_depth, layout.maximum_depth)
             started = _impl.time.perf_counter()
-            packed = _impl.materialize_prefix_tree_layout(
-                group_input_ids, tree, layout, verify_shared_tokens=False
-            )
+            if has_group_images:
+                packed = _impl.materialize_prefix_tree_layout(
+                    group_input_ids,
+                    tree,
+                    layout,
+                    verify_shared_tokens=False,
+                    images=group_images,
+                    uses_mrope=self._model_uses_mrope(),
+                    spatial_merge_size=self._vision_spatial_merge_size(),
+                )
+            else:
+                packed = _impl.materialize_prefix_tree_layout(
+                    group_input_ids,
+                    tree,
+                    layout,
+                    verify_shared_tokens=False,
+                )
             self._planning_seconds_accum += _impl.time.perf_counter() - started
             plans.append(
                 _impl._ForwardGroupPlan(
@@ -1358,7 +1810,7 @@ def _plan_flat_forward(
                 )
             )
 
-        return _impl._FlatForwardPlan(
+        plan = _impl._FlatForwardPlan(
             request_count=len(requests),
             output_metadata=tuple(
                 self._forward_output_metadata(request, checkpoint=checkpoint)
@@ -1380,6 +1832,39 @@ def _plan_flat_forward(
             inactive_logical_tokens=logical_tokens
             - _impl._active_logical_tokens(requests),
         )
+        if (
+            getattr(plan.signature, "bounded_caller_peak", False)
+            and plan.signature.topology[2] > 1
+        ):
+            from art.megatron.context_parallel.runtime import (
+                context_parallel_memory_workload,
+            )
+            from art.megatron.training.microbatches import (
+                _context_parallel_config_for_provider,
+                _gdn_planner_config_for_provider,
+            )
+
+            batch = _impl._pad_packed_batch(
+                plan.groups[0].packed, multiple=plan.signature.topology[1]
+            )
+            handler = self.runtime.model_support_handler
+            plan = replace(
+                plan,
+                caller_cp_workload=context_parallel_memory_workload(
+                    group_ids=batch.group_ids,
+                    parent_ids=batch.parent_ids,
+                    topology=self._topology(),
+                    config=_context_parallel_config_for_provider(
+                        self.runtime.provider, self.device, handler
+                    ),
+                    original_seq_len=int(batch.tokens.shape[1]),
+                    build_gdn_execution_spec=handler.build_gdn_execution_spec,
+                    gdn_planner_config=_gdn_planner_config_for_provider(
+                        self.runtime.provider, handler
+                    ),
+                ),
+            )
+        return plan
 
 
 def _fill_planner_snapshot(
@@ -1398,7 +1883,25 @@ def _fill_planner_snapshot(
         # Freeze calibration before forward updates it. Versioned CPU inputs
         # remain references; versionless CPU inputs need an owned bounded copy.
         costs = [self._plan_cost(child) for child in children]
-        from . import _planner_replay
+        from . import _memory, _planner_replay
+
+        fixed_slope_collection = _memory._FIXED_SLOPE_PROFILES.get()
+        # Cross-signature rate fallback is part of the estimate's frozen input.
+        # Legacy reports keep their exact payload shape.
+        profile_pool = (
+            [
+                {"signature": asdict(key), "profile": asdict(profile)}
+                for key, profile in self._memory_profiles.items()
+                if profile.peak_model_version == 2
+            ]
+            if fixed_slope_collection
+            or any(
+                profile is not None and profile.peak_model_version == 2
+                for child in children
+                for profile in (self._memory_profiles.get(child.signature),)
+            )
+            else None
+        )
 
         estimates: list[dict[str, Any]] = []
         for child, cost in zip(children, costs, strict=True):
@@ -1422,6 +1925,9 @@ def _fill_planner_snapshot(
                         "logical_tokens": child.active_logical_tokens,
                         "gdn_segments": child.grad_segment_count,
                         "retained_tokens": self._plan_retained_tokens(child),
+                        "caller_cp_workload": getattr(
+                            child, "caller_cp_workload", None
+                        ),
                         "group_rows": self._plan_group_rows(child),
                         "hybridep_growth_bytes": (
                             self._plan_hybridep_growth_bytes(child)
@@ -1604,6 +2110,11 @@ def _fill_planner_snapshot(
             ]
             layouts = []
             cursor = 0
+            observation_facts = self._planner_topology_facts()
+            observation_tree_chunk_size = canonical_prefix_tree_chunk_size(
+                uses_gdn=observation_facts.uses_gdn,
+                cp_size=observation_facts.cp_size,
+            )
             for group in plan.groups:
                 rows: list[Any] = [
                     item["input_tokens"]
@@ -1619,8 +2130,22 @@ def _fill_planner_snapshot(
                     reason = "selected_layout_input_unverified"
                 elif any(not row for row in rows) or (
                     build_canonical_prefix_tree(
-                        _impl.torch.tensor(row, dtype=_impl.torch.long, device="cpu")
-                        for row in rows
+                        (
+                            _impl.torch.tensor(
+                                row, dtype=_impl.torch.long, device="cpu"
+                            )
+                            for row in rows
+                        ),
+                        chunk_size=observation_tree_chunk_size,
+                        images=(
+                            group_images
+                            if any(
+                                group_images := tuple(
+                                    item.images for item in group.items
+                                )
+                            )
+                            else None
+                        ),
                     ).fingerprint
                     != group.layout.tree_fingerprint
                 ):
@@ -1647,7 +2172,18 @@ def _fill_planner_snapshot(
                             incomplete.add(reason)
                             item["input_tokens"] = {"unavailable": reason}
             return {
-                "memory_replay": {"rank": rank_fields, "estimates": estimates},
+                "memory_replay": {
+                    "rank": rank_fields,
+                    "estimates": estimates,
+                    **(
+                        {"fixed_slope_profiles": True} if fixed_slope_collection else {}
+                    ),
+                    **(
+                        {"fixed_slope_profile_pool": profile_pool}
+                        if profile_pool is not None
+                        else {}
+                    ),
+                },
                 "layouts": layouts,
                 "incomplete_reasons": sorted(incomplete),
                 "model": model["name_or_path"],
@@ -1731,7 +2267,7 @@ def finish_planner_observation(self: TrainerRank) -> None:
 
     ART compares completed peaks at its existing profiling boundaries:
     dp_rank_forward's return or forward_micro_batches' iterator resume.
-    Caladan calls this at execution end. Direct callers can report a caught
+    The trainer calls this at execution end. Direct callers can report a caught
     caller OOM before cleanup, then call this method to release the context.
     An abandoned microbatch iterator cannot mint a completed comparison.
     """
@@ -1849,10 +2385,14 @@ def _admission_outcome(self: TrainerRank, local: int) -> int:
         return local
     value = _impl.torch.tensor(
         local,
-        device=self.device if self.device.type == "cuda" else "cpu",
+        device=self._forward_collective_device(),
         dtype=_impl.torch.int32,
     )
-    _impl.dist.all_reduce(value, op=_impl.dist.ReduceOp.MIN)
+    _impl.dist.all_reduce(
+        value,
+        op=_impl.dist.ReduceOp.MIN,
+        group=getattr(self, "_forward_replica_group", None),
+    )
     return int(value.item())
 
 
@@ -2092,7 +2632,10 @@ def _recover_admission_impl(
         return result
     assert refused is not None
     original = refused.error(context)
-    with self._cache_recovery_episode() as (owner, started):
+    with self._cache_recovery_episode(sync_across_dp=sync_across_dp) as (
+        owner,
+        started,
+    ):
         if not isinstance(value, _impl._ForwardRefusal):
             # A formerly fitting width is not proof that the minimum cannot fit.
             value = search()

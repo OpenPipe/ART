@@ -476,14 +476,19 @@ class _CachedStateLookup(Mapping[str, torch.Tensor | ExpertTensorSlice]):
         *,
         cache: Mapping[str, torch.Tensor | ExpertTensorSlice],
         source: Mapping[str, torch.Tensor],
+        device: str | torch.device | None = None,
     ) -> None:
         self._cache = cache
         self._source = source
+        self._device = device
 
     def __getitem__(self, key: str) -> torch.Tensor | ExpertTensorSlice:
         if key in self._cache:
             return self._cache[key]
-        return _pin_cpu_tensor(self._source[key])
+        tensor = self._source[key]
+        if self._device is not None:
+            return tensor.to(device=self._device, non_blocking=True)
+        return _pin_cpu_tensor(tensor)
 
     def __iter__(self):
         seen = set(self._cache)
@@ -614,7 +619,13 @@ def _art_get_model(
     mixed_precision_wrapper: Any = Float16Module,
     *,
     pg_collection: ProcessGroupCollection,
+    use_layer_wise_distributed_optimizer: bool = False,
 ) -> list[MegatronModule]:
+    """ART override of Megatron Bridge 0.7.1 `model_provider.get_model`.
+
+    Keeps the upstream signature (including `use_layer_wise_distributed_optimizer`,
+    forwarded to `_ddp_wrap`) so Bridge callers can pass every upstream kwarg.
+    """
     from megatron.bridge.models import model_provider as model_provider_module
 
     if fp16:
@@ -686,12 +697,16 @@ def _art_get_model(
             overlap_param_gather_with_optimizer_step,
             use_megatron_fsdp=use_megatron_fsdp,
             use_torch_fsdp2=use_torch_fsdp2,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             pg_collection=pg_collection,
         )
     if external_weights is not None:
         from art.megatron.runtime.external_weights import validate_external_weights
 
         validate_external_weights(model)
+    from art.megatron.fp32_residual import disable_te_parameter_transpose_cache
+
+    disable_te_parameter_transpose_cache(model)
     return model
 
 
@@ -755,8 +770,9 @@ def _scatter_to_tp_ranks(
         shard = cast(list[torch.Tensor], splits)[0]
         if output_tensor is None:
             return shard.to(device=device, dtype=dtype, non_blocking=True)
-        output_tensor.copy_(shard, non_blocking=True)
-        if output_tensor.device.type == "cuda":
+        if shard.data_ptr() != output_tensor.data_ptr():
+            output_tensor.copy_(shard, non_blocking=True)
+        if output_tensor.device.type == "cuda" and shard.device.type != "cuda":
             torch.cuda.synchronize(output_tensor.device)
         return output_tensor
     output = (
@@ -766,6 +782,8 @@ def _scatter_to_tp_ranks(
     )
     dist = cast(Any, torch.distributed)
     global_src = dist.get_global_rank(group=self.tp_group, group_rank=src_rank)
+    need_host_sync = False
+    staged_host_send = False
     if self.tp_rank == src_rank:
         if not splits:
             raise RuntimeError("source TP rank must provide tensor splits")
@@ -774,24 +792,62 @@ def _scatter_to_tp_ranks(
                 f"source TP rank got {len(splits)} tensor splits for TP size "
                 f"{self.tp_size}"
             )
+        send_ops: list[Any] = []
         for peer_rank, shard in enumerate(splits):
             if peer_rank == src_rank:
-                output.copy_(shard, non_blocking=True)
+                if shard.data_ptr() != output.data_ptr():
+                    output.copy_(shard, non_blocking=True)
+                if output.device.type == "cuda" and shard.device.type != "cuda":
+                    need_host_sync = True
                 continue
-            send_buffer = torch.empty(output_shape, dtype=dtype, device=device)
-            send_buffer.copy_(shard, non_blocking=True)
-            if send_buffer.device.type == "cuda":
-                torch.cuda.current_stream(send_buffer.device).synchronize()
-            dist.send(
-                send_buffer,
-                dst=dist.get_global_rank(group=self.tp_group, group_rank=peer_rank),
-                group=self.tp_group,
+            if (
+                device.type == "cuda"
+                and shard.device == device
+                and shard.dtype == dtype
+                and shard.is_contiguous()
+            ):
+                send_buffer = shard
+            else:
+                send_buffer = torch.empty(output_shape, dtype=dtype, device=device)
+                send_buffer.copy_(shard, non_blocking=True)
+                if send_buffer.device.type == "cuda" and shard.device.type != "cuda":
+                    staged_host_send = True
+            peer_global = dist.get_global_rank(
+                group=self.tp_group, group_rank=peer_rank
             )
-            if send_buffer.device.type == "cuda":
-                torch.cuda.synchronize(send_buffer.device)
+            send_ops.append(
+                dist.P2POp(
+                    dist.isend,
+                    send_buffer,
+                    peer=peer_global,
+                    group=self.tp_group,
+                )
+            )
+        if staged_host_send and device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
+        if send_ops:
+            for req in dist.batch_isend_irecv(send_ops):
+                req.wait()
+        if staged_host_send and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        del send_ops
     else:
-        dist.recv(output, src=global_src, group=self.tp_group)
-    if output.device.type == "cuda":
+        for req in dist.batch_isend_irecv(
+            [
+                dist.P2POp(
+                    dist.irecv,
+                    output,
+                    peer=global_src,
+                    group=self.tp_group,
+                )
+            ]
+        ):
+            req.wait()
+    if (
+        need_host_sync
+        and output.device.type == "cuda"
+        and not (staged_host_send and output.device == device)
+    ):
         torch.cuda.synchronize(output.device)
     return output
 
@@ -878,22 +934,13 @@ def _validate_local_pretrained_tasks(
         )
 
 
-def _optimized_load_weights_hf_to_megatron(
+def _sequential_load_weights_hf_to_megatron(
     self: MegatronModelBridge,
     hf_pretrained: Any,
-    megatron_model: Any,
+    megatron_model: list[Any],
+    tasks: list[Any],
     allowed_mismatched_params: list[str] | None = None,
 ) -> list[Any]:
-    if not isinstance(megatron_model, list):
-        megatron_model = [megatron_model]
-    with contextlib.ExitStack() as stack:
-        if hasattr(megatron_model[0], "hide_teacher_model"):
-            stack.enter_context(megatron_model[0].hide_teacher_model())
-        if hasattr(megatron_model[0], "hide_loss_modules"):
-            stack.enter_context(megatron_model[0].hide_loss_modules())
-        tasks = self.build_conversion_tasks(hf_pretrained, megatron_model)
-        _validate_local_pretrained_tasks(self, megatron_model, tasks)
-        tasks = _prepare_nonuniform_expert_tasks(tasks)
     hf_state_dict = hf_pretrained.state
     raw_cache = load_unique_hf_keys_once(
         tasks,
@@ -954,9 +1001,65 @@ def _optimized_load_weights_hf_to_megatron(
     return megatron_model
 
 
+def _optimized_load_weights_hf_to_megatron(
+    self: MegatronModelBridge,
+    hf_pretrained: Any,
+    megatron_model: Any,
+    allowed_mismatched_params: list[str] | None = None,
+) -> list[Any]:
+    if not isinstance(megatron_model, list):
+        megatron_model = [megatron_model]
+    with contextlib.ExitStack() as stack:
+        if hasattr(megatron_model[0], "hide_teacher_model"):
+            stack.enter_context(megatron_model[0].hide_teacher_model())
+        if hasattr(megatron_model[0], "hide_loss_modules"):
+            stack.enter_context(megatron_model[0].hide_loss_modules())
+        tasks = self.build_conversion_tasks(hf_pretrained, megatron_model)
+        _validate_local_pretrained_tasks(self, megatron_model, tasks)
+        tasks = _prepare_nonuniform_expert_tasks(tasks)
+
+    from art.megatron.runtime._fast_weight_loader import (
+        fast_load_prepared_weights_hf_to_megatron,
+        fast_weight_load_enabled,
+    )
+
+    hf_state_dict = hf_pretrained.state
+    source = getattr(hf_state_dict, "source", None)
+    key_to_filename = (
+        getattr(source, "key_to_filename_map", None) if source is not None else None
+    )
+    source_path = getattr(source, "path", None) if source is not None else None
+    if (
+        fast_weight_load_enabled()
+        and key_to_filename is not None
+        and source_path is not None
+    ):
+        return fast_load_prepared_weights_hf_to_megatron(
+            self,
+            hf_pretrained,
+            megatron_model,
+            tasks,
+            allowed_mismatched_params=allowed_mismatched_params,
+            key_to_filename=key_to_filename,
+            source_path=source_path,
+        )
+    return _sequential_load_weights_hf_to_megatron(
+        self,
+        hf_pretrained,
+        megatron_model,
+        tasks,
+        allowed_mismatched_params=allowed_mismatched_params,
+    )
+
+
 def install_art_bridge_runtime_patches() -> None:
     from megatron.bridge.models import model_provider as model_provider_module
 
+    from art.megatron.fp32_residual import install_fp32_residual_patches
+    from art.megatron.shared_expert_gate import install_shared_expert_gate_patch
+
+    install_fp32_residual_patches()
+    install_shared_expert_gate_patch()
     _patch_router_gating_linear_empty_input()
     _patch_bias_swiglu_empty_input()
     _patch_moe_unpermute_empty_input()
@@ -1116,10 +1219,19 @@ def _patch_bias_swiglu_empty_input() -> None:
         bias: torch.Tensor | None,
         fp8_input_store: bool = False,
         cpu_offload_input: bool = False,
+        clamp_value: float | None = None,
+        gate_clamp_scale: float | None = None,
+        linear_clamp_scale: float | None = None,
     ) -> torch.Tensor:
         if int(input.numel()) != 0:
             return original_bias_swiglu_impl(
-                input, bias, fp8_input_store, cpu_offload_input
+                input,
+                bias,
+                fp8_input_store,
+                cpu_offload_input,
+                clamp_value,
+                gate_clamp_scale,
+                linear_clamp_scale,
             )
         return _empty_swiglu_output(input, bias=bias)
 
@@ -1128,10 +1240,19 @@ def _patch_bias_swiglu_empty_input() -> None:
         bias: torch.Tensor | None,
         weights: torch.Tensor,
         fp8_input_store: bool = False,
+        clamp_value: float | None = None,
+        gate_clamp_scale: float | None = None,
+        linear_clamp_scale: float | None = None,
     ) -> torch.Tensor:
         if int(input.numel()) != 0:
             return original_weighted_bias_swiglu_impl(
-                input, bias, weights, fp8_input_store
+                input,
+                bias,
+                weights,
+                fp8_input_store,
+                clamp_value,
+                gate_clamp_scale,
+                linear_clamp_scale,
             )
         return _empty_swiglu_output(input, bias=bias, weights=weights)
 
@@ -1166,6 +1287,7 @@ def _patch_moe_unpermute_empty_input() -> None:
         fused: bool = False,
         drop_and_pad: bool = False,
         pad_offsets: torch.Tensor | None = None,
+        batch_invariant_inverse_map: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if int(permuted_tokens.numel()) != 0:
             return original_unpermute(
@@ -1177,6 +1299,7 @@ def _patch_moe_unpermute_empty_input() -> None:
                 fused=fused,
                 drop_and_pad=drop_and_pad,
                 pad_offsets=pad_offsets,
+                batch_invariant_inverse_map=batch_invariant_inverse_map,
             )
         zero = (
             permuted_tokens.sum() * 0.0 + sorted_indices.sum().to(permuted_tokens) * 0.0

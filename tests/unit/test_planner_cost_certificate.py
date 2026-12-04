@@ -303,6 +303,9 @@ def test_admitted_execution_classes_are_exactly_the_certified_ones(table) -> Non
     }
     assert devices == set(table.device_classes)
     assert set(admitted["param_dtypes"]) == set(table.param_dtypes)
+    assert bool(admitted.get("grad_enabled", True)) == table.grad_enabled
+    for cell in cells:
+        assert bool(cell.get("grad_enabled", True)) == table.grad_enabled, cell["cell"]
     # Every geometry was measured at every admitted shape (product admission);
     # a withheld pair is a measured pair the manifest documents with a reason,
     # and the table does not admit it.
@@ -330,6 +333,7 @@ def test_admitted_execution_classes_are_exactly_the_certified_ones(table) -> Non
             param_dtype=table.param_dtypes[0],
             geometry=geometry,
             shape=shape,
+            grad_enabled=table.grad_enabled,
         )
     # One geometry per model across all of its cells.
     by_model: dict[str, set[str]] = {}

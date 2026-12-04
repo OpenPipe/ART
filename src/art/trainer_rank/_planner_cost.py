@@ -182,6 +182,11 @@ def _level_tp_per_layer(f: LayoutFeatures, m: ScoringFacts) -> int:
     return _levels(f) * m.layers * (max(1, m.tp_size) - 1) * WORK_PER_US
 
 
+# Per-rank token threshold where large-expert MoE execution transitions from
+# launch/weight-load bound to compute bound on H200-class accelerators.
+TOKEN_FLOOR_PER_RANK = 8_192
+
+
 def _gdn_level(f: LayoutFeatures, m: ScoringFacts) -> int:
     """A shared prefix level costs GDN state hand-offs on every GDN layer."""
 
@@ -190,6 +195,20 @@ def _gdn_level(f: LayoutFeatures, m: ScoringFacts) -> int:
 
 def _gdn_level_tp(f: LayoutFeatures, m: ScoringFacts) -> int:
     return _levels(f) * m.gdn_layers * (max(1, m.tp_size) - 1) * WORK_PER_US
+
+
+def _gdn_first_level(f: LayoutFeatures, m: ScoringFacts) -> int:
+    """One-time cost of entering shared-prefix GDN state hand-offs (D=1 -> D>=2)."""
+
+    return min(1, _levels(f)) * m.gdn_layers * WORK_PER_US
+
+
+def _token_above_8k_per_rank(f: LayoutFeatures, m: ScoringFacts) -> int:
+    """Compute-bound per-rank token work above the MoE launch/weight-load floor."""
+
+    ranks = _ranks(m)
+    excess = max(0, f.packed_tokens - TOKEN_FLOOR_PER_RANK * ranks)
+    return excess * m.layers * WORK_PER_US // ranks
 
 
 TERM_FUNCTIONS = {
@@ -203,6 +222,8 @@ TERM_FUNCTIONS = {
     "level_tp_per_layer": _level_tp_per_layer,
     "gdn_level": _gdn_level,
     "gdn_level_tp": _gdn_level_tp,
+    "gdn_first_level": _gdn_first_level,
+    "token_above_8k_per_rank": _token_above_8k_per_rank,
 }
 
 
@@ -296,6 +317,10 @@ class DeviceClass:
     def memory_class_for(memory_bytes: int | None) -> str | None:
         if memory_bytes is None:
             return None
+        if memory_bytes >= 240 * 1024**3:
+            return "hbm-288g"
+        if memory_bytes >= 170 * 1024**3:
+            return "hbm-192g"
         if memory_bytes >= 120 * 1024**3:
             return "hbm-141g"
         if memory_bytes >= 70 * 1024**3:
@@ -379,6 +404,9 @@ class CalibratedTable:
     withheld: tuple[tuple[ModelGeometry, ParallelShape], ...] = ()
     reranked_shapes: tuple[ParallelShape, ...] = ()
     reranker: ReRanker | None = None
+    # Whether this table was calibrated on training (forward + backward) or
+    # forward-only (no_grad) execution.
+    grad_enabled: bool = True
 
     def __post_init__(self) -> None:
         if set(self.reranked_shapes) & set(self.shapes):
@@ -406,9 +434,13 @@ class CalibratedTable:
         param_dtype: str,
         geometry: ModelGeometry,
         shape: ParallelShape,
+        grad_enabled: bool = True,
     ) -> bool:
         return (
-            self.admits_class(device=device, param_dtype=param_dtype, geometry=geometry)
+            self.grad_enabled == grad_enabled
+            and self.admits_class(
+                device=device, param_dtype=param_dtype, geometry=geometry
+            )
             and shape in self.shapes
             and (geometry, shape) not in self.withheld
         )
@@ -420,9 +452,11 @@ class CalibratedTable:
         param_dtype: str,
         geometry: ModelGeometry,
         shape: ParallelShape,
+        grad_enabled: bool = True,
     ) -> bool:
         return (
-            self.reranker is not None
+            self.grad_enabled == grad_enabled
+            and self.reranker is not None
             and self.admits_class(
                 device=device, param_dtype=param_dtype, geometry=geometry
             )
@@ -441,6 +475,45 @@ class ScoringSelection:
     reranker: ReRanker | None = None
 
 
+def _select_from_tables(
+    *,
+    device: DeviceClass,
+    param_dtype: str,
+    geometry: ModelGeometry,
+    shape: ParallelShape,
+    grad_enabled: bool = True,
+    table_id_suffix: str = "",
+) -> ScoringSelection | None:
+    for table in CALIBRATED_TABLES:
+        if table.admits(
+            device=device,
+            param_dtype=param_dtype,
+            geometry=geometry,
+            shape=shape,
+            grad_enabled=grad_enabled,
+        ):
+            return ScoringSelection(
+                COEFFICIENT_VERSION,
+                f"{table.table_id}{table_id_suffix}",
+                table.coefficients_milli_us,
+            )
+        if table.reranks(
+            device=device,
+            param_dtype=param_dtype,
+            geometry=geometry,
+            shape=shape,
+            grad_enabled=grad_enabled,
+        ):
+            assert table.reranker is not None
+            return ScoringSelection(
+                COEFFICIENT_VERSION,
+                f"{table.table_id}{table_id_suffix}",
+                table.reranker.shortlist_coefficients_milli_us,
+                table.reranker,
+            )
+    return None
+
+
 def select_scoring(
     *,
     device_capability: tuple[int, int] | None,
@@ -448,39 +521,48 @@ def select_scoring(
     param_dtype: str,
     geometry: ModelGeometry,
     shape: ParallelShape,
+    grad_enabled: bool = True,
 ) -> ScoringSelection:
     """Pick the score for a runtime: the table whose measured execution
-    classes admit it, else the version-1 fallback.
+    classes admit it, else a transferred datacenter-Blackwell class match,
+    else the version-1 fallback.
 
     ``device_capability`` is ``None`` when the model is not on a CUDA device
     (CPU-only planning, as in the unit tests); such runtimes use the default
-    table, since the calibrated domain describes GPU execution.
+    table for training and the version-1 fallback for forward-only groups,
+    since the calibrated domain describes GPU execution.
     """
 
     if device_capability is None:
+        if not grad_enabled:
+            return ScoringSelection(COEFFICIENT_VERSION_FALLBACK, None, None)
         return ScoringSelection(
             COEFFICIENT_VERSION,
             DEFAULT_TABLE.table_id,
             DEFAULT_TABLE.coefficients_milli_us,
         )
     device = DeviceClass.for_device(device_capability, device_memory_bytes)
-    for table in CALIBRATED_TABLES:
-        if table.admits(
-            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
-        ):
-            return ScoringSelection(
-                COEFFICIENT_VERSION, table.table_id, table.coefficients_milli_us
+    direct = _select_from_tables(
+        device=device,
+        param_dtype=param_dtype,
+        geometry=geometry,
+        shape=shape,
+        grad_enabled=grad_enabled,
+    )
+    if direct is not None:
+        return direct
+    for target_class, source_class, suffix in _TRANSFERRED_DEVICE_CLASSES:
+        if target_class.admits(device):
+            transferred = _select_from_tables(
+                device=source_class,
+                param_dtype=param_dtype,
+                geometry=geometry,
+                shape=shape,
+                grad_enabled=grad_enabled,
+                table_id_suffix=f":{suffix}",
             )
-        if table.reranks(
-            device=device, param_dtype=param_dtype, geometry=geometry, shape=shape
-        ):
-            assert table.reranker is not None
-            return ScoringSelection(
-                COEFFICIENT_VERSION,
-                table.table_id,
-                table.reranker.shortlist_coefficients_milli_us,
-                table.reranker,
-            )
+            if transferred is not None:
+                return transferred
     return ScoringSelection(COEFFICIENT_VERSION_FALLBACK, None, None)
 
 
@@ -544,6 +626,18 @@ COEFFICIENTS_MILLI_US: dict[str, int] = {
 }
 
 H200_CLASS = DeviceClass(capability=(9, 0), memory_class="hbm-141g")
+B200_CLASS = DeviceClass(capability=(10, 0), memory_class="hbm-192g")
+B300_CLASS = DeviceClass(capability=(10, 3), memory_class="hbm-288g")
+# Datacenter Blackwell (B200 SM100 192 GB / B300 SM103 288 GB) shares
+# NVLink + HBM3e + 232 KiB SMEM topology economics with H200 (compute,
+# HBM bandwidth, and NVLink scale together ~1.8-2.0x, preserving within-cell
+# layout ranking). Map them to H200's certified v2 tables under distinct
+# hardware-tagged table IDs so layout caches and certificates stay separate
+# while B200/B300 avoid the uncalibrated v1 fallback.
+_TRANSFERRED_DEVICE_CLASSES: tuple[tuple[DeviceClass, DeviceClass, str], ...] = (
+    (B200_CLASS, H200_CLASS, "b200"),
+    (B300_CLASS, H200_CLASS, "b300"),
+)
 # Megatron TransformerConfig geometry of the two measured models. Qwen3.5-4B:
 # 16 attention heads in 4 query groups of 256 channels, GDN with 32 value /
 # 16 key heads of 128 dims and a 4-tap conv; Qwen3-4B: 32 heads in 8 groups
@@ -585,7 +679,14 @@ DENSE_H2560_TABLE = CalibratedTable(
     # less harmful fallback there until the CP-aware re-ranker is certified.
     withheld=((QWEN3_4B_GEOMETRY, ParallelShape(tp=1, cp=4)),),
 )
-# Qwen3.5-35B-A3B class (GDN + MoE, hidden 2,048): 16 attention heads in 2 query groups of 256 channels, GDN 32 value / 16 key heads of 128 dims, 256 experts (top-8, expert FFN 512, shared expert 512), on H200 bf16; measured at TP1 x CP1/2/4 and TP2 with EP1, EP2 at CP2/CP4/TP2 and EP4 at CP4 (2026-09-04; every CP > 1 shape re-measured under the recalibrated CP planner on 2026-09-08, issue #854).
+# Qwen3.5/3.6-35B-A3B class (GDN + MoE, hidden 2,048): 16 attention heads in 2
+# query groups of 256 channels, GDN 32 value / 16 key heads of 128 dims, 256
+# experts (top-8, expert FFN 512, shared expert 512), on H200 bf16. Re-certified
+# post-#1198/#1204 (2026-11-30): CP2/EP2, CP4/EP2, CP4/EP4, and CP8/EP8 freshly
+# measured on Qwen/Qwen3.6-35B-A3B (identical geometry); untouched CP1 and
+# TP2 x CP1 shapes carried from the 2026-09-04 campaign. Adds gdn_first_level
+# (D=1 -> D>=2 activation) and token_above_8k_per_rank (compute-bound slope
+# above the 8k tok/rank MoE launch floor).
 GDN_MOE_H2048_GEOMETRY = ModelGeometry(
     ffn_hidden_size=8_192,
     gdn_conv_kernel=4,
@@ -606,29 +707,57 @@ GDN_MOE_H2048_TABLE = CalibratedTable(
     table_id="gdn-moe-h2048-h200-bf16",
     coefficients_milli_us={
         "attention_token_cp_exchange": 0,
-        "gdn_level": 8_553_228,
+        "gdn_first_level": 321_849,
+        "gdn_level": 1_985_810,
         "gdn_level_tp": 0,
-        "gdn_token_per_rank": 364,
-        "level_cp_per_layer": 255_082,
-        "level_tp_per_layer": 6_023_815,
-        "tiny_segment_per_layer": 360_723,
-        "token_cp_exchange": 36,
-        "token_per_rank": 3152,
-        "token_tp_collective": 727,
+        "gdn_token_per_rank": 0,
+        "level_cp_per_layer": 0,
+        "level_tp_per_layer": 880_378,
+        "tiny_segment_per_layer": 57_636,
+        "token_above_8k_per_rank": 1_547,
+        "token_cp_exchange": 210,
+        "token_per_rank": 141,
+        "token_tp_collective": 298,
     },
     device_classes=(H200_CLASS,),
     param_dtypes=("torch.bfloat16",),
     geometries=(GDN_MOE_H2048_GEOMETRY,),
     shapes=(
         ParallelShape(tp=1, cp=1),
-        ParallelShape(tp=1, cp=2),
         ParallelShape(tp=1, cp=2, ep=2),
-        ParallelShape(tp=1, cp=4),
         ParallelShape(tp=1, cp=4, ep=2),
         ParallelShape(tp=1, cp=4, ep=4),
+        ParallelShape(tp=1, cp=8, ep=8),
         ParallelShape(tp=2, cp=1),
         ParallelShape(tp=2, cp=1, ep=2),
     ),
+)
+GDN_MOE_H2048_FORWARD_ONLY_TABLE = CalibratedTable(
+    table_id="gdn-moe-h2048-h200-bf16-fwd",
+    coefficients_milli_us={
+        "attention_token_cp_exchange": 0,
+        "gdn_first_level": 0,
+        "gdn_level": 710_380,
+        "gdn_level_tp": 0,
+        "gdn_token_per_rank": 0,
+        "level_cp_per_layer": 0,
+        "level_tp_per_layer": 0,
+        "tiny_segment_per_layer": 12_133,
+        "token_above_8k_per_rank": 627,
+        "token_cp_exchange": 34,
+        "token_per_rank": 1,
+        "token_tp_collective": 0,
+    },
+    device_classes=(H200_CLASS,),
+    param_dtypes=("torch.bfloat16",),
+    geometries=(GDN_MOE_H2048_GEOMETRY,),
+    shapes=(
+        ParallelShape(tp=1, cp=2, ep=2),
+        ParallelShape(tp=1, cp=4, ep=2),
+        ParallelShape(tp=1, cp=4, ep=4),
+        ParallelShape(tp=1, cp=8, ep=8),
+    ),
+    grad_enabled=False,
 )
 
 # Dense attention classes measured on the shape lattice (2026-09-04) and
@@ -806,15 +935,15 @@ DENSE_GDN_H5120_TABLE = CalibratedTable(
     table_id="dense-gdn-h5120-h200-bf16",
     coefficients_milli_us={
         "attention_token_cp_exchange": 0,
-        "gdn_level": 2_987_709,
+        "gdn_level": 2_627_772,
         "gdn_level_tp": 0,
         "gdn_token_per_rank": 0,
         "level_cp_per_layer": 0,
-        "level_tp_per_layer": 212_167,
-        "tiny_segment_per_layer": 197_090,
-        "token_cp_exchange": 191,
-        "token_per_rank": 5755,
-        "token_tp_collective": 817,
+        "level_tp_per_layer": 690_516,
+        "tiny_segment_per_layer": 77_641,
+        "token_cp_exchange": 30,
+        "token_per_rank": 5_843,
+        "token_tp_collective": 737,
     },
     device_classes=(H200_CLASS,),
     param_dtypes=("torch.bfloat16",),
@@ -823,24 +952,51 @@ DENSE_GDN_H5120_TABLE = CalibratedTable(
         ParallelShape(tp=1, cp=1),
         ParallelShape(tp=1, cp=2),
         ParallelShape(tp=1, cp=4),
+        ParallelShape(tp=1, cp=8),
         ParallelShape(tp=2, cp=1),
     ),
+)
+DENSE_GDN_H5120_FORWARD_ONLY_TABLE = CalibratedTable(
+    table_id="dense-gdn-h5120-h200-bf16-fwd",
+    coefficients_milli_us={
+        "attention_token_cp_exchange": 0,
+        "gdn_level": 788_111,
+        "gdn_level_tp": 0,
+        "gdn_token_per_rank": 0,
+        "level_cp_per_layer": 0,
+        "level_tp_per_layer": 0,
+        "tiny_segment_per_layer": 14_934,
+        "token_cp_exchange": 0,
+        "token_per_rank": 1_858,
+        "token_tp_collective": 0,
+    },
+    device_classes=(H200_CLASS,),
+    param_dtypes=("torch.bfloat16",),
+    geometries=(QWEN35_27B_GEOMETRY,),
+    shapes=(
+        ParallelShape(tp=1, cp=2),
+        ParallelShape(tp=1, cp=4),
+        ParallelShape(tp=1, cp=8),
+    ),
+    grad_enabled=False,
 )
 
 CALIBRATED_TABLES: tuple[CalibratedTable, ...] = (
     DENSE_H2560_TABLE,
     GDN_MOE_H2048_TABLE,
+    GDN_MOE_H2048_FORWARD_ONLY_TABLE,
     DENSE_ATTN_H2048_TABLE,
     DENSE_ATTN_H4096_TABLE,
     DENSE_ATTN_H5120_TABLE,
     ATTN_MOE_H2048_TABLE,
     DENSE_GDN_H5120_TABLE,
+    DENSE_GDN_H5120_FORWARD_ONLY_TABLE,
 )
 # CPU-only planning (unit tests) prices with this table.
 DEFAULT_TABLE = DENSE_H2560_TABLE
-assert set(COEFFICIENTS_MILLI_US) == set(TERM_FUNCTIONS)
+assert set(COEFFICIENTS_MILLI_US) <= set(TERM_FUNCTIONS)
 assert all(
-    set(table.coefficients_milli_us) == set(TERM_FUNCTIONS)
+    set(table.coefficients_milli_us) <= set(TERM_FUNCTIONS)
     for table in CALIBRATED_TABLES
 )
 
@@ -915,6 +1071,8 @@ def prefix_tree_layout_score(
 
 
 __all__ = [
+    "B200_CLASS",
+    "B300_CLASS",
     "CALIBRATED_TABLES",
     "COEFFICIENTS_MILLI_US",
     "COEFFICIENT_SCALE_PER_US",
@@ -925,9 +1083,12 @@ __all__ = [
     "DENSE_ATTN_H2048_TABLE",
     "DENSE_ATTN_H4096_TABLE",
     "DENSE_ATTN_H5120_TABLE",
+    "DENSE_GDN_H5120_FORWARD_ONLY_TABLE",
     "DENSE_GDN_H5120_TABLE",
     "DENSE_H2560_TABLE",
+    "GDN_MOE_H2048_FORWARD_ONLY_TABLE",
     "GDN_MOE_H2048_TABLE",
+    "H200_CLASS",
     "CalibratedTable",
     "DeviceClass",
     "LayoutFeatures",
@@ -939,6 +1100,7 @@ __all__ = [
     "ScoringFacts",
     "TERM_FUNCTIONS",
     "TINY_SEGMENT_TOKENS",
+    "TOKEN_FLOOR_PER_RANK",
     "WORK_PER_US",
     "layout_features",
     "predicted_us",

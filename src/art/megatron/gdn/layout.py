@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -31,6 +31,8 @@ class GdnCpPeerTransfer:
     dest_positions_cpu: tuple[int, ...] | None = None
     source_positions_tensor: Tensor | None = None
     dest_positions_tensor: Tensor | None = None
+    source_slice: tuple[int, int] | None = None
+    dest_slice: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         lengths = {int(self.token_count)}
@@ -47,6 +49,21 @@ class GdnCpPeerTransfer:
 
 
 @dataclass(frozen=True)
+class _RankExchangeExecPlan:
+    """Precomputed rank-local metadata for zero-overhead all-to-all execution."""
+
+    accumulate: bool
+    zero_init: bool
+    self_transfer: GdnCpPeerTransfer
+    cross_send_splits: tuple[int, ...]
+    cross_recv_splits: tuple[int, ...]
+    total_cross_send_rows: int
+    total_cross_recv_rows: int
+    cross_send_entries: tuple[tuple[int, int, GdnCpPeerTransfer], ...]
+    cross_recv_entries: tuple[tuple[int, int, GdnCpPeerTransfer], ...]
+
+
+@dataclass(frozen=True)
 class GdnCpExchangePlan:
     """Permutation/all-to-all metadata between two distributed token layouts."""
 
@@ -55,6 +72,12 @@ class GdnCpExchangePlan:
     dest_token_counts_by_rank: tuple[int, ...]
     transfers: tuple[GdnCpPeerTransfer, ...]
     cross_rank_token_count_override: int | None = None
+    _rank_exec_cache: dict[int, _RankExchangeExecPlan] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False
+    )
+    _sp_plan_cache: dict[tuple[int, int, int, int, str], "GdnSpExchangePlan"] = field(
+        default_factory=dict, init=False, repr=False, compare=False, hash=False
+    )
 
     def __post_init__(self) -> None:
         if len(self.source_token_counts_by_rank) != self.cp_size:
@@ -241,9 +264,13 @@ def _make_peer_transfer(
         dest_cpu = None
         source_tensor = None
         dest_tensor = None
+        source_slice = None
+        dest_slice = None
     else:
         source_cpu = _tensor_positions_tuple(source_positions)
         dest_cpu = _tensor_positions_tuple(dest_positions)
+        source_slice = _contiguous_positions_slice(source_cpu)
+        dest_slice = _contiguous_positions_slice(dest_cpu)
         target = torch.device(device) if device is not None else torch.device("cpu")
         source_tensor = source_positions.to(
             device=target, dtype=torch.long
@@ -257,11 +284,39 @@ def _make_peer_transfer(
         dest_positions_cpu=dest_cpu,
         source_positions_tensor=source_tensor,
         dest_positions_tensor=dest_tensor,
+        source_slice=source_slice,
+        dest_slice=dest_slice,
     )
 
 
+def _contiguous_positions_slice(
+    positions: tuple[int, ...] | None,
+) -> tuple[int, int] | None:
+    if positions is None:
+        return None
+    count = len(positions)
+    if count == 0:
+        return (0, 0)
+    start = positions[0]
+    if positions[-1] != start + count - 1:
+        return None
+    for offset in range(1, count):
+        if positions[offset] != start + offset:
+            return None
+    return (start, start + count)
+
+
 def _tensor_positions_tuple(tensor: Tensor) -> tuple[int, ...]:
-    return tuple(int(value) for value in tensor.detach().cpu().tolist())
+    cpu_tensor = tensor.detach().cpu()
+    if cpu_tensor.dtype in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        return tuple(cpu_tensor.tolist())
+    return tuple(int(value) for value in cpu_tensor.tolist())
 
 
 def _is_full_identity_transfer(
@@ -300,6 +355,8 @@ def _reverse_exchange_plan(plan: GdnCpExchangePlan) -> GdnCpExchangePlan:
                 dest_positions_cpu=transfer.source_positions_cpu,
                 source_positions_tensor=transfer.dest_positions_tensor,
                 dest_positions_tensor=transfer.source_positions_tensor,
+                source_slice=transfer.dest_slice,
+                dest_slice=transfer.source_slice,
             )
             for transfer in sorted(
                 plan.transfers, key=lambda item: (item.dest_rank, item.source_rank)
@@ -848,6 +905,68 @@ class _GdnCpExchangeFunction(torch.autograd.Function):
         return grad_input, None, None, None, None
 
 
+def _get_rank_exchange_exec_plan(
+    plan: GdnCpExchangePlan,
+    rank: int,
+) -> _RankExchangeExecPlan:
+    cached = plan._rank_exec_cache.get(rank)
+    if cached is not None:
+        return cached
+    write_positions = _rank_recv_write_positions(plan, rank)
+    unique_count = len(set(write_positions))
+    accumulate = len(write_positions) != unique_count
+    zero_init = accumulate or unique_count != _dest_count_for_rank(plan, rank)
+    self_transfer = _transfer(plan, source_rank=rank, dest_rank=rank)
+    cross_send_splits: list[int] = []
+    cross_recv_splits: list[int] = []
+    cross_send_entries: list[tuple[int, int, GdnCpPeerTransfer]] = []
+    cross_recv_entries: list[tuple[int, int, GdnCpPeerTransfer]] = []
+    send_offset = 0
+    recv_offset = 0
+    for peer in range(plan.cp_size):
+        if peer == rank:
+            cross_send_splits.append(0)
+            cross_recv_splits.append(0)
+            continue
+        send_t = _transfer(plan, source_rank=rank, dest_rank=peer)
+        send_rows = _transfer_token_count(send_t)
+        cross_send_splits.append(send_rows)
+        if send_rows > 0:
+            cross_send_entries.append((send_offset, send_rows, send_t))
+            send_offset += send_rows
+        recv_t = _transfer(plan, source_rank=peer, dest_rank=rank)
+        recv_rows = _transfer_token_count(recv_t)
+        cross_recv_splits.append(recv_rows)
+        if recv_rows > 0:
+            cross_recv_entries.append((recv_offset, recv_rows, recv_t))
+            recv_offset += recv_rows
+    exec_plan = _RankExchangeExecPlan(
+        accumulate=accumulate,
+        zero_init=zero_init,
+        self_transfer=self_transfer,
+        cross_send_splits=tuple(cross_send_splits),
+        cross_recv_splits=tuple(cross_recv_splits),
+        total_cross_send_rows=send_offset,
+        total_cross_recv_rows=recv_offset,
+        cross_send_entries=tuple(cross_send_entries),
+        cross_recv_entries=tuple(cross_recv_entries),
+    )
+    plan._rank_exec_cache[rank] = exec_plan
+    return exec_plan
+
+
+def _transfer_source_slice(transfer: GdnCpPeerTransfer) -> tuple[int, int] | None:
+    if transfer.source_slice is not None:
+        return transfer.source_slice
+    return _contiguous_positions_slice(transfer.source_positions_cpu)
+
+
+def _transfer_dest_slice(transfer: GdnCpPeerTransfer) -> tuple[int, int] | None:
+    if transfer.dest_slice is not None:
+        return transfer.dest_slice
+    return _contiguous_positions_slice(transfer.dest_positions_cpu)
+
+
 def _exchange_rank_tensor_all_to_all_forward(
     local_tensor: Tensor,
     plan: GdnCpExchangePlan,
@@ -857,31 +976,39 @@ def _exchange_rank_tensor_all_to_all_forward(
 ) -> Tensor:
     if plan.cross_rank_token_count == 0:
         return _exchange_rank_tensor_local(local_tensor, plan, rank=rank)
-    write_positions = _rank_recv_write_positions(plan, rank)
-    accumulate = len(write_positions) != len(set(write_positions))
-    zero_init = accumulate or len(set(write_positions)) != _dest_count_for_rank(
-        plan, rank
-    )
+    exec_plan = _get_rank_exchange_exec_plan(plan, rank)
     output = _init_rank_exchange_output(
         local_tensor,
         plan,
         rank=rank,
-        accumulate=accumulate,
-        zero_init=zero_init,
+        accumulate=exec_plan.accumulate,
+        zero_init=exec_plan.zero_init,
+        self_transfer=exec_plan.self_transfer,
     )
-    send_buffer = _pack_rank_cross_send_tensor(local_tensor, plan, source_rank=rank)
+    send_buffer = _pack_rank_cross_send_tensor(
+        local_tensor,
+        plan,
+        source_rank=rank,
+        exec_plan=exec_plan,
+    )
     send_buffer = send_buffer.contiguous()
-    recv_rows = sum(_cross_recv_split_sizes_for_rank(plan, rank))
-    recv_buffer = local_tensor.new_empty((recv_rows, *local_tensor.shape[1:]))
+    recv_buffer = local_tensor.new_empty(
+        (exec_plan.total_cross_recv_rows, *local_tensor.shape[1:])
+    )
     all_to_all_single(
         recv_buffer,
         send_buffer,
-        output_split_sizes=list(_cross_recv_split_sizes_for_rank(plan, rank)),
-        input_split_sizes=list(_cross_send_split_sizes_for_rank(plan, rank)),
+        output_split_sizes=list(exec_plan.cross_recv_splits),
+        input_split_sizes=list(exec_plan.cross_send_splits),
         group=group,
     )
     _unpack_rank_cross_recv_tensor_into(
-        output, recv_buffer, plan, dest_rank=rank, accumulate=accumulate
+        output,
+        recv_buffer,
+        plan,
+        dest_rank=rank,
+        accumulate=exec_plan.accumulate,
+        exec_plan=exec_plan,
     )
     return output
 
@@ -913,6 +1040,7 @@ def _init_rank_exchange_output(
     rank: int,
     accumulate: bool,
     zero_init: bool,
+    self_transfer: GdnCpPeerTransfer | None = None,
 ) -> Tensor:
     dest_rows = _dest_count_for_rank(plan, rank)
     output_shape = (dest_rows, *local_tensor.shape[1:])
@@ -921,7 +1049,11 @@ def _init_rank_exchange_output(
         if zero_init
         else local_tensor.new_empty(output_shape)
     )
-    transfer = _transfer(plan, source_rank=rank, dest_rank=rank)
+    transfer = (
+        self_transfer
+        if self_transfer is not None
+        else _transfer(plan, source_rank=rank, dest_rank=rank)
+    )
     if not _transfer_token_count(transfer):
         return output
     if _is_implicit_full_identity_transfer(
@@ -934,15 +1066,26 @@ def _init_rank_exchange_output(
         else:
             output.copy_(local_tensor)
         return output
-    source_index = _transfer_index_tensor(
-        transfer.source_positions_tensor,
-        device=local_tensor.device,
-    )
+    src_slice = _transfer_source_slice(transfer)
+    dst_slice = _transfer_dest_slice(transfer)
+    if src_slice is not None:
+        values = local_tensor[src_slice[0] : src_slice[1]]
+    else:
+        source_index = _transfer_index_tensor(
+            transfer.source_positions_tensor,
+            device=local_tensor.device,
+        )
+        values = local_tensor.index_select(0, source_index)
+    if dst_slice is not None:
+        if accumulate:
+            output[dst_slice[0] : dst_slice[1]].add_(values)
+        else:
+            output[dst_slice[0] : dst_slice[1]].copy_(values)
+        return output
     dest_index = _transfer_index_tensor(
         transfer.dest_positions_tensor,
         device=local_tensor.device,
     )
-    values = local_tensor.index_select(0, source_index)
     if accumulate:
         output.index_add_(0, dest_index, values)
     else:
@@ -955,20 +1098,45 @@ def _pack_rank_cross_send_tensor(
     plan: GdnCpExchangePlan,
     *,
     source_rank: int,
+    exec_plan: _RankExchangeExecPlan | None = None,
 ) -> Tensor:
+    if exec_plan is None:
+        exec_plan = _get_rank_exchange_exec_plan(plan, source_rank)
+    entries = exec_plan.cross_send_entries
+    if not entries:
+        return local_tensor.new_empty((0, *local_tensor.shape[1:]))
+    if len(entries) == 1:
+        _, _, transfer = entries[0]
+        src_slice = _transfer_source_slice(transfer)
+        if src_slice is not None:
+            return local_tensor[src_slice[0] : src_slice[1]]
+        index = _transfer_index_tensor(
+            transfer.source_positions_tensor,
+            device=local_tensor.device,
+        )
+        return local_tensor.index_select(0, index)
+    if all(_transfer_source_slice(transfer) is not None for _, _, transfer in entries):
+        send_buffer = local_tensor.new_empty(
+            (exec_plan.total_cross_send_rows, *local_tensor.shape[1:])
+        )
+        for offset, rows, transfer in entries:
+            src_slice = _transfer_source_slice(transfer)
+            assert src_slice is not None
+            send_buffer[offset : offset + rows].copy_(
+                local_tensor[src_slice[0] : src_slice[1]]
+            )
+        return send_buffer
     pieces = []
-    for dest_rank in range(plan.cp_size):
-        if dest_rank == source_rank:
-            continue
-        transfer = _transfer(plan, source_rank=source_rank, dest_rank=dest_rank)
-        if _transfer_token_count(transfer):
+    for _, _, transfer in entries:
+        src_slice = _transfer_source_slice(transfer)
+        if src_slice is not None:
+            pieces.append(local_tensor[src_slice[0] : src_slice[1]])
+        else:
             index = _transfer_index_tensor(
                 transfer.source_positions_tensor,
                 device=local_tensor.device,
             )
             pieces.append(local_tensor.index_select(0, index))
-    if not pieces:
-        return local_tensor.new_empty((0, *local_tensor.shape[1:]))
     return torch.cat(pieces, dim=0)
 
 
@@ -979,22 +1147,24 @@ def _unpack_rank_cross_recv_tensor_into(
     *,
     dest_rank: int,
     accumulate: bool,
+    exec_plan: _RankExchangeExecPlan | None = None,
 ) -> None:
-    expected_rows = sum(_cross_recv_split_sizes_for_rank(plan, dest_rank))
+    if exec_plan is None:
+        exec_plan = _get_rank_exchange_exec_plan(plan, dest_rank)
+    expected_rows = exec_plan.total_cross_recv_rows
     if int(recv_buffer.shape[0]) != expected_rows:
         raise ValueError(
             f"recv buffer for rank {dest_rank} has {int(recv_buffer.shape[0])} rows; "
             f"expected {expected_rows}"
         )
-    offset = 0
-    for source_rank in range(plan.cp_size):
-        if source_rank == dest_rank:
-            continue
-        transfer = _transfer(plan, source_rank=source_rank, dest_rank=dest_rank)
-        rows = _transfer_token_count(transfer)
+    for offset, rows, transfer in exec_plan.cross_recv_entries:
         peer_rows = recv_buffer[offset : offset + rows]
-        offset += rows
-        if rows == 0:
+        dst_slice = _transfer_dest_slice(transfer)
+        if dst_slice is not None:
+            if accumulate:
+                output[dst_slice[0] : dst_slice[1]].add_(peer_rows)
+            else:
+                output[dst_slice[0] : dst_slice[1]].copy_(peer_rows)
             continue
         dest_index = _transfer_index_tensor(
             transfer.dest_positions_tensor,

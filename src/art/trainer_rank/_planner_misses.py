@@ -46,6 +46,7 @@ MAX_PLANNING_SPOOL_BYTES = 16 * 1024 * 1024
 _SOURCE_NAMES = (
     "_impl.py",
     "_memory.py",
+    "_memory_model.py",
     "_micro_batch_planner.py",
     "_planner_cost.py",
     "_prefix_tree_planner.py",
@@ -695,7 +696,51 @@ def _signature_values(values: dict[str, Any]) -> dict[str, Any]:
             normalized.append(tuple(shape))
         slots.append((enabled, tuple(normalized)))
     values["slot_shapes"] = tuple(slots)
+    if values.get("checkpoint_partition") is not None:
+        degree, shape = values["checkpoint_partition"]
+        values["checkpoint_partition"] = (degree, tuple(shape))
     return values
+
+
+def _memory_signature(values: dict[str, Any]) -> Any:
+    from . import _impl, _memory
+
+    cls = (
+        _memory._ScopedMemorySignature
+        if any(
+            name in values
+            for name in (
+                "checkpoint_partition",
+                "bounded_forward_peak",
+                "bounded_caller_peak",
+            )
+        )
+        else _impl._MemorySignature
+    )
+    return cls(**_signature_values(values))
+
+
+def _memory_profile(values: dict[str, Any]) -> Any:
+    from . import _memory
+
+    values = dict(values)
+    for field in (
+        "caller_compute_peaks",
+        "forward_compute_peaks",
+        "compute_observations",
+        "rate_observations",
+        "retained_compute_peaks",
+    ):
+        if field in values and values[field] is not None:
+            values[field] = tuple(tuple(point) for point in values[field])
+    if "compute_slope" in values:
+        values["compute_slope"] = tuple(values["compute_slope"])
+    if "caller_cp_peaks" in values:
+        values["caller_cp_peaks"] = tuple(
+            (length, peak, family, tuple(tuple(rank) for rank in loads))
+            for length, peak, family, loads in values["caller_cp_peaks"]
+        )
+    return _memory._memory_profile_from_values(values)
 
 
 def replay(
@@ -714,10 +759,11 @@ def replay(
             "report has incomplete replay inputs: "
             + "; ".join(report.get("incomplete_reasons", []))
         )
-    from . import _impl, _planner_replay
+    from . import _impl, _memory, _planner_replay
     from ._planner_cost import ModelGeometry
     from ._prefix_tree_planner import (
         build_canonical_prefix_tree,
+        canonical_prefix_tree_chunk_size,
         plan_prefix_tree_layout,
     )
 
@@ -728,6 +774,9 @@ def replay(
             "planner source differs; use --allow-source-drift for comparison"
         )
     state = payload["memory_replay"]
+    collection = state.get("fixed_slope_profiles", False)
+    if type(collection) is not bool:
+        raise ValueError("invalid memory estimator collection mode")
     if not state["estimates"]:
         raise ValueError("memory replay has no candidate estimates")
     # Reports from before the dense no-grad FC1 floor omit this fact; their
@@ -842,9 +891,16 @@ def replay(
         or request_offset != len(payload["requests"])
     ):
         raise ValueError("unused grouped replay metadata")
+    tree_chunk_size = canonical_prefix_tree_chunk_size(
+        uses_gdn=rank._gdn_layers > 0,
+        cp_size=cp,
+    )
     selected_layouts = [
         plan_prefix_tree_layout(
-            build_canonical_prefix_tree(item["input_tokens"]),
+            build_canonical_prefix_tree(
+                item["input_tokens"],
+                chunk_size=tree_chunk_size,
+            ),
             frozenset(item["selected_decisions"]),
         )
         for item in payload.get("layouts", [])
@@ -856,7 +912,13 @@ def replay(
     for estimate_index, item in enumerate(state["estimates"]):
         if "cost_components" not in item:
             raise ValueError("incomplete replay: expected cost components unavailable")
-        arguments = item["arguments"]
+        arguments = dict(item["arguments"])
+        if arguments.get("caller_cp_workload") is not None:
+            family, loads = arguments["caller_cp_workload"]
+            arguments["caller_cp_workload"] = (
+                family,
+                tuple(tuple(rank) for rank in loads),
+            )
         grouped = arguments.get("group_rows") not in ([], ())
         if (
             item.get("missing_inputs")
@@ -907,17 +969,27 @@ def replay(
                 request_cursor += count
                 group_cursor += 1
             arguments = rank.verified_arguments(arguments)
-        key = _impl._MemorySignature(**_signature_values(item["signature"]))
+        key = _memory_signature(item["signature"])
         if grouped and _adapter_ranks_unavailable(
             rank._topology_key(), item["runtime_facts"], key
         ):
             raise ValueError("incomplete replay: TP x SP adapter ranks unavailable")
-        rank._memory_profiles = (
-            {key: _impl._MemoryProfile(**item["profile"])}
-            if item["profile"] is not None
-            else {}
-        )
-        cost = rank._subforward_cost(signature=key, **arguments)
+        pool = state.get("fixed_slope_profile_pool", [])
+        if type(pool) is not list or any(
+            type(entry) is not dict or set(entry) != {"signature", "profile"}
+            for entry in pool
+        ):
+            raise ValueError("invalid fixed-slope fallback inventory")
+        rank._memory_profiles = {
+            _memory_signature(entry["signature"]): _memory_profile(entry["profile"])
+            for entry in pool
+        }
+        if item["profile"] is not None:
+            rank._memory_profiles[key] = _memory_profile(item["profile"])
+        else:
+            rank._memory_profiles.pop(key, None)
+        with _memory.fixed_slope_memory_profiles(collection):
+            cost = rank._subforward_cost(signature=key, **arguments)
         costs.append(cost)
         estimates.append(
             {

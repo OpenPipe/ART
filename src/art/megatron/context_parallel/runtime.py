@@ -28,6 +28,7 @@ from .types import (
     DkvReducePlan,
     ExactMaskMetadata,
     KvFetchPlan,
+    LazyAttnSlices,
     PackedBatchAttentionSpec,
     PackedRowAttentionSpec,
     ParallelTopology,
@@ -40,6 +41,12 @@ from .types import (
 
 _CP4_SEARCH_PROBE_CANDIDATE_LIMIT = 2
 _CP4_SEARCH_PROBE_IMPROVEMENT_MS = 1.0
+_FOLDED_REFINEMENT_MAX_STEPS = 2
+_FOLDED_REFINEMENT_CANDIDATE_LIMIT = 4
+_FOLDED_REFINEMENT_SPREAD_THRESHOLD = 0.01
+_FOLDED_FASTER_TOKEN_REDUCTION_MIN = 0.10
+_FOLDED_PARITY_TOKEN_REDUCTION_MIN = 0.15
+_FOLDED_PARITY_SCORE_TOLERANCE = 1.015
 _PLAN_CACHE_MAX_ENTRIES = 128
 
 StagePiece = tuple[TokenRange, TokenRange, AttnMaskKind, int | None]
@@ -244,16 +251,19 @@ def _get_or_build_bundle_rank_plan(
     cached = _RANK_RUNTIME_PLAN_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    plan = _build_rank_runtime_plan(
-        row_spec=bundle.row_spec,
-        chunk_ranges=bundle.chunk_ranges,
-        owners=bundle.owners,
-        wave_assignment=bundle.wave_assignment,
-        token_layout_index=bundle.token_layout_index,
-        cp_size=len(bundle.token_layout_index.token_counts_by_rank),
-        original_seq_len=original_seq_len,
-        target_rank=target_rank,
-        block_size=block_size,
+    plan = replace(
+        _build_rank_runtime_plan(
+            row_spec=bundle.row_spec,
+            chunk_ranges=bundle.chunk_ranges,
+            owners=bundle.owners,
+            wave_assignment=bundle.wave_assignment,
+            token_layout_index=bundle.token_layout_index,
+            cp_size=len(bundle.token_layout_index.token_counts_by_rank),
+            original_seq_len=original_seq_len,
+            target_rank=target_rank,
+            block_size=block_size,
+        ),
+        planning_key=planning_key,
     )
     _cache_put(_RANK_RUNTIME_PLAN_CACHE, cache_key, plan)
     return plan
@@ -433,6 +443,131 @@ def context_parallel_rank_model_token_counts(
     )
 
 
+def context_parallel_memory_workload(
+    *,
+    group_ids: torch.Tensor,
+    parent_ids: torch.Tensor,
+    topology: ParallelTopology,
+    config: ContextParallelConfig,
+    original_seq_len: int,
+    build_gdn_execution_spec: bool,
+    gdn_planner_config: Any | None = None,
+) -> tuple[str, tuple[tuple[int, ...], ...]]:
+    """Rank-wise caller coverage from the same cached plans as execution.
+
+    The family fixes the attention algorithm/configuration and GDN chain/local
+    decisions, without fixing length. Numeric dimensions cover both model rows
+    and attention/GDN workspace. Keep ranks separate: caller peaks are local,
+    so a measurement's busiest rank cannot cover another rank's larger request.
+    """
+    planning_key, bundle, _, _ = _get_or_build_planning_bundle(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        topology=topology,
+        config=config,
+        original_seq_len=original_seq_len,
+        build_gdn_execution_spec=build_gdn_execution_spec,
+    )
+    decision = (
+        _plan_gdn_global_execution(
+            planning_key=planning_key,
+            bundle=bundle,
+            topology=topology,
+            gdn_planner_config=gdn_planner_config,
+        )
+        if build_gdn_execution_spec
+        else None
+    )
+    loads = []
+    masks = []
+    for rank, attention_rows in enumerate(
+        bundle.token_layout_index.token_counts_by_rank
+    ):
+        plan = _get_or_build_bundle_rank_plan(
+            planning_key=planning_key,
+            bundle=bundle,
+            original_seq_len=original_seq_len,
+            target_rank=rank,
+            block_size=config.block_size,
+        )
+        stages = [s for s in plan.stage_plans if s.q_len and s.k_len and s.slices]
+        qs = [s.q_len for s in stages]
+        ks = [s.k_len for s in stages]
+        pairs = [q * k for q, k in zip(qs, ks, strict=True)]
+        stage_mask_kinds: set[str] = set()
+        for stage in stages:
+            if isinstance(stage.slices, LazyAttnSlices):
+                stage_mask_kinds.update(stage.slices.mask_kinds)
+            else:
+                stage_mask_kinds.update(s.mask_kind.value for s in stage.slices)
+        masks.append(sorted(stage_mask_kinds))
+        gdn_rows = bucket_rows = bucket_count = segments = states = 0
+        max_bucket = exchange_send = exchange_recv = 0
+        if decision is not None:
+            gdn_rows = decision.gdn_token_counts_by_rank[rank]
+            gdn = _plan_gdn_rank_execution(
+                planning_key=planning_key,
+                bundle=bundle,
+                topology=topology,
+                cp_rank=rank,
+                gdn_planner_config=gdn_planner_config,
+            )
+            buckets = [
+                bucket
+                for depth in gdn.tree_segment_buckets_by_depth
+                + gdn.tree_chain_buckets_by_depth
+                for bucket in depth
+            ]
+            bucket_rows = sum(b.length * b.segment_count for b in buckets)
+            max_bucket = max((b.length for b in buckets), default=0)
+            bucket_count = len(buckets)
+            segments = sum(b.segment_count for b in buckets)
+            states = sum(b.segment_count * int(b.needs_final_state) for b in buckets)
+            if gdn.attention_to_gdn is not None:
+                exchange_send = gdn.attention_to_gdn.source_token_counts_by_rank[rank]
+                exchange_recv = gdn.attention_to_gdn.dest_token_counts_by_rank[rank]
+        loads.append(
+            (
+                max(attention_rows, gdn_rows),
+                attention_rows,
+                gdn_rows,
+                max(qs, default=0),
+                max(ks, default=0),
+                sum(qs),
+                sum(ks),
+                sum(pairs),
+                max(pairs, default=0),
+                sum(plan.remote_dkv_reduce_plan.recv_splits),
+                sum(plan.remote_dkv_reduce_plan.send_splits),
+                len(stages),
+                len(plan.local_row_ranges),
+                bucket_rows,
+                max_bucket,
+                bucket_count,
+                segments,
+                states,
+                exchange_send,
+                exchange_recv,
+            )
+        )
+    family = _json_cache_key(
+        {
+            "version": 1,
+            "attention_config": _dataclass_payload(config),
+            "masks": masks,
+            "gdn_config": _gdn_planner_config_cache_key(gdn_planner_config),
+            "gdn": None
+            if decision is None
+            else (
+                decision.depth_count,
+                decision.chained_nodes,
+                decision.tree_has_children,
+            ),
+        }
+    )
+    return family, tuple(loads)
+
+
 def _normalized_chunk_size(
     *,
     valid_tokens: int,
@@ -554,10 +689,7 @@ def _best_improving_move(
             candidate_owners = tuple(candidate)
             if candidate_owners in seen:
                 continue
-            if (
-                len(candidate_owners) >= cp_size
-                and len(set(candidate_owners)) != cp_size
-            ):
+            if len(set(candidate_owners)) < min(len(candidate_owners), cp_size):
                 continue
             seen.add(candidate_owners)
             moves.append(candidate_owners)
@@ -585,6 +717,211 @@ def _build_chunk_ranges(
         TokenRange(start=start, end=min(start + chunk_size, valid_tokens))
         for start in range(0, valid_tokens, chunk_size)
     )
+
+
+def _balanced_subdivide_range(
+    *,
+    start: int,
+    end: int,
+    parts: int,
+) -> list[TokenRange]:
+    """Split ``[start, end)`` into ``parts`` contiguous ranges differing in size by at most 1."""
+    length = int(end) - int(start)
+    if length <= 0:
+        return []
+    count = max(1, min(int(parts), length))
+    base, extra = divmod(length, count)
+    ranges: list[TokenRange] = []
+    cursor = int(start)
+    for index in range(count):
+        size = base + (1 if index < extra else 0)
+        ranges.append(TokenRange(start=cursor, end=cursor + size))
+        cursor += size
+    return ranges
+
+
+def _merge_strictly_overlapping_intervals(
+    intervals: list[tuple[int, int]],
+) -> tuple[TokenRange, ...]:
+    if not intervals:
+        return tuple()
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+    for start, end in ordered[1:]:
+        if start < merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return tuple(TokenRange(start=lo, end=hi) for lo, hi in merged)
+
+
+def _independent_attention_spans(
+    row_spec: PackedRowAttentionSpec,
+) -> tuple[TokenRange, ...]:
+    """Return disjoint contiguous token spans with zero cross-span attention dependencies.
+
+    Produces identical spans whether ``row_spec.tree_row`` is populated or only
+    ``row_spec.slices`` are present.
+    """
+    valid_tokens = int(row_spec.valid_tokens)
+    if valid_tokens <= 0:
+        return tuple()
+    intervals: list[tuple[int, int]] = []
+    if row_spec.tree_row is not None:
+        bounds_by_family: dict[int, list[int]] = {}
+        for seg in row_spec.tree_row.segments:
+            fam = int(seg.family_index)
+            lo = int(seg.start)
+            hi = int(seg.end)
+            if hi <= lo:
+                continue
+            existing = bounds_by_family.get(fam)
+            if existing is None:
+                bounds_by_family[fam] = [lo, hi]
+            else:
+                if lo < existing[0]:
+                    existing[0] = lo
+                if hi > existing[1]:
+                    existing[1] = hi
+        intervals = [(lo, hi) for lo, hi in bounds_by_family.values()]
+    else:
+        for slice_ in row_spec.slices:
+            lo = min(int(slice_.q_range.start), int(slice_.k_range.start))
+            hi = max(int(slice_.q_range.end), int(slice_.k_range.end))
+            if hi > lo:
+                intervals.append((lo, hi))
+    spans = _merge_strictly_overlapping_intervals(intervals)
+    if (
+        not spans
+        or spans[0].start != 0
+        or spans[-1].end != valid_tokens
+        or any(spans[idx].end != spans[idx + 1].start for idx in range(len(spans) - 1))
+    ):
+        return (TokenRange(start=0, end=valid_tokens),)
+    return spans
+
+
+def _build_tree_aligned_chunk_ranges(
+    *,
+    row_spec: PackedRowAttentionSpec,
+    chunk_size: int,
+    cp_size: int,
+    config: ContextParallelConfig,
+) -> tuple[TokenRange, ...]:
+    """Build CP planning chunks aligned to independent prefix-tree boundaries.
+
+    Never cuts a chunk across two independent prefix trees and never splits a
+    sub-block independent tree (``length < max(block_size, cp_size)``) across CP
+    ranks, eliminating unnecessary remote KV stages, cross-rank BF16 LSE merges,
+    and cross-rank GDN layout exchanges on packed multi-datum batches.
+    """
+    valid_tokens = int(row_spec.valid_tokens)
+    if valid_tokens <= 0:
+        return tuple()
+
+    spans = _independent_attention_spans(row_spec)
+    if len(spans) <= 1:
+        chunk_ranges = _build_chunk_ranges(
+            valid_tokens=valid_tokens,
+            chunk_size=chunk_size,
+        )
+        if len(chunk_ranges) < cp_size and valid_tokens >= cp_size:
+            return tuple(
+                _balanced_subdivide_range(
+                    start=0,
+                    end=valid_tokens,
+                    parts=cp_size,
+                )
+            )
+        return chunk_ranges
+
+    sub_block_threshold = max(int(config.block_size), cp_size)
+    span_chunk_lists: list[list[TokenRange]] = []
+    for span in spans:
+        span_len = span.size()
+        if span_len <= chunk_size:
+            span_chunk_lists.append([span])
+        else:
+            span_chunk_lists.append(
+                [
+                    TokenRange(start=pos, end=min(pos + chunk_size, span.end))
+                    for pos in range(span.start, span.end, chunk_size)
+                ]
+            )
+
+    total_chunks = sum(len(chunks) for chunks in span_chunk_lists)
+    if total_chunks < cp_size:
+        splits = [len(chunks) for chunks in span_chunk_lists]
+        original_splits = list(splits)
+        while sum(splits) < cp_size:
+            best_idx = -1
+            best_key: tuple[float, int, int] | None = None
+            for idx, span in enumerate(spans):
+                span_len = span.size()
+                if span_len < sub_block_threshold or splits[idx] >= span_len:
+                    continue
+                key = (float(span_len) / float(splits[idx]), span_len, -idx)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            splits[best_idx] += 1
+        out_chunks: list[TokenRange] = []
+        for idx, span in enumerate(spans):
+            if splits[idx] > original_splits[idx]:
+                out_chunks.extend(
+                    _balanced_subdivide_range(
+                        start=span.start,
+                        end=span.end,
+                        parts=splits[idx],
+                    )
+                )
+            else:
+                out_chunks.extend(span_chunk_lists[idx])
+        return tuple(out_chunks)
+
+    chunk_budget_base = max(int(config.planner_chunk_budget_base), 0)
+    chunk_budget_per_cp_rank = max(int(config.planner_chunk_budget_per_cp_rank), 0)
+    chunk_budget = (
+        max(
+            int(cp_size),
+            chunk_budget_base + chunk_budget_per_cp_rank * max(int(cp_size), 1),
+        )
+        if (chunk_budget_base > 0 or chunk_budget_per_cp_rank > 0)
+        else 0
+    )
+    if chunk_budget > 0 and total_chunks > chunk_budget:
+        bin_target = min(
+            max(chunk_size, (valid_tokens + chunk_budget - 1) // chunk_budget),
+            max(1, (valid_tokens + max(cp_size, 1) - 1) // max(cp_size, 1)),
+        )
+        coalesced: list[TokenRange] = []
+        bin_start: int | None = None
+        bin_end = 0
+        for span, chunks in zip(spans, span_chunk_lists, strict=True):
+            if len(chunks) > 1:
+                if bin_start is not None:
+                    coalesced.append(TokenRange(start=bin_start, end=bin_end))
+                    bin_start = None
+                coalesced.extend(chunks)
+                continue
+            span_len = span.size()
+            if bin_start is None:
+                bin_start = span.start
+                bin_end = span.end
+            elif (bin_end - bin_start) + span_len <= bin_target:
+                bin_end = span.end
+            else:
+                coalesced.append(TokenRange(start=bin_start, end=bin_end))
+                bin_start = span.start
+                bin_end = span.end
+        if bin_start is not None:
+            coalesced.append(TokenRange(start=bin_start, end=bin_end))
+        return tuple(coalesced)
+
+    return tuple(chunk for chunks in span_chunk_lists for chunk in chunks)
 
 
 def _indexed_intersections(
@@ -640,15 +977,124 @@ def _causal_piece_pair_count_from_bounds(
     return int(partial + full)
 
 
-def _build_chunk_pair_program(
-    row_spec: PackedRowAttentionSpec,
+def _segment_chunk_intersections(
+    segments: tuple[Any, ...],
+    chunk_ranges: tuple[TokenRange, ...],
+) -> list[list[tuple[int, TokenRange]]]:
+    num_segs = len(segments)
+    num_chunks = len(chunk_ranges)
+    seg_chunks: list[list[tuple[int, TokenRange]]] = [[] for _ in range(num_segs)]
+    if num_segs == 0 or num_chunks == 0:
+        return seg_chunks
+    c_ptr = 0
+    for g, seg in enumerate(segments):
+        s_start = int(seg.start)
+        s_end = int(seg.end)
+        while c_ptr < num_chunks and int(chunk_ranges[c_ptr].end) <= s_start:
+            c_ptr += 1
+        c = c_ptr
+        while c < num_chunks and int(chunk_ranges[c].start) < s_end:
+            c_start = int(chunk_ranges[c].start)
+            c_end = int(chunk_ranges[c].end)
+            lo = s_start if s_start > c_start else c_start
+            hi = s_end if s_end < c_end else c_end
+            if hi > lo:
+                seg_chunks[g].append((c, TokenRange(start=lo, end=hi)))
+            if c_end <= s_end:
+                c += 1
+            else:
+                break
+    return seg_chunks
+
+
+def _tree_parent_indices(segments: tuple[Any, ...]) -> list[int]:
+    index_by_group: dict[int, int] = {}
+    parent_indices = [-1] * len(segments)
+    for idx, seg in enumerate(segments):
+        index_by_group[seg.group_id] = idx
+        if seg.ancestors:
+            parent_indices[idx] = index_by_group[seg.parent_id]
+    return parent_indices
+
+
+def _build_chunk_pair_program_from_tree(
+    tree_row: Any,
     *,
     chunk_ranges: tuple[TokenRange, ...],
 ) -> tuple[torch.Tensor, list[float]]:
     chunk_count = len(chunk_ranges)
     if chunk_count == 0:
         return torch.zeros((0, 0), dtype=torch.int64), []
-    chunk_size = int(chunk_ranges[0].size())
+    segments = tree_row.segments
+    num_segs = len(segments)
+    if num_segs == 0:
+        return torch.zeros((chunk_count, chunk_count), dtype=torch.int64), [
+            0.0
+        ] * chunk_count
+
+    seg_chunks = _segment_chunk_intersections(segments, chunk_ranges)
+    parent_indices = _tree_parent_indices(segments)
+    own_chunk_len = np.zeros((num_segs, chunk_count), dtype=np.int64)
+    for g, parts in enumerate(seg_chunks):
+        for c, piece in parts:
+            own_chunk_len[g, c] = piece.size()
+
+    strict_desc_len = np.zeros((num_segs, chunk_count), dtype=np.int64)
+    for g in range(num_segs - 1, -1, -1):
+        p = parent_indices[g]
+        if p >= 0:
+            strict_desc_len[p] += own_chunk_len[g] + strict_desc_len[g]
+
+    if int(tree_row.valid_tokens) < (1 << 26):
+        pair_np = np.rint(
+            strict_desc_len.T.astype(np.float64) @ own_chunk_len.astype(np.float64)
+        ).astype(np.int64)
+    else:
+        pair_np = strict_desc_len.T @ own_chunk_len
+
+    for parts in seg_chunks:
+        part_count = len(parts)
+        if part_count == 0:
+            continue
+        if part_count == 1:
+            c0, piece0 = parts[0]
+            length0 = piece0.size()
+            pair_np[c0, c0] += length0 * (length0 + 1) // 2
+            continue
+        cs = [c for c, _ in parts]
+        ls = [piece.size() for _, piece in parts]
+        if part_count <= 16:
+            for i in range(part_count):
+                c_q = cs[i]
+                q_len_c = ls[i]
+                pair_np[c_q, c_q] += q_len_c * (q_len_c + 1) // 2
+                for j in range(i):
+                    pair_np[c_q, cs[j]] += q_len_c * ls[j]
+        else:
+            cs_arr = np.asarray(cs, dtype=np.int64)
+            ls_arr = np.asarray(ls, dtype=np.int64)
+            pair_np[cs_arr, cs_arr] += ls_arr * (ls_arr + 1) // 2
+            pair_np[np.ix_(cs_arr, cs_arr)] += np.tril(np.outer(ls_arr, ls_arr), k=-1)
+
+    q_weights = pair_np.sum(axis=1, dtype=np.int64).astype(np.float64).tolist()
+    return torch.from_numpy(pair_np), q_weights
+
+
+def _build_chunk_pair_program(
+    row_spec: PackedRowAttentionSpec,
+    *,
+    chunk_ranges: tuple[TokenRange, ...],
+) -> tuple[torch.Tensor, list[float]]:
+    if row_spec.tree_row is not None:
+        return _build_chunk_pair_program_from_tree(
+            row_spec.tree_row,
+            chunk_ranges=chunk_ranges,
+        )
+    chunk_count = len(chunk_ranges)
+    if chunk_count == 0:
+        return torch.zeros((0, 0), dtype=torch.int64), []
+    chunk_starts = tuple(int(range_.start) for range_ in chunk_ranges)
+    chunk_ends = tuple(int(range_.end) for range_ in chunk_ranges)
     pair_rows = [[0 for _ in range(chunk_count)] for _ in range(chunk_count)]
     q_weights = [0.0 for _ in range(chunk_count)]
 
@@ -660,88 +1106,52 @@ def _build_chunk_pair_program(
         if q_end <= q_start or k_end <= k_start:
             continue
 
-        q_first = q_start // chunk_size
-        q_last = (q_end - 1) // chunk_size
-        k_first = k_start // chunk_size
-        k_last = (k_end - 1) // chunk_size
-
-        k_piece_lengths: list[int] = []
-        k_piece_prefix_lengths: list[int] = []
-        running_k_len = 0
-        for k_chunk_index in range(k_first, k_last + 1):
-            k_piece_start = (
-                k_start if k_chunk_index == k_first else k_chunk_index * chunk_size
-            )
-            k_piece_end = (
-                k_end if k_chunk_index == k_last else (k_chunk_index + 1) * chunk_size
-            )
-            k_piece_len = k_piece_end - k_piece_start
-            if k_piece_len <= 0:
-                continue
-            running_k_len += k_piece_len
-            k_piece_lengths.append(k_piece_len)
-            k_piece_prefix_lengths.append(running_k_len)
-        if not k_piece_lengths:
+        k_parts = _indexed_intersections(
+            slice_.k_range,
+            chunk_ranges,
+            candidate_starts=chunk_starts,
+            candidate_ends=chunk_ends,
+        )
+        if not k_parts:
+            continue
+        q_parts = _indexed_intersections(
+            slice_.q_range,
+            chunk_ranges,
+            candidate_starts=chunk_starts,
+            candidate_ends=chunk_ends,
+        )
+        if not q_parts:
             continue
 
         if slice_.mask_kind is AttnMaskKind.FULL:
-            total_k_len = running_k_len
-            for q_chunk_index in range(q_first, q_last + 1):
-                q_piece_start = (
-                    q_start if q_chunk_index == q_first else q_chunk_index * chunk_size
-                )
-                q_piece_end = (
-                    q_end
-                    if q_chunk_index == q_last
-                    else (q_chunk_index + 1) * chunk_size
-                )
-                q_piece_len = q_piece_end - q_piece_start
-                if q_piece_len <= 0:
-                    continue
+            total_k_len = sum(k_piece.size() for _, k_piece in k_parts)
+            for q_chunk_index, q_piece in q_parts:
+                q_piece_len = q_piece.size()
                 row = pair_rows[q_chunk_index]
-                for k_offset, k_piece_len in enumerate(k_piece_lengths):
-                    row[k_first + k_offset] += q_piece_len * k_piece_len
+                for k_chunk_index, k_piece in k_parts:
+                    row[k_chunk_index] += q_piece_len * k_piece.size()
                 q_weights[q_chunk_index] += float(q_piece_len * total_k_len)
             continue
 
-        for q_chunk_index in range(q_first, q_last + 1):
-            q_piece_start = (
-                q_start if q_chunk_index == q_first else q_chunk_index * chunk_size
-            )
-            q_piece_end = (
-                q_end if q_chunk_index == q_last else (q_chunk_index + 1) * chunk_size
-            )
-            q_piece_len = q_piece_end - q_piece_start
-            if q_piece_len <= 0:
-                continue
-
+        for q_chunk_index, q_piece in q_parts:
+            q_piece_len = q_piece.size()
             row = pair_rows[q_chunk_index]
             q_total = 0
-
-            full_k_last = min(k_last, q_chunk_index - 1)
-            if full_k_last >= k_first:
-                full_k_limit = full_k_last - k_first
-                for k_offset in range(full_k_limit + 1):
-                    row[k_first + k_offset] += q_piece_len * k_piece_lengths[k_offset]
-                q_total += q_piece_len * k_piece_prefix_lengths[full_k_limit]
-
-            if k_first <= q_chunk_index <= k_last:
-                k_piece_start = q_chunk_index * chunk_size
-                if q_chunk_index == k_first:
-                    k_piece_start = max(k_piece_start, k_start)
-                k_piece_end = (q_chunk_index + 1) * chunk_size
-                if q_chunk_index == k_last:
-                    k_piece_end = min(k_piece_end, k_end)
-                pair_count = _causal_piece_pair_count_from_bounds(
-                    q_start=q_piece_start,
-                    q_end=q_piece_end,
-                    k_start=k_piece_start,
-                    k_end=k_piece_end,
-                )
+            for k_chunk_index, k_piece in k_parts:
+                if k_piece.start >= q_piece.end:
+                    break
+                if k_piece.end <= q_piece.start:
+                    pair_count = q_piece_len * k_piece.size()
+                else:
+                    pair_count = _causal_piece_pair_count_from_bounds(
+                        q_start=int(q_piece.start),
+                        q_end=int(q_piece.end),
+                        k_start=int(k_piece.start),
+                        k_end=int(k_piece.end),
+                    )
                 if pair_count > 0:
-                    row[q_chunk_index] += pair_count
+                    row[k_chunk_index] += pair_count
                     q_total += pair_count
-
             if q_total > 0:
                 q_weights[q_chunk_index] += float(q_total)
     return torch.tensor(pair_rows, dtype=torch.int64), q_weights
@@ -861,6 +1271,8 @@ def _contiguous_chunk_assignment(
         return tuple()
     if cp_size <= 1:
         return tuple(0 for _ in range(chunk_count))
+    if chunk_count <= cp_size:
+        return tuple(range(chunk_count))
     prefix = [0.0]
     for weight in q_weights:
         prefix.append(prefix[-1] + weight)
@@ -1572,7 +1984,275 @@ def _search_generic_chunk_assignment(
             best = (current_owners, wave_assignment, current_eval)
     if best is None:
         raise RuntimeError("Failed to evaluate any CP planner wave assignment.")
+
+    allow_folded = cp_size >= 2 and (
+        config.workload_profile is None
+        or int(config.workload_profile.max_ownership_ranges_per_rank) >= 2
+    )
+    if allow_folded:
+        chunk_lengths = [int(length) for length in program.chunk_lengths.tolist()]
+        folded_init = _folded_causal_ramp_assignment(
+            contiguous_owners=best[0],
+            chunk_lengths=chunk_lengths,
+            pair_positive=program.pair_positive,
+            q_weights=q_weights,
+            cp_size=cp_size,
+            min_slab_tokens=max(int(config.planner_remote_stage_token_floor), 0),
+        )
+        if folded_init:
+            candidate_waves = [
+                _wave_assignment(chunk_count=len(chunk_ranges), wave_count=1)
+            ]
+            if best[1] != candidate_waves[0]:
+                candidate_waves.append(best[1])
+            best_folded: (
+                tuple[tuple[int, ...], tuple[int, ...], dict[str, Any]] | None
+            ) = None
+            for wave_assignment in candidate_waves:
+                folded_owners = folded_init
+                folded_eval = _evaluate_candidate(
+                    owners=folded_owners,
+                    wave_assignment=wave_assignment,
+                )
+                rank_scores = cast(tuple[float, ...], folded_eval["rank_scores"])
+                max_rank_score = max(rank_scores, default=0.0)
+                min_rank_score = min(rank_scores, default=0.0)
+                if (
+                    max_rank_score > 0.0
+                    and (max_rank_score - min_rank_score) / max_rank_score
+                    > _FOLDED_REFINEMENT_SPREAD_THRESHOLD
+                ):
+                    initial_max_tokens = _max_rank_tokens(
+                        folded_owners,
+                        chunk_lengths=chunk_lengths,
+                        cp_size=cp_size,
+                    )
+                    for _ in range(_FOLDED_REFINEMENT_MAX_STEPS):
+                        move = _best_improving_move(
+                            current_owners=folded_owners,
+                            current_eval=folded_eval,
+                            wave_assignment=wave_assignment,
+                            cp_size=cp_size,
+                            q_weights=chunk_weights,
+                            candidate_limit=min(
+                                int(config.planner_candidate_chunk_limit),
+                                _FOLDED_REFINEMENT_CANDIDATE_LIMIT,
+                            ),
+                            evaluate_candidates=_evaluate_candidates,
+                        )
+                        if move is None:
+                            break
+                        move_max_tokens = _max_rank_tokens(
+                            move[0],
+                            chunk_lengths=chunk_lengths,
+                            cp_size=cp_size,
+                        )
+                        if move_max_tokens > initial_max_tokens:
+                            break
+                        if (
+                            max(
+                                _ownership_range_counts(move[0], cp_size=cp_size),
+                                default=0,
+                            )
+                            > 2
+                        ):
+                            break
+                        folded_owners, folded_eval = move
+                if best_folded is None or float(folded_eval["score"]) + 1e-9 < float(
+                    best_folded[2]["score"]
+                ):
+                    best_folded = (folded_owners, wave_assignment, folded_eval)
+            if best_folded is not None and _should_prefer_folded_plan(
+                contiguous_owners=best[0],
+                contiguous_eval=best[2],
+                folded_owners=best_folded[0],
+                folded_eval=best_folded[2],
+                chunk_lengths=chunk_lengths,
+                cp_size=cp_size,
+            ):
+                best = best_folded
     return best
+
+
+def _max_rank_tokens(
+    owners: tuple[int, ...],
+    *,
+    chunk_lengths: list[int],
+    cp_size: int,
+) -> int:
+    if cp_size <= 0:
+        return 0
+    totals = [0 for _ in range(cp_size)]
+    for length, owner in zip(chunk_lengths, owners, strict=True):
+        totals[int(owner)] += int(length)
+    return max(totals, default=0)
+
+
+def _should_prefer_folded_plan(
+    *,
+    contiguous_owners: tuple[int, ...],
+    contiguous_eval: dict[str, Any],
+    folded_owners: tuple[int, ...],
+    folded_eval: dict[str, Any],
+    chunk_lengths: list[int],
+    cp_size: int,
+) -> bool:
+    contiguous_max = _max_rank_tokens(
+        contiguous_owners,
+        chunk_lengths=chunk_lengths,
+        cp_size=cp_size,
+    )
+    folded_max = _max_rank_tokens(
+        folded_owners,
+        chunk_lengths=chunk_lengths,
+        cp_size=cp_size,
+    )
+    contiguous_score = float(contiguous_eval["score"])
+    folded_score = float(folded_eval["score"])
+    if contiguous_max <= 0 or contiguous_score <= 0.0:
+        return False
+    token_reduction = (contiguous_max - folded_max) / float(contiguous_max)
+    if (
+        token_reduction >= _FOLDED_FASTER_TOKEN_REDUCTION_MIN
+        and folded_score + 1e-9 < contiguous_score
+    ):
+        return True
+    return (
+        token_reduction >= _FOLDED_PARITY_TOKEN_REDUCTION_MIN
+        and folded_score <= contiguous_score * _FOLDED_PARITY_SCORE_TOLERANCE
+    )
+
+
+def _folded_causal_ramp_assignment(
+    *,
+    contiguous_owners: tuple[int, ...],
+    chunk_lengths: list[int],
+    pair_positive: np.ndarray,
+    q_weights: list[float],
+    cp_size: int,
+    min_slab_tokens: int,
+) -> tuple[int, ...]:
+    """Fold multi-rank causal ramps in a contiguous assignment via 2-slab zigzag.
+
+    Inside a single causal chain (or a shared-prefix root followed by its first
+    leaf), each chunk attends the previous chunk and the mean attended key count
+    per query token increases monotonically. A contiguous split balances causal
+    compute only by assigning several times more tokens to the earliest rank.
+    Folding each multi-rank causal ramp across its owning ranks balances both
+    token count (saved activations / recompute HBM) and causal attention work
+    while keeping every rank at most two contiguous ranges and avoiding
+    cross-sequence / cross-branch pairing.
+    """
+    chunk_count = len(chunk_lengths)
+    if cp_size < 2 or chunk_count < 4 or len(contiguous_owners) != chunk_count:
+        return tuple()
+
+    densities = [
+        (float(q_weights[index]) / float(chunk_lengths[index]))
+        if chunk_lengths[index] > 0
+        else 0.0
+        for index in range(chunk_count)
+    ]
+    ramps: list[tuple[int, int]] = []
+    ramp_start = 0
+    for index in range(1, chunk_count):
+        continues = (
+            bool(pair_positive[index, index - 1] > 0.0)
+            and bool(pair_positive[index, ramp_start] > 0.0)
+            and densities[index] >= densities[index - 1] - 1e-9
+        )
+        if not continues:
+            ramps.append((ramp_start, index))
+            ramp_start = index
+    ramps.append((ramp_start, chunk_count))
+
+    # Extract each rank's contiguous chunk span from the contiguous assignment.
+    rank_spans: list[tuple[int, int] | None] = [None for _ in range(cp_size)]
+    cursor = 0
+    while cursor < chunk_count:
+        rank = int(contiguous_owners[cursor])
+        start = cursor
+        while cursor < chunk_count and int(contiguous_owners[cursor]) == rank:
+            cursor += 1
+        if rank_spans[rank] is not None:
+            return tuple()
+        rank_spans[rank] = (start, cursor)
+
+    ordered_ranks = sorted(
+        (
+            (span[0], span[1], rank)
+            for rank, span in enumerate(rank_spans)
+            if span is not None
+        ),
+        key=lambda item: item[0],
+    )
+    new_owners = list(contiguous_owners)
+    used_ranks: set[int] = set()
+    changed = False
+
+    for ramp_start, ramp_end in ramps:
+        if ramp_end - ramp_start < 4:
+            continue
+        matching: list[tuple[int, int, int, int]] = []
+        for pos_index, (span_start, span_end, rank) in enumerate(ordered_ranks):
+            if rank in used_ranks:
+                continue
+            ov_start = max(ramp_start, span_start)
+            ov_end = min(ramp_end, span_end)
+            # Require the rank to live almost entirely inside this ramp (at most
+            # one boundary chunk straddling into a neighbouring sequence/branch)
+            # so folding never overloads a rank that also owns external work.
+            if ov_end - ov_start >= 2 and (ov_end - ov_start) >= (
+                span_end - span_start - 1
+            ):
+                matching.append((pos_index, rank, ov_start, ov_end))
+        if len(matching) < 2:
+            continue
+
+        runs: list[list[tuple[int, int, int, int]]] = []
+        current_run = [matching[0]]
+        for item in matching[1:]:
+            prev = current_run[-1]
+            if item[0] == prev[0] + 1 and item[2] == prev[3]:
+                current_run.append(item)
+            else:
+                runs.append(current_run)
+                current_run = [item]
+        runs.append(current_run)
+
+        for run in runs:
+            span_ranks = len(run)
+            if span_ranks < 2:
+                continue
+            fold_start = run[0][2]
+            fold_end = run[-1][3]
+            if fold_end - fold_start < 2 * span_ranks:
+                continue
+            span_tokens = sum(chunk_lengths[fold_start:fold_end])
+            if min_slab_tokens > 0 and span_tokens < 2 * span_ranks * min_slab_tokens:
+                continue
+            sub_owners = _folded_chunk_assignment(
+                weights=[
+                    float(length) for length in chunk_lengths[fold_start:fold_end]
+                ],
+                cp_size=span_ranks,
+            )
+            if not sub_owners:
+                continue
+            run_ranks = tuple(item[1] for item in run)
+            for offset, local_rank in enumerate(sub_owners):
+                new_owners[fold_start + offset] = run_ranks[int(local_rank)]
+            used_ranks.update(run_ranks)
+            changed = True
+
+    if not changed:
+        return tuple()
+    candidate = tuple(new_owners)
+    if len(set(candidate)) != cp_size:
+        return tuple()
+    if max(_ownership_range_counts(candidate, cp_size=cp_size), default=0) > 2:
+        return tuple()
+    return candidate
 
 
 def _folded_chunk_assignment(
@@ -2137,6 +2817,500 @@ def _build_stage_from_pieces(
     )
 
 
+def _stage_token_indices_from_ranges(
+    ranges: tuple[TokenRange, ...],
+    *,
+    padded_len: int,
+) -> torch.Tensor:
+    indices = torch.full((padded_len,), -1, dtype=torch.int64)
+    offset = 0
+    for range_ in ranges:
+        size = int(range_.size())
+        if size <= 0:
+            continue
+        indices[offset : offset + size] = torch.arange(
+            int(range_.start), int(range_.end), dtype=torch.int64
+        )
+        offset += size
+    return indices
+
+
+def _materialize_stage_slices_from_tree(
+    *,
+    tree_row: Any,
+    seg_chunks: list[list[tuple[int, TokenRange]]],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    target_rank: int,
+    is_local_stage: bool,
+    wave_index: int | None,
+    global_q_ranges: tuple[TokenRange, ...],
+    global_k_ranges: tuple[TokenRange, ...],
+) -> tuple[AttnSlice, ...]:
+    segments = tree_row.segments
+    idx_by_group = {seg.group_id: idx for idx, seg in enumerate(segments)}
+    pieces: list[StagePiece] = []
+    target_wave = -1 if is_local_stage else int(cast(int, wave_index))
+    for g, seg in enumerate(segments):
+        q_parts = [
+            (c, piece)
+            for c, piece in seg_chunks[g]
+            if int(owners[c]) == int(target_rank)
+        ]
+        if not q_parts:
+            continue
+        for anc_gid in seg.ancestors:
+            anc_idx = idx_by_group[anc_gid]
+            for k_c, k_piece in seg_chunks[anc_idx]:
+                k_owner = int(owners[k_c])
+                if is_local_stage:
+                    if k_owner != int(target_rank):
+                        continue
+                elif (
+                    k_owner == int(target_rank)
+                    or int(wave_assignment[k_c]) != target_wave
+                ):
+                    continue
+                for _q_c, q_piece in q_parts:
+                    pieces.append(
+                        (q_piece, k_piece, AttnMaskKind.FULL, seg.family_index)
+                    )
+        for k_c, k_piece in seg_chunks[g]:
+            k_owner = int(owners[k_c])
+            if is_local_stage:
+                if k_owner != int(target_rank):
+                    continue
+            elif (
+                k_owner == int(target_rank) or int(wave_assignment[k_c]) != target_wave
+            ):
+                continue
+            for _q_c, q_piece in q_parts:
+                piece_mask_kind = _resolve_stage_mask_kind(
+                    mask_kind=AttnMaskKind.CAUSAL,
+                    q_piece=q_piece,
+                    k_piece=k_piece,
+                )
+                if piece_mask_kind is not None:
+                    pieces.append((q_piece, k_piece, piece_mask_kind, seg.family_index))
+    q_remap_cache: dict[tuple[int, int], TokenRange] = {}
+    k_remap_cache: dict[tuple[int, int], TokenRange] = {}
+    localized_slices: list[AttnSlice] = []
+    last_slice_key: StageSliceKey | None = None
+    for q_piece, k_piece, piece_mask_kind, family_index in sorted(
+        pieces,
+        key=lambda piece: (
+            int(piece[0].start),
+            int(piece[0].end),
+            int(piece[1].start),
+            int(piece[1].end),
+            piece[2].value,
+            -1 if piece[3] is None else int(piece[3]),
+        ),
+    ):
+        q_key = _range_key(q_piece)
+        k_key = _range_key(k_piece)
+        localized_q = q_remap_cache.get(q_key)
+        if localized_q is None:
+            localized_q = _remap_subrange(q_piece, global_q_ranges)
+            q_remap_cache[q_key] = localized_q
+        localized_k = k_remap_cache.get(k_key)
+        if localized_k is None:
+            localized_k = _remap_subrange(k_piece, global_k_ranges)
+            k_remap_cache[k_key] = localized_k
+        slice_key = (
+            0,
+            int(localized_q.start),
+            int(localized_q.end),
+            int(localized_k.start),
+            int(localized_k.end),
+            piece_mask_kind.value,
+            -1 if family_index is None else int(family_index),
+        )
+        if slice_key != last_slice_key:
+            localized_slices.append(
+                AttnSlice(
+                    q_range=localized_q,
+                    k_range=localized_k,
+                    mask_kind=piece_mask_kind,
+                    row_index=0,
+                    family_index=family_index,
+                )
+            )
+            last_slice_key = slice_key
+    return tuple(localized_slices)
+
+
+def _build_stage_from_ranges_lazy(
+    *,
+    stage_index: int,
+    source_rank: int,
+    source_ranks: tuple[int, ...],
+    is_local_stage: bool,
+    wave_index: int | None,
+    global_q_ranges: tuple[TokenRange, ...],
+    global_k_ranges: tuple[TokenRange, ...],
+    host_local_ranges: tuple[TokenRange, ...],
+    local_k_ranges: tuple[TokenRange, ...],
+    kv_fetch_plan: KvFetchPlan | None,
+    dkv_reduce_plan: DkvReducePlan | None,
+    remote_buffer_range: TokenRange | None,
+    block_size: int,
+    has_slices: bool,
+    mask_kinds: tuple[str, ...],
+    tree_row: Any,
+    seg_chunks: list[list[tuple[int, TokenRange]]],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    target_rank: int,
+) -> StagePlan:
+    logical_q_len = _ranges_size(global_q_ranges)
+    logical_k_len = _ranges_size(global_k_ranges)
+    q_len = (
+        0
+        if logical_q_len <= 0
+        else ((logical_q_len + int(block_size) - 1) // int(block_size))
+        * int(block_size)
+    )
+    k_len = (
+        0
+        if logical_k_len <= 0
+        else ((logical_k_len + int(block_size) - 1) // int(block_size))
+        * int(block_size)
+    )
+    owner_local_q_ranges: tuple[TokenRange, ...] = (
+        tuple(_remap_subrange(range_, host_local_ranges) for range_ in global_q_ranges)
+        if global_q_ranges
+        else tuple()
+    )
+    mask_metadata: ExactMaskMetadata | None = None
+    if has_slices:
+        q_token_indices = _stage_token_indices_from_ranges(
+            global_q_ranges,
+            padded_len=q_len,
+        )
+        k_token_indices = _stage_token_indices_from_ranges(
+            global_k_ranges,
+            padded_len=k_len,
+        )
+        mask_metadata = ExactMaskMetadata(
+            q_token_indices=q_token_indices,
+            k_token_indices=k_token_indices,
+            cache_key=_exact_mask_metadata_cache_key(
+                q_token_indices=q_token_indices,
+                k_token_indices=k_token_indices,
+            ),
+        )
+        stage_slices: tuple[AttnSlice, ...] | LazyAttnSlices = LazyAttnSlices(
+            lambda: _materialize_stage_slices_from_tree(
+                tree_row=tree_row,
+                seg_chunks=seg_chunks,
+                owners=owners,
+                wave_assignment=wave_assignment,
+                target_rank=target_rank,
+                is_local_stage=is_local_stage,
+                wave_index=wave_index,
+                global_q_ranges=global_q_ranges,
+                global_k_ranges=global_k_ranges,
+            ),
+            non_empty=True,
+            mask_kinds=mask_kinds,
+            row_index=0,
+            min_q_start=0,
+            max_q_end=logical_q_len,
+            min_k_start=0,
+            max_k_end=logical_k_len,
+        )
+    else:
+        stage_slices = tuple()
+    return StagePlan(
+        stage_index=stage_index,
+        source_rank=source_rank,
+        source_ranks=source_ranks,
+        is_local_stage=is_local_stage,
+        wave_index=wave_index,
+        slices=stage_slices,
+        global_q_ranges=global_q_ranges,
+        global_k_ranges=global_k_ranges,
+        owner_local_q_ranges=owner_local_q_ranges,
+        owner_local_k_ranges=local_k_ranges,
+        mask_metadata=mask_metadata,
+        remote_buffer_range=remote_buffer_range,
+        q_len=q_len,
+        k_len=k_len,
+        kv_fetch_plan=kv_fetch_plan,
+        dkv_reduce_plan=dkv_reduce_plan,
+    )
+
+
+def _build_rank_runtime_plan_from_tree(
+    *,
+    tree_row: Any,
+    chunk_ranges: tuple[TokenRange, ...],
+    owners: tuple[int, ...],
+    wave_assignment: tuple[int, ...],
+    token_layout_index: TokenLayoutIndex,
+    cp_size: int,
+    original_seq_len: int,
+    target_rank: int,
+    block_size: int,
+) -> RankRuntimePlan:
+    host_local_ranges = _chunk_ranges_for_owner(
+        chunk_ranges=chunk_ranges,
+        owners=owners,
+        owner_rank=target_rank,
+    )
+    local_row_ranges = (
+        tuple(host_local_ranges)
+        if host_local_ranges
+        else cast(tuple[TokenRange | None, ...], (None,))
+    )
+    local_token_count = _ranges_size(host_local_ranges)
+    wave_count = max(wave_assignment, default=0) + 1 if wave_assignment else 0
+    segments = tree_row.segments
+    num_segs = len(segments)
+    num_chunks = len(chunk_ranges)
+    seg_chunks = _segment_chunk_intersections(segments, chunk_ranges)
+
+    recv_request_ranges: list[list[list[TokenRange]]] = [
+        [[] for _ in range(cp_size)] for _ in range(wave_count)
+    ]
+    send_request_ranges: list[list[list[TokenRange]]] = [
+        [[] for _ in range(cp_size)] for _ in range(wave_count)
+    ]
+    remote_q_ranges_raw: list[list[TokenRange]] = [[] for _ in range(wave_count)]
+    local_has_full = False
+
+    if num_segs > 0 and num_chunks > 0:
+        parent_indices = _tree_parent_indices(segments)
+        seg_has_rank = np.zeros((num_segs, cp_size), dtype=bool)
+        max_chunk_on_rank = np.full((num_segs, cp_size), -1, dtype=np.int64)
+        seg_count_on_target = [0] * num_segs
+        own_remote_wave = np.zeros((num_segs, wave_count), dtype=bool)
+        min_remote_chunk_in_wave = np.full(
+            (num_segs, wave_count), num_chunks, dtype=np.int64
+        )
+        for g, parts in enumerate(seg_chunks):
+            for c, _piece in parts:
+                r = int(owners[c])
+                seg_has_rank[g, r] = True
+                if c > max_chunk_on_rank[g, r]:
+                    max_chunk_on_rank[g, r] = c
+                if r == target_rank:
+                    seg_count_on_target[g] += 1
+                else:
+                    w = int(wave_assignment[c])
+                    own_remote_wave[g, w] = True
+                    if c < min_remote_chunk_in_wave[g, w]:
+                        min_remote_chunk_in_wave[g, w] = c
+
+        has_strict_desc_on_rank = np.zeros((num_segs, cp_size), dtype=bool)
+        for g in range(num_segs - 1, -1, -1):
+            p = parent_indices[g]
+            if p >= 0:
+                has_strict_desc_on_rank[p] |= (
+                    seg_has_rank[g] | has_strict_desc_on_rank[g]
+                )
+
+        has_strict_anc_remote_wave = np.zeros((num_segs, wave_count), dtype=bool)
+        has_strict_anc_on_target = [False] * num_segs
+        for g in range(num_segs):
+            p = parent_indices[g]
+            if p >= 0:
+                has_strict_anc_remote_wave[g] = (
+                    has_strict_anc_remote_wave[p] | own_remote_wave[p]
+                )
+                has_strict_anc_on_target[g] = has_strict_anc_on_target[p] or (
+                    seg_count_on_target[p] > 0
+                )
+            if not local_has_full and (
+                (seg_count_on_target[g] > 0 and has_strict_anc_on_target[g])
+                or seg_count_on_target[g] >= 2
+            ):
+                local_has_full = True
+
+        for g, parts in enumerate(seg_chunks):
+            desc_row = has_strict_desc_on_rank[g]
+            max_row = max_chunk_on_rank[g]
+            anc_wave_row = has_strict_anc_remote_wave[g]
+            min_wave_row = min_remote_chunk_in_wave[g]
+            desc_target = bool(desc_row[target_rank])
+            max_target = int(max_row[target_rank])
+            for c, piece in parts:
+                owner = int(owners[c])
+                w = int(wave_assignment[c])
+                if owner == target_rank:
+                    for w_rem in range(wave_count):
+                        if bool(anc_wave_row[w_rem]) or c > int(min_wave_row[w_rem]):
+                            remote_q_ranges_raw[w_rem].append(piece)
+                    for peer in range(cp_size):
+                        if peer == target_rank:
+                            continue
+                        if bool(desc_row[peer]) or c < int(max_row[peer]):
+                            send_request_ranges[w][peer].append(piece)
+                else:
+                    if desc_target or c < max_target:
+                        recv_request_ranges[w][owner].append(piece)
+
+    stage_plans: list[StagePlan] = []
+    local_has_slices = bool(host_local_ranges) and num_segs > 0
+    local_global_q_ranges = host_local_ranges if local_has_slices else tuple()
+    local_global_k_ranges = host_local_ranges if local_has_slices else tuple()
+    local_mask_kinds = (
+        tuple()
+        if not local_has_slices
+        else (
+            (AttnMaskKind.CAUSAL.value, AttnMaskKind.FULL.value)
+            if local_has_full
+            else (AttnMaskKind.CAUSAL.value,)
+        )
+    )
+    local_stage = _build_stage_from_ranges_lazy(
+        stage_index=0,
+        source_rank=target_rank,
+        source_ranks=(target_rank,),
+        is_local_stage=True,
+        wave_index=None,
+        global_q_ranges=local_global_q_ranges,
+        global_k_ranges=local_global_k_ranges,
+        host_local_ranges=host_local_ranges,
+        local_k_ranges=tuple(
+            _remap_subrange(range_, host_local_ranges)
+            for range_ in local_global_k_ranges
+        ),
+        kv_fetch_plan=None,
+        dkv_reduce_plan=None,
+        remote_buffer_range=None,
+        block_size=block_size,
+        has_slices=local_has_slices,
+        mask_kinds=local_mask_kinds,
+        tree_row=tree_row,
+        seg_chunks=seg_chunks,
+        owners=owners,
+        wave_assignment=wave_assignment,
+        target_rank=target_rank,
+    )
+    stage_plans.append(local_stage)
+
+    remote_cursor = 0
+    aggregate_send_ranges_by_peer: list[list[TokenRange]] = [[] for _ in range(cp_size)]
+    aggregate_recv_splits = [0 for _ in range(cp_size)]
+    backward_stage_indices: list[int] = []
+
+    for wave_index in range(wave_count):
+        request_ranges_by_source = tuple(
+            (
+                _merge_ranges(recv_request_ranges[wave_index][source_rank])
+                if source_rank != target_rank
+                else tuple()
+            )
+            for source_rank in range(cp_size)
+        )
+        send_global_ranges_by_peer = tuple(
+            (
+                _merge_ranges(send_request_ranges[wave_index][peer_rank])
+                if peer_rank != target_rank
+                else tuple()
+            )
+            for peer_rank in range(cp_size)
+        )
+        send_ranges_by_peer = tuple(
+            (
+                tuple(
+                    _remap_subrange(range_, host_local_ranges) for range_ in peer_ranges
+                )
+                if peer_rank != target_rank
+                else tuple()
+            )
+            for peer_rank, peer_ranges in enumerate(send_global_ranges_by_peer)
+        )
+        recv_splits = tuple(
+            (
+                _ranges_size(request_ranges_by_source[source_rank])
+                if source_rank != target_rank
+                else 0
+            )
+            for source_rank in range(cp_size)
+        )
+        send_splits = tuple(
+            _ranges_size(peer_ranges) for peer_ranges in send_ranges_by_peer
+        )
+        for peer_rank, peer_ranges in enumerate(send_ranges_by_peer):
+            if peer_rank == target_rank:
+                continue
+            aggregate_send_ranges_by_peer[peer_rank].extend(peer_ranges)
+            aggregate_recv_splits[peer_rank] += int(recv_splits[peer_rank])
+        global_q_ranges = _merge_ranges(remote_q_ranges_raw[wave_index])
+        global_k_ranges = _flatten_ranges_by_peer(request_ranges_by_source)
+        local_k_ranges = _stage_local_buffer_ranges(global_k_ranges)
+        stage_k_len = _ranges_size(global_k_ranges)
+        remote_buffer_range = None
+        if stage_k_len > 0:
+            remote_buffer_range = TokenRange(
+                start=remote_cursor,
+                end=remote_cursor + stage_k_len,
+            )
+            remote_cursor += stage_k_len
+        source_ranks = tuple(
+            source_rank
+            for source_rank in range(cp_size)
+            if source_rank != target_rank and recv_splits[source_rank] > 0
+        )
+        remote_has_slices = bool(global_q_ranges) and bool(global_k_ranges)
+        stage_plan = _build_stage_from_ranges_lazy(
+            stage_index=wave_index + 1,
+            source_rank=-1 if len(source_ranks) != 1 else source_ranks[0],
+            source_ranks=source_ranks,
+            is_local_stage=False,
+            wave_index=wave_index,
+            global_q_ranges=global_q_ranges,
+            global_k_ranges=global_k_ranges,
+            host_local_ranges=host_local_ranges,
+            local_k_ranges=local_k_ranges,
+            kv_fetch_plan=KvFetchPlan(
+                send_splits=send_splits,
+                recv_splits=recv_splits,
+                send_ranges_by_peer=send_ranges_by_peer,
+            ),
+            dkv_reduce_plan=DkvReducePlan(
+                send_splits=recv_splits,
+                recv_splits=send_splits,
+                recv_ranges_by_peer=send_ranges_by_peer,
+            ),
+            remote_buffer_range=remote_buffer_range,
+            block_size=block_size,
+            has_slices=remote_has_slices,
+            mask_kinds=(AttnMaskKind.FULL.value,) if remote_has_slices else tuple(),
+            tree_row=tree_row,
+            seg_chunks=seg_chunks,
+            owners=owners,
+            wave_assignment=wave_assignment,
+            target_rank=target_rank,
+        )
+        stage_plans.append(stage_plan)
+        backward_stage_indices.append(int(stage_plan.stage_index))
+
+    aggregate_send_ranges = tuple(
+        tuple(peer_ranges) for peer_ranges in aggregate_send_ranges_by_peer
+    )
+    aggregate_send_splits = tuple(
+        _ranges_size(peer_ranges) for peer_ranges in aggregate_send_ranges
+    )
+    return RankRuntimePlan(
+        rank=target_rank,
+        original_seq_len=original_seq_len,
+        token_layout_index=token_layout_index,
+        local_valid_lengths=(local_token_count,),
+        local_row_ranges=local_row_ranges,
+        stage_plans=tuple(stage_plans),
+        backward_stage_indices=tuple(backward_stage_indices + [0]),
+        remote_dkv_reduce_plan=DkvReducePlan(
+            send_splits=tuple(aggregate_recv_splits),
+            recv_splits=aggregate_send_splits,
+            recv_ranges_by_peer=aggregate_send_ranges,
+        ),
+    )
+
+
 def _build_rank_runtime_plan(
     *,
     row_spec: PackedRowAttentionSpec,
@@ -2149,6 +3323,18 @@ def _build_rank_runtime_plan(
     target_rank: int,
     block_size: int,
 ) -> RankRuntimePlan:
+    if row_spec.tree_row is not None:
+        return _build_rank_runtime_plan_from_tree(
+            tree_row=row_spec.tree_row,
+            chunk_ranges=chunk_ranges,
+            owners=owners,
+            wave_assignment=wave_assignment,
+            token_layout_index=token_layout_index,
+            cp_size=cp_size,
+            original_seq_len=original_seq_len,
+            target_rank=target_rank,
+            block_size=block_size,
+        )
     host_local_ranges = _chunk_ranges_for_owner(
         chunk_ranges=chunk_ranges,
         owners=owners,
@@ -2503,13 +3689,18 @@ def prepare_megatron_context_parallel_state(
             device=gdn_plan_device,
         )
     pad_multiple = int(topology.tp) if bool(topology.sp) and int(topology.tp) > 1 else 1
+    state_input_pos = (
+        input_pos_cpu[0, 0].contiguous()
+        if input_pos_cpu.ndim == 3
+        else input_pos_cpu[0].contiguous()
+    )
     state = ArtContextParallelState(
         rank_plan=rank_plan,
         cp_group=cp_group,
         config=config,
         group_ids=group_ids_cpu[0].contiguous(),
         parent_ids=parent_ids_cpu[0].contiguous(),
-        input_pos=input_pos_cpu[0].contiguous(),
+        input_pos=state_input_pos,
         block_mask_variants=block_mask_variants,
         gdn_execution_spec=bundle.gdn_execution_spec,
         gdn_execution_plan=gdn_execution_plan,
@@ -2656,6 +3847,19 @@ def _runtime_plan_assignment(
             f"got {len(spec.rows)} rows."
         )
     row_spec = spec.rows[0]
+    valid_tokens = int(row_spec.valid_tokens)
+    # Keep sub-block sequences on CP rank 0 as a single contiguous chunk.
+    # Every FlashAttention CP stage pads Q/K/V to block_size, so splitting
+    # sub-block sequences across CP ranks adds remote KV ring stages and
+    # GDN<->attention all-to-alls without reducing attention compute, and
+    # shifts token-to-rank ownership / LSE-merge depth across adjacent lengths.
+    if cp_size > 1 and 0 < valid_tokens < max(int(config.block_size), cp_size):
+        return (
+            row_spec,
+            (TokenRange(start=0, end=valid_tokens),),
+            (0,),
+            (0,),
+        )
     chunk_size = _normalized_chunk_size(
         valid_tokens=int(row_spec.valid_tokens),
         block_size=int(config.block_size),
@@ -2663,15 +3867,12 @@ def _runtime_plan_assignment(
         cp_size=cp_size,
         config=config,
     )
-    chunk_ranges = _build_chunk_ranges(
-        valid_tokens=int(row_spec.valid_tokens),
+    chunk_ranges = _build_tree_aligned_chunk_ranges(
+        row_spec=row_spec,
         chunk_size=chunk_size,
+        cp_size=cp_size,
+        config=config,
     )
-    if len(chunk_ranges) < cp_size and int(row_spec.valid_tokens) >= cp_size:
-        chunk_ranges = _build_chunk_ranges(
-            valid_tokens=int(row_spec.valid_tokens),
-            chunk_size=max(1, int(row_spec.valid_tokens) // cp_size),
-        )
     pair_matrix, q_weights = _build_chunk_pair_program(
         row_spec,
         chunk_ranges=chunk_ranges,
@@ -2743,6 +3944,21 @@ def _build_runtime_token_layout_index(
 
 
 def _row_signature(row_spec: PackedRowAttentionSpec) -> str:
+    if row_spec.tree_row is not None:
+        payload: dict[str, Any] = {
+            "valid_tokens": row_spec.valid_tokens,
+            "tree_segments": [
+                (
+                    int(seg.group_id),
+                    int(seg.parent_id),
+                    int(seg.start),
+                    int(seg.end),
+                    int(seg.family_index),
+                )
+                for seg in row_spec.tree_row.segments
+            ],
+        }
+        return json.dumps(payload, sort_keys=True)
     payload = {
         "valid_tokens": row_spec.valid_tokens,
         "slices": [_attn_slice_payload(slice_) for slice_ in row_spec.slices],
@@ -2942,14 +4158,22 @@ def _dispatch_tensor(
     on CUDA. Use the rank plan's Python length metadata to decide whether a pad
     mask is needed.
     """
-    if tensor.ndim != 2:
+    if tensor.ndim == 3:
+        if int(tensor.shape[1]) != 1:
+            raise RuntimeError(
+                "ART context parallel dispatch expects exactly one packed sequence, "
+                f"got tensor batch={int(tensor.shape[1])} for shape {tuple(tensor.shape)}."
+            )
+    elif tensor.ndim == 2:
+        if int(tensor.shape[0]) != 1:
+            raise RuntimeError(
+                "ART context parallel dispatch expects exactly one packed sequence, "
+                f"got tensor batch={int(tensor.shape[0])}."
+            )
+    else:
         raise RuntimeError(
-            f"_dispatch_tensor expected a rank-2 tensor, got shape {tuple(tensor.shape)}"
-        )
-    if int(tensor.shape[0]) != 1:
-        raise RuntimeError(
-            "ART context parallel dispatch expects exactly one packed sequence, "
-            f"got tensor batch={int(tensor.shape[0])}."
+            "_dispatch_tensor expected a rank-2 or rank-3 tensor, "
+            f"got shape {tuple(tensor.shape)}"
         )
     if len(rank_plan.local_valid_lengths) != 1:
         raise RuntimeError(
@@ -2967,6 +4191,13 @@ def _dispatch_tensor(
         device=tensor.device,
         dispatch_meta_cache=dispatch_meta_cache,
     )
+    if tensor.ndim == 3:
+        leading = int(tensor.shape[0])
+        gather_index_3d = gather_index.unsqueeze(0).expand(leading, -1, -1)
+        output = torch.gather(tensor, dim=2, index=gather_index_3d)
+        if int(rank_plan.local_valid_lengths[0]) < max_local_len:
+            output = output.masked_fill(~valid_mask.unsqueeze(0), pad_value)
+        return output
     output = torch.gather(tensor, dim=1, index=gather_index)
     if int(rank_plan.local_valid_lengths[0]) < max_local_len:
         output = output.masked_fill(~valid_mask, pad_value)

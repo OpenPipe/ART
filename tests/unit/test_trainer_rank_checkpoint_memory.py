@@ -164,7 +164,8 @@ def test_no_grad_enclosure_empty_and_unsupported():
         ("recompute_num_layers", 2),
         ("distribute_saved_activations", True),
         ("sequence_parallel", True),
-        ("fp32_residual_connection", True),
+        ("fp32_residual_connection", 1),
+        ("fp32_residual_connection", None),
         ("cpu_offloading", True),
         ("cuda_graph_impl", "local"),
         ("params_dtype", torch.float32),
@@ -702,6 +703,7 @@ def test_glm52_lora_subclass_witness_refuses_1150mb(monkeypatch):
     model.config.num_attention_heads = model.config.num_query_groups = 1
     model.config.kv_channels = 256
     model.config.num_moe_experts = 1
+    model.config.moe_aux_loss_coeff = 0.0
     r.runtime.model_support_handler.is_moe = True
     layers = []
     for index in range(128):
@@ -1176,10 +1178,29 @@ def test_megatron_checkpoint_shards_one_boundary_per_layer(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     model = torch.nn.ModuleList([torch.nn.Linear(7, 7) for _ in range(3)])
     x = torch.randn(5, 1, 7, requires_grad=True)
-    with shard_saved_activations(object(), shape=tuple(x.shape), key="mcore") as stats:
+    with shard_saved_activations(
+        object(), shape=cast(tuple[int, int, int], tuple(x.shape)), key="mcore"
+    ) as stats:
         value = x.sin()  # Ordinary saves of this shape must stay local.
         for layer in model:
             value = random.checkpoint(layer, False, value)
     assert value.shape == x.shape
     assert stats.tensors == len(model)
     assert stats.original_bytes == len(model) * x.numel() * x.element_size()
+
+
+def test_fp32_residual_connection_doubles_saved_boundary_floor():
+    r = rank()
+    bf16_retained, bf16_work = r._checkpoint_memory_floor(((16, True), (24, False)))
+    assert bf16_retained == 16 * 40 * 2048 * 2
+    assert bf16_work == 24 * (188416 + 4 * 2048 * 2)
+
+    r.runtime.model[0].decoder.config.fp32_residual_connection = True
+    fp32_retained, fp32_work = r._checkpoint_memory_floor(((16, True), (24, False)))
+    assert fp32_retained == 16 * 40 * 2048 * 4
+    assert fp32_retained == 2 * bf16_retained
+    # No-grad holds 3 FP32 residual/input tensors + 1 BF16 norm output = 14 B/elem.
+    assert fp32_work == 24 * (188416 + (3 * 4 + 2) * 2048)
+
+    groups = r._checkpoint_gradient_groups(((16, True),), None)
+    assert groups == ((None, (16 * 2048 * 4,) * 40),)

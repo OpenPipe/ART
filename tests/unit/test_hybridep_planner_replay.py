@@ -15,7 +15,7 @@ from art.trainer_rank import _memory, _planner_replay
 from art.trainer_rank import _planner_misses as reports
 
 
-@pytest.mark.parametrize("held", [None, 512, 9600])
+@pytest.mark.parametrize("held", [None, 512, 12288])
 @pytest.mark.parametrize("etp", [1, 2])
 def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     held, etp, monkeypatch, tmp_path
@@ -46,7 +46,8 @@ def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     )
     assert report["replay_complete"], report["incomplete_reasons"]
     facts = report["replay"]["memory_replay"]["estimates"][0]["runtime_facts"]
-    assert facts["hybridep"] == [9523, 4 * etp, 2048, 256 * etp, held or 0]
+    # 9523 rounds onto the coarse half-octave HybridEP bucket ladder -> 12288.
+    assert facts["hybridep"] == [12288, 4 * etp, 2048, 256 * etp, held or 0]
     result = reports.replay(report)
     assert result["aggregate"]["matches"]
     assert result["estimates"][0]["required_bytes"] == costs[0].required
@@ -57,24 +58,34 @@ def test_emitted_ep4_recomputes_growth_from_owned_dimensions(
     assert reports.replay(report) == result
     changed = deepcopy(report)
     changed_facts = changed["replay"]["memory_replay"]["estimates"][0]["runtime_facts"]
-    changed_facts["hybridep"][4] = 0 if held == 9600 else 9600
+    changed_facts["hybridep"][4] = 0 if held == 12288 else 12288
     assert not reports.replay(changed)["aggregate"]["matches"]
     assert not torch.cuda.is_initialized()
 
 
 def test_retained_059_growth_dimensions_and_capacity_boundary():
-    # Retained EP4/CP4: packed9523, max local4096, normal capacity5120.
-    # Dimensions are a source-derived CPU fixture, not recovered missing facts.
+    # Retained EP4/CP4: packed 9523 -> unbucketed normal capacity 5120 -> coarse
+    # half-octave bucket 6144; historical unbucketed 5120 replay still matches.
     from art.megatron.train import _hybridep_token_capacity
 
     capacity = max(_hybridep_token_capacity(9523, 4), 4096)
-    assert capacity == 5120
+    assert capacity == 6144
     dimensions = (capacity, 4, 2048, 256, 0)
-    assert _memory._hybridep_growth_from_dimensions(dimensions) == 111411200
+    expected_6144 = 6144 * 4 * (2 * 2048 + 5 * 256 + 4 * (2048 // 128))
+    assert _memory._hybridep_growth_from_dimensions(dimensions) == expected_6144
     assert (
-        _memory._hybridep_growth_from_dimensions((*dimensions[:4], 5119)) == 111411200
+        _memory._hybridep_growth_from_dimensions((*dimensions[:4], 6143))
+        == expected_6144
     )
-    assert _memory._hybridep_growth_from_dimensions((*dimensions[:4], 5120)) == 0
+    assert _memory._hybridep_growth_from_dimensions((*dimensions[:4], 6144)) == 0
+    # Historical pre-bucketing replay dimensions (5120) remain exact.
+    legacy_dimensions = (5120, 4, 2048, 256, 0)
+    assert _memory._hybridep_growth_from_dimensions(legacy_dimensions) == 111411200
+    assert (
+        _memory._hybridep_growth_from_dimensions((*legacy_dimensions[:4], 5119))
+        == 111411200
+    )
+    assert _memory._hybridep_growth_from_dimensions((*legacy_dimensions[:4], 5120)) == 0
 
 
 @pytest.mark.parametrize(
@@ -177,3 +188,52 @@ def test_cp_report_replays_runtime_shape_and_layers(
     with pytest.raises(ValueError, match="CP runtime shape/layers not recorded"):
         reports.replay(report)
     assert not torch.cuda.is_initialized()
+
+
+def test_ensure_hybridep_capacity_passes_num_tokens_for_mcore_020(monkeypatch) -> None:
+    """Megatron-Core 0.20.1 / Bridge 0.7.1 expects `num_tokens=` (not `seq_len=`)."""
+    import inspect
+
+    from megatron.core import parallel_state as ps
+    from megatron.core.transformer.moe import fused_a2a
+
+    from art.megatron import train as megatron_train
+
+    sig = inspect.signature(fused_a2a.init_hybrid_ep_buffer)
+    assert "num_tokens" in sig.parameters
+    assert "seq_len" not in sig.parameters
+
+    calls: list[dict[str, object]] = []
+    resets: list[bool] = []
+    monkeypatch.setattr(fused_a2a, "_hybrid_ep_buffer", None)
+    monkeypatch.setattr(
+        fused_a2a, "reset_hybrid_ep_buffer", lambda: resets.append(True)
+    )
+    monkeypatch.setattr(
+        fused_a2a, "init_hybrid_ep_buffer", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(
+        ps, "get_expert_tensor_and_model_parallel_group", lambda: "ep-group"
+    )
+
+    runtime = SimpleNamespace(
+        provider=SimpleNamespace(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            expert_model_parallel_size=4,
+            hidden_size=2048,
+            num_moe_experts=256,
+            moe_hybridep_num_sms=16,
+        )
+    )
+    megatron_train._ensure_hybridep_capacity(
+        runtime,
+        packed_sequence_length=77676,
+        context_parallel_size=4,
+    )
+    assert resets == [True]
+    assert len(calls) == 1
+    assert calls[0]["num_tokens"] == 49152
+    assert "seq_len" not in calls[0]
+    assert calls[0]["num_local_experts"] == 64
+    assert calls[0]["group"] == "ep-group"

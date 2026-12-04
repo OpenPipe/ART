@@ -49,7 +49,6 @@ from art.megatron.context_parallel.types import (
     TrainingStepWorkload,
 )
 from art.megatron.lora import LoRA, LoraLayout, apply_lora_adapters
-from art.megatron.megatron_patches import install_fast_frozen_output_backward
 from art.megatron.model_support.lora_disk import (
     load_adapter_config,
     load_lora_tensors_for_megatron,
@@ -438,7 +437,6 @@ def build_training_runtime(
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-    install_fast_frozen_output_backward()
     provider_bundle = prepare_provider_bundle(
         model_identifier
         or os.environ.get("MODEL_IDENTIFIER", DEFAULT_MODEL_IDENTIFIER),
@@ -529,7 +527,12 @@ def build_training_runtime(
         print("Resolved inductor cache_dir():", inductor_cache_dir())
         print("TRITON_CACHE_DIR:", os.environ["TRITON_CACHE_DIR"])
 
+    from art.megatron.fp32_residual import disable_te_parameter_transpose_cache
+    from art.megatron.selective_recompute import install_selective_recompute
+
+    disable_te_parameter_transpose_cache(model)
     provider_bundle.handler.install_preprocess_patch(model)
+    install_selective_recompute(model, provider)
     if replay_requested:
         prepare_moe_routing_replay_boundaries(model)
     transformer_layers_compiled = configure_training_compile(
@@ -858,8 +861,13 @@ def execute_megatron_sft_job(
     ]
     | None = None,
     cancelled: Event | None = None,
+    validation_batches: tuple[PackedSFTBatchData, ...] = (),
 ) -> dict[str, float]:
-    """Execute SFT from in-memory batches; callers own transport and events."""
+    """Execute SFT from in-memory batches; callers own transport and events.
+
+    With validation batches, the last batch's metrics also carry ``loss/val``:
+    the loss on those batches after this job's updates.
+    """
     if len(batches) != job.num_batches:
         raise ValueError("SFT job batch count does not match its payload")
     adapter_dtypes = None
@@ -880,49 +888,16 @@ def execute_megatron_sft_job(
 
                 raise TrainingCancelledError("SFT job was cancelled")
             started = time.perf_counter()
-            trajectory_tensors = list(batch.rows)
-            grad_accumulation_sequences = sft_global_microbatch_count(
-                len(trajectory_tensors), provider=runtime.provider
+            inputs, micro_indices, hybridep_token_counts = _sft_step_inputs(
+                runtime, batch, topology
             )
-            template = _clone_sft_tensors(trajectory_tensors[0])
-            zero_template = _zero_contribution_sft_inputs(template)
-            # Packed rows, not source examples, are schedule microbatches. Each
-            # payload still owns exactly one optimizer update and learning rate.
-            hybridep_token_counts = (
-                build_sft_hybridep_token_counts(
-                    trajectory_tensors=trajectory_tensors,
-                    step_index=0,
-                    global_grad_accumulation_sequences=(grad_accumulation_sequences),
-                    topology=topology,
-                    provider=runtime.provider,
-                    model_support_handler=runtime.model_support_handler,
-                )
-                if ps.get_expert_model_parallel_world_size() > 1
-                else None
-            )
-            _ensure_hybridep_capacity(
-                runtime,
-                packed_sequence_length=max(
-                    int(inputs["input_ids"].numel()) for inputs in trajectory_tensors
-                ),
-                context_parallel_size=topology.cp,
-                required_capacity=max(hybridep_token_counts or (), default=0),
-            )
-            scheduled_indices = build_micro_sample_indices(
-                step_index=0,
-                num_sequences=len(trajectory_tensors),
-                global_grad_accumulation_sequences=grad_accumulation_sequences,
-            )
-            micro_indices = scheduled_indices
             step_result = run_megatron_sft_step(
                 model_chunks=runtime.model,
                 provider=runtime.provider,
                 model_support_handler=runtime.model_support_handler,
                 optimizer=runtime.optimizer,
                 learning_rate=batch.learning_rate,
-                inputs=select_sft_micro_inputs(
-                    trajectory_tensors, micro_indices, zero_template
-                ),
+                inputs=inputs,
                 step_index=batch_index,
                 sample_index=micro_indices,
                 moe_routing_replay_controller=(runtime.moe_routing_replay_controller),
@@ -954,9 +929,13 @@ def execute_megatron_sft_job(
                 ),
                 **step_result.pipeline_metrics,
             }
+            del step_result, inputs
+            if validation_batches and batch_index == len(batches) - 1:
+                final_metrics["loss/val"] = _sft_validation_loss(
+                    runtime, validation_batches, topology
+                )
             if runtime.rank == 0:
                 progress_sink(batch_index, len(batches), final_metrics)
-            del step_result, template, zero_template
 
         if snapshot_sink is None or runtime.adapter_export_config is None:
             raise RuntimeError("typed SFT requires an immutable snapshot publisher")
@@ -978,6 +957,83 @@ def execute_megatron_sft_job(
             runtime.optimizer_state_loaded = False
         if adapter_dtypes is not None:
             del adapter_dtypes
+
+
+def _sft_step_inputs(
+    runtime: TrainingRuntime,
+    batch: PackedSFTBatchData,
+    topology: ParallelTopology,
+) -> tuple[list[dict[str, torch.Tensor]], list[int | None], list[int] | None]:
+    trajectory_tensors = list(batch.rows)
+    grad_accumulation_sequences = sft_global_microbatch_count(
+        len(trajectory_tensors), provider=runtime.provider
+    )
+    zero_template = _zero_contribution_sft_inputs(
+        _clone_sft_tensors(trajectory_tensors[0])
+    )
+    # Packed rows, not source examples, are schedule microbatches. Each
+    # payload still owns exactly one optimizer update and learning rate.
+    hybridep_token_counts = (
+        build_sft_hybridep_token_counts(
+            trajectory_tensors=trajectory_tensors,
+            step_index=0,
+            global_grad_accumulation_sequences=(grad_accumulation_sequences),
+            topology=topology,
+            provider=runtime.provider,
+            model_support_handler=runtime.model_support_handler,
+        )
+        if ps.get_expert_model_parallel_world_size() > 1
+        else None
+    )
+    _ensure_hybridep_capacity(
+        runtime,
+        packed_sequence_length=max(
+            int(inputs["input_ids"].numel()) for inputs in trajectory_tensors
+        ),
+        context_parallel_size=topology.cp,
+        required_capacity=max(hybridep_token_counts or (), default=0),
+    )
+    micro_indices = build_micro_sample_indices(
+        step_index=0,
+        num_sequences=len(trajectory_tensors),
+        global_grad_accumulation_sequences=grad_accumulation_sequences,
+    )
+    return (
+        select_sft_micro_inputs(trajectory_tensors, micro_indices, zero_template),
+        micro_indices,
+        hybridep_token_counts,
+    )
+
+
+@torch.no_grad()
+def _sft_validation_loss(
+    runtime: TrainingRuntime,
+    batches: tuple[PackedSFTBatchData, ...],
+    topology: ParallelTopology,
+) -> float:
+    """Mean SFT loss per loss-bearing token over batches, without updating."""
+    loss_sum = 0.0
+    num_tokens = 0
+    for batch in batches:
+        inputs, micro_indices, hybridep_token_counts = _sft_step_inputs(
+            runtime, batch, topology
+        )
+        result = run_megatron_sft_step(
+            model_chunks=runtime.model,
+            provider=runtime.provider,
+            model_support_handler=runtime.model_support_handler,
+            optimizer=runtime.optimizer,
+            learning_rate=0.0,
+            inputs=inputs,
+            step_index=0,
+            sample_index=micro_indices,
+            hybridep_token_counts=hybridep_token_counts,
+            forward_only=True,
+        )
+        tokens = result.workload.loss_bearing_tokens
+        loss_sum += float(result.reduced_loss) * tokens
+        num_tokens += tokens
+    return loss_sum / max(num_tokens, 1)
 
 
 def _experimental_train_config(job: TrainJobSpec) -> dev.TrainConfig:
@@ -1286,19 +1342,86 @@ def _infer_parallel_topology(model_chunks: ModelChunks) -> ParallelTopology:
     )
 
 
+def _hybridep_max_supported_capacity(
+    *,
+    group_size: int | None = None,
+    current_buffer: Any | None = None,
+) -> int | None:
+    from art.megatron.hybridep_capacity import (
+        hybridep_doca_max_tokens_per_rank,
+        hybridep_multinode_max_capacity,
+        resolve_env_combine_chunk_size,
+        resolve_env_ranks_per_node,
+        resolve_env_use_nixl,
+    )
+
+    use_nixl = resolve_env_use_nixl()
+    if use_nixl:
+        return None
+    combine_chunk = resolve_env_combine_chunk_size()
+    if current_buffer is not None:
+        buf_nodes = getattr(current_buffer, "num_of_nodes", None)
+        if buf_nodes is None:
+            buf_cfg = getattr(
+                getattr(current_buffer, "configurer", None), "buffer_config", None
+            )
+            buf_nodes = getattr(buf_cfg, "num_of_nodes", None)
+        if isinstance(buf_nodes, int) and buf_nodes > 0:
+            return (
+                hybridep_doca_max_tokens_per_rank(combine_chunk)
+                if buf_nodes > 1
+                else None
+            )
+    resolved_group_size = group_size
+    if (
+        resolved_group_size is None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        try:
+            ep_group = ps.get_expert_tensor_and_model_parallel_group()
+            if ep_group is not None:
+                resolved_group_size = int(ep_group.size())
+        except (AssertionError, RuntimeError):
+            resolved_group_size = None
+    if resolved_group_size is None or resolved_group_size <= 1:
+        return None
+    fallback_ranks = (
+        torch.cuda.device_count()
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0
+        else resolved_group_size
+    )
+    ranks_per_node = resolve_env_ranks_per_node(fallback_ranks)
+    return hybridep_multinode_max_capacity(
+        group_size=resolved_group_size,
+        ranks_per_node=ranks_per_node,
+        use_nixl=False,
+        combine_chunk_size=combine_chunk,
+    )
+
+
 def _hybridep_token_capacity(
     packed_sequence_length: int, context_parallel_size: int
 ) -> int:
     from art.megatron.context_parallel.types import ContextParallelConfig
-
-    # Reserve the normal near-balanced extent once; cost-aware CP plans can
-    # exceed it, so callers also provide their exact maximum planned extent.
-    planner_chunk = ContextParallelConfig().planner_chunk_size
-    mean_rank_load = (
-        math.ceil(packed_sequence_length / (planner_chunk * context_parallel_size))
-        * planner_chunk
+    from art.megatron.hybridep_capacity import (
+        bucket_hybridep_token_capacity,
+        raw_hybridep_token_capacity,
     )
-    return min(packed_sequence_length, 2 * mean_rank_load)
+
+    # Reserve the normal near-balanced extent quantized onto a coarse
+    # half-octave ladder so minor packed-length variations reuse the same
+    # HybridEP buffer and compiled nvcc kernel binaries.
+    planner_chunk = ContextParallelConfig().planner_chunk_size
+    raw = raw_hybridep_token_capacity(
+        packed_sequence_length,
+        context_parallel_size,
+        planner_chunk_size=planner_chunk,
+    )
+    return bucket_hybridep_token_capacity(
+        raw,
+        max_capacity=_hybridep_max_supported_capacity(),
+    )
 
 
 def _ensure_hybridep_capacity(
@@ -1313,11 +1436,19 @@ def _ensure_hybridep_capacity(
         return
     from megatron.core.transformer.moe import fused_a2a
 
-    token_capacity = max(
+    from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
+
+    current = fused_a2a._hybrid_ep_buffer
+    ep_group = ps.get_expert_tensor_and_model_parallel_group()
+    max_capacity = _hybridep_max_supported_capacity(
+        group_size=int(ep_group.size()),
+        current_buffer=current,
+    )
+    token_capacity = resolve_hybridep_token_capacity(
         _hybridep_token_capacity(packed_sequence_length, context_parallel_size),
         int(required_capacity),
+        max_capacity=max_capacity,
     )
-    current = fused_a2a._hybrid_ep_buffer
     if (
         current is not None
         and current.configurer.buffer_config.max_num_of_tokens_per_rank
@@ -1331,9 +1462,9 @@ def _ensure_hybridep_capacity(
         )
     fused_a2a.reset_hybrid_ep_buffer()
     fused_a2a.init_hybrid_ep_buffer(
-        group=ps.get_expert_tensor_and_model_parallel_group(),
+        group=ep_group,
         hidden_dim=int(runtime.provider.hidden_size),
-        seq_len=token_capacity,
+        num_tokens=token_capacity,
         num_local_experts=num_experts // expert_parallel_size,
         num_sms_dispatch_api=int(runtime.provider.moe_hybridep_num_sms),
         num_sms_combine_api=int(runtime.provider.moe_hybridep_num_sms),
@@ -2401,7 +2532,9 @@ def run_megatron_sft_step(
     moe_routing_replay_controller: MoeRoutingReplayController | None = None,
     hybridep_token_counts: list[int] | None = None,
     before_optimizer_step: Callable[[], None] | None = None,
+    forward_only: bool = False,
 ) -> TrainStepResult:
+    """Run one SFT step; with forward_only, report its loss without updating."""
     micro_inputs = inputs if isinstance(inputs, list) else [inputs]
     if not micro_inputs:
         raise ValueError("run_megatron_sft_step requires at least one trajectory")
@@ -2433,8 +2566,9 @@ def run_megatron_sft_step(
         moe_routing_replay_controller,
     )
 
-    _zero_grad_buffers(model_chunks)
-    _install_schedule_finalize(model_chunks)
+    if not forward_only:
+        _zero_grad_buffers(model_chunks)
+        _install_schedule_finalize(model_chunks)
 
     pending_prepared_micro: PreparedMegatronBatch | None = None
     prepared_micros: list[PreparedSFTMicroInputs] = []
@@ -2506,7 +2640,7 @@ def run_megatron_sft_step(
 
         return output, reduce_loss
 
-    forward_data_store = schedule.run(forward_step_func, forward_only=False)
+    forward_data_store = schedule.run(forward_step_func, forward_only=forward_only)
     if moe_routing_replay_controller is not None:
         moe_routing_replay_controller.finalize_step(expect_recompute=True)
     forward_data_store = cast(
@@ -2519,12 +2653,16 @@ def run_megatron_sft_step(
         ),
         torch.zeros([], device=device, dtype=torch.float32),
     )
-    update_successful, grad_norm, num_zeros_in_grad = _optimizer_step(
-        optimizer,
-        learning_rate,
-        model_support_handler=model_support_handler,
-        model_chunks=model_chunks,
-        before_step=before_optimizer_step,
+    update_successful, grad_norm, num_zeros_in_grad = (
+        (False, 0.0, None)
+        if forward_only
+        else _optimizer_step(
+            optimizer,
+            learning_rate,
+            model_support_handler=model_support_handler,
+            model_chunks=model_chunks,
+            before_step=before_optimizer_step,
+        )
     )
     num_tokens = _local_trainable_sft_token_count_tensor(prepared_micros, device=device)
     reduced_loss = _reduce_loss_sum(

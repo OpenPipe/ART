@@ -7,16 +7,75 @@ public autograd-compatible tile override for CUTE flex attention.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import inspect
+import json
+import logging
 import math
+import os
 from typing import Any, cast
 
 import torch
+from torch._dynamo.utils import counters
 
 _PATCH_APPLIED = False
 _TILE_PATCH_APPLIED = False
 _DQ_POSTPROCESS_PATCH_APPLIED = False
+_SM90_PACK_GQA_PATCH_APPLIED = False
+_SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = False
+_SM90_BLOCK_SPARSE_PDL_CACHE_NAME = "bwd_art_pdl_v1"
 _DETERMINISTIC_BWD_PATCH_APPLIED = False
+_FLASH_TRITON_BACKWARD_HEAD_DIMS = frozenset({64})
+_FLASH_BACKWARD_COMPATIBILITY_KEY = "bwd_ART_TRITON_BACKWARD_VERSION"
+SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY = "bwd_ART_SHORT_TRITON_BWD"
+_FLASH_BACKWARD_OVERRIDE_LOGGED: set[int] = set()
+_logger = logging.getLogger(__name__)
+
+
+def _use_triton_flash_backward(head_dim: int, deterministic: bool) -> bool:
+    return deterministic or head_dim in _FLASH_TRITON_BACKWARD_HEAD_DIMS
+
+
+def flash_backward_compatibility_options(
+    kernel_options: Mapping[str, Any], head_dim: int
+) -> Mapping[str, Any]:
+    # A cached Inductor graph skips lowering. Version affected HOP inputs so
+    # an older compiled FLASH backward cannot bypass the new routing rule.
+    if (
+        kernel_options.get("BACKEND") == "FLASH"
+        and head_dim in _FLASH_TRITON_BACKWARD_HEAD_DIMS
+    ):
+        return {**kernel_options, _FLASH_BACKWARD_COMPATIBILITY_KEY: 1}
+    return kernel_options
+
+
+def _record_flash_backward_override(head_dim: int) -> None:
+    # Only the explicit affected set may allocate a log key (currently one).
+    if head_dim not in _FLASH_TRITON_BACKWARD_HEAD_DIMS:
+        return
+    counters["art"]["flex_flash_backward_override"] += 1
+    if head_dim in _FLASH_BACKWARD_OVERRIDE_LOGGED:
+        return
+    _FLASH_BACKWARD_OVERRIDE_LOGGED.add(head_dim)
+    rank = (
+        str(torch.distributed.get_rank())
+        if torch.distributed.is_initialized()
+        else os.environ.get("RANK", "0")
+    )
+    _logger.warning(
+        "ART_FLEX_ATTENTION_EVENT %s",
+        json.dumps(
+            {
+                "event": "flex_flash_backward_override",
+                "rank": rank,
+                "head_dim": head_dim,
+                "from_backend": "FLASH",
+                "to_backend": "TRITON",
+                "counter": "flex_flash_backward_override",
+                "count": counters["art"]["flex_flash_backward_override"],
+            }
+        ),
+    )
 
 
 def _sm90_block_sparse_fwd_config(cute_interface: Any, head_dim: int, head_dim_v: int):
@@ -47,9 +106,9 @@ def _apply_flash_flex_block_sparse_tile_patch() -> None:
         head_dim_v,
         is_causal,
         is_local,
-        use_block_sparsity,
+        sparse_block_size_q=None,
     ):
-        if use_block_sparsity:
+        if sparse_block_size_q is not None:
             return _sm90_block_sparse_fwd_config(
                 cute_interface,
                 int(head_dim),
@@ -60,7 +119,7 @@ def _apply_flash_flex_block_sparse_tile_patch() -> None:
             head_dim_v,
             is_causal,
             is_local,
-            use_block_sparsity,
+            sparse_block_size_q=sparse_block_size_q,
         )
 
     cute_interface_any._tile_size_fwd_sm90 = tile_size_fwd_sm90_art
@@ -115,6 +174,11 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
         swap_ab,
         use_2cta_instrs=False,
         cluster_size=1,
+        cu_total_m_blocks=None,
+        sink_tensors=None,
+        hdim_multiple_of=32,
+        *,
+        fake_mode,
     ):
         atom_layout = _sm90_block_sparse_dq_postprocess_atom_layout(
             arch=int(arch),
@@ -138,6 +202,10 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
             swap_ab,
             use_2cta_instrs=use_2cta_instrs,
             cluster_size=cluster_size,
+            cu_total_m_blocks=cu_total_m_blocks,
+            sink_tensors=sink_tensors,
+            hdim_multiple_of=hdim_multiple_of,
+            fake_mode=fake_mode,
         )
 
     setattr(
@@ -147,6 +215,185 @@ def _apply_flash_block_sparse_dq_postprocess_patch() -> None:
     )
     cute_interface_any._bwd_postprocess_convert = bwd_postprocess_convert_art
     _DQ_POSTPROCESS_PATCH_APPLIED = True
+
+
+def _should_disable_sm90_pack_gqa(
+    *,
+    arch: int,
+    head_dim: int,
+    head_dim_v: int,
+    qhead_per_kvhead: int,
+    tile_m: int,
+) -> bool:
+    """Disable SM90 FA4 `pack_gqa` when `tile_m % qhead_per_kvhead != 0` on wide heads.
+
+    In FA4 CuTe DSL (`flash_fwd_sm90.py`), `pack_gqa=True` with `tile_m % qhead_per_kvhead != 0`
+    (e.g. Qwen3.8-27B `head_dim=256`, `GQA=6`, `tile_m=128`) disables TMA Q/O loads and lowers
+    MMA warpgroup registers from 240 to 224, triggering inner-loop register spilling and a ~6x
+    forward throughput cliff (~113 vs ~685 TFLOP/s). Passing `pack_gqa=False` keeps TMA Q/O and
+    240 MMA registers with bit-identical output and LSE.
+    """
+    return (
+        int(arch) // 10 == 9
+        and int(qhead_per_kvhead) > 1
+        and max(int(head_dim), int(head_dim_v)) > 128
+        and int(tile_m) > 0
+        and int(tile_m) % int(qhead_per_kvhead) != 0
+    )
+
+
+def _apply_flash_sm90_pack_gqa_patch() -> None:
+    global _SM90_PACK_GQA_PATCH_APPLIED
+    if _SM90_PACK_GQA_PATCH_APPLIED:
+        return
+
+    try:
+        import flash_attn.cute.interface as cute_interface  # ty: ignore[unresolved-import]
+    except ModuleNotFoundError:
+        _SM90_PACK_GQA_PATCH_APPLIED = True
+        return
+
+    cute_interface_any = cast(Any, cute_interface)
+    original_flash_attn_fwd = cute_interface_any._flash_attn_fwd
+
+    def flash_attn_fwd_art(
+        q: Any,
+        k: Any,
+        v: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        pack_gqa = kwargs.get("pack_gqa")
+        if pack_gqa is None and len(args) < 19:
+            try:
+                _arch = kwargs.get("_arch")
+                arch = cute_interface_any._get_device_arch() if _arch is None else _arch
+                num_head = int(q.shape[-2])
+                num_head_kv = int(k.shape[-2])
+                head_dim = int(q.shape[-1])
+                head_dim_v = int(v.shape[-1])
+                if num_head_kv > 0 and num_head % num_head_kv == 0:
+                    qhead_per_kvhead = num_head // num_head_kv
+                    tile_mn = kwargs.get("tile_mn")
+                    if tile_mn is not None:
+                        tile_m = int(tile_mn[0])
+                    elif int(arch) // 10 == 9:
+                        causal_eff, local_eff, _, _ = (
+                            cute_interface_any._resolve_causal_local_window(
+                                bool(kwargs.get("causal", False)),
+                                kwargs.get("window_size_left"),
+                                kwargs.get("window_size_right"),
+                                kwargs.get("mask_mod"),
+                            )
+                        )
+                        tile_m = int(
+                            cute_interface_any._tile_size_fwd_sm90(
+                                head_dim,
+                                head_dim_v,
+                                causal_eff,
+                                local_eff,
+                                kwargs.get("block_sparse_tensors") is not None,
+                            ).m_block_size
+                        )
+                    else:
+                        tile_m = 0
+                    if _should_disable_sm90_pack_gqa(
+                        arch=int(arch),
+                        head_dim=head_dim,
+                        head_dim_v=head_dim_v,
+                        qhead_per_kvhead=qhead_per_kvhead,
+                        tile_m=tile_m,
+                    ):
+                        kwargs = {**kwargs, "pack_gqa": False}
+            except Exception:
+                pass
+        return original_flash_attn_fwd(q, k, v, *args, **kwargs)
+
+    if hasattr(original_flash_attn_fwd, "compile_cache"):
+        setattr(
+            flash_attn_fwd_art,
+            "compile_cache",
+            original_flash_attn_fwd.compile_cache,
+        )
+    cute_interface_any._flash_attn_fwd = flash_attn_fwd_art
+    _SM90_PACK_GQA_PATCH_APPLIED = True
+
+
+def _upstream_block_sparse_bwd_has_pdl_wait(block_sparse_utils: Any) -> bool:
+    for fn_name in ("_load_q_do_block_sm90", "produce_block_sparse_q_loads_bwd_sm90"):
+        fn = getattr(block_sparse_utils, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            source = inspect.getsource(fn)
+        except (OSError, TypeError):
+            continue
+        if "griddepcontrol_wait" in source:
+            return True
+    return False
+
+
+def _apply_flash_sm90_block_sparse_pdl_patch() -> None:
+    """Insert missing SM90 PDL ``griddepcontrol_wait()`` in FA4 block-sparse backward.
+
+    ``FlashAttentionBackwardPreprocess`` enables Hopper Programmatic Dependent
+    Launch (PDL) and signals ``griddepcontrol_launch_dependents()`` before
+    writing ``LSE_log2``/``dPsum`` and zeroing ``dQaccum``. While dense
+    ``FlashAttentionBackwardSm90`` waits via ``griddepcontrol_wait()`` before
+    loading ``LSE_log2``/``dPsum``, the block-sparse producer path
+    (``_load_q_do_block_sm90``) omitted the wait, causing non-deterministic
+    gradient corruption and NaNs on Hopper SM90 block-sparse flex backward.
+
+    Because FA4's ``JITPersistentCache`` hashes only files under
+    ``flash_attn/cute/``, we also redirect ``_flash_attn_bwd.compile_cache`` to
+    a versioned cache namespace so stale pre-fix ``.o`` objects on disk cannot
+    bypass the fix.
+    """
+    global _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED
+    if _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED:
+        return
+
+    try:
+        import flash_attn.cute.block_sparse_utils as block_sparse_utils  # ty: ignore[unresolved-import]
+        import flash_attn.cute.interface as cute_interface  # ty: ignore[unresolved-import]
+    except ModuleNotFoundError:
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    block_sparse_utils_any = cast(Any, block_sparse_utils)
+    cute_interface_any = cast(Any, cute_interface)
+    if not hasattr(block_sparse_utils_any, "_load_q_do_block_sm90"):
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    if _upstream_block_sparse_bwd_has_pdl_wait(block_sparse_utils_any):
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    try:
+        from art.megatron.flex_attn._sm90_block_sparse_pdl import (
+            load_q_do_block_sm90_with_pdl_wait,
+        )
+    except ModuleNotFoundError:
+        _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
+        return
+
+    block_sparse_utils_any._load_q_do_block_sm90 = load_q_do_block_sm90_with_pdl_wait
+
+    bwd_fn = getattr(cute_interface_any, "_flash_attn_bwd", None)
+    if bwd_fn is not None and hasattr(bwd_fn, "compile_cache"):
+        try:
+            import flash_attn.cute.cache_utils as cache_utils  # ty: ignore[unresolved-import]
+
+            bwd_fn.compile_cache = cast(Any, cache_utils).get_jit_cache(
+                _SM90_BLOCK_SPARSE_PDL_CACHE_NAME
+            )
+        except ModuleNotFoundError:
+            clear_fn = getattr(bwd_fn.compile_cache, "clear", None)
+            if callable(clear_fn):
+                clear_fn()
+
+    _SM90_BLOCK_SPARSE_PDL_PATCH_APPLIED = True
 
 
 def _patched_flash_backward_template_source(source: str) -> str:
@@ -190,6 +437,8 @@ def apply_flash_flex_dlse_patch() -> None:
     global _PATCH_APPLIED
     _apply_flash_flex_block_sparse_tile_patch()
     _apply_flash_block_sparse_dq_postprocess_patch()
+    _apply_flash_sm90_pack_gqa_patch()
+    _apply_flash_sm90_block_sparse_pdl_patch()
     if _PATCH_APPLIED:
         return
 
@@ -588,10 +837,11 @@ def apply_flash_flex_dlse_patch() -> None:
 
 
 def apply_deterministic_flash_backward_patch() -> None:
-    """Keep FLASH forward; honor PyTorch determinism with Triton backward.
+    """Keep FLASH forward; use Triton backward for determinism or affected dims.
 
     FLASH saves natural-log LSE, whereas Triton consumes log2 LSE. Convert
     both the saved value and its cotangent at the existing lowering boundary.
+    Head dimension 64 avoids the incorrect non-deterministic FLASH variant.
     """
     global _DETERMINISTIC_BWD_PATCH_APPLIED
     if _DETERMINISTIC_BWD_PATCH_APPLIED:
@@ -603,20 +853,62 @@ def apply_deterministic_flash_backward_patch() -> None:
     operation = torch.ops.higher_order.flex_attention_backward
     original = lowerings[operation]
 
-    def backward(*args, **kwargs):
-        if (
-            not kwargs
-            and torch.are_deterministic_algorithms_enabled()
-            and args[11].get("BACKEND") == "FLASH"
-        ):
-            converted = list(args)
-            multiply = lowerings[torch.ops.aten.mul.Tensor]
-            converted[4] = multiply(args[4], math.log2(math.e))
-            if args[6] is not None:
-                converted[6] = multiply(args[6], math.log(2.0))
-            converted[11] = {**args[11], "BACKEND": "TRITON"}
-            return original(*converted)
-        return original(*args, **kwargs)
+    def backward(
+        query,
+        key,
+        value,
+        out,
+        logsumexp,
+        grad_out,
+        grad_logsumexp,
+        fw_graph,
+        joint_graph,
+        block_mask,
+        scale,
+        kernel_options,
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+    ):
+        if kernel_options.get("BACKEND") == "FLASH":
+            # Frontend wrappers mark head dimensions static. Guard the IR
+            # value here as well so this choice cannot depend on an unguarded
+            # symbolic size. This reads no device tensor data.
+            head_dim = flex_attention_mod.V.graph.sizevars.guard_int(
+                query.get_size()[-1]
+            )
+            deterministic = torch.are_deterministic_algorithms_enabled()
+            short_triton_bwd = bool(
+                kernel_options.get(SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY)
+            )
+            if short_triton_bwd or _use_triton_flash_backward(head_dim, deterministic):
+                if not deterministic and not short_triton_bwd:
+                    _record_flash_backward_override(head_dim)
+                multiply = lowerings[torch.ops.aten.mul.Tensor]
+                logsumexp = multiply(logsumexp, math.log2(math.e))
+                if grad_logsumexp is not None:
+                    grad_logsumexp = multiply(grad_logsumexp, math.log(2.0))
+                kernel_options = {**kernel_options, "BACKEND": "TRITON"}
+                # These are graph-cache / routing metadata, not Triton tuning options.
+                kernel_options.pop(_FLASH_BACKWARD_COMPATIBILITY_KEY, None)
+                kernel_options.pop(SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY, None)
+        # Normalize keyword calls too; the underlying lowering unpacks
+        # positional HOP arguments. Neither form may bypass the dim guard.
+        return original(
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            grad_out,
+            grad_logsumexp,
+            fw_graph,
+            joint_graph,
+            block_mask,
+            scale,
+            kernel_options,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
+        )
 
     cast(Any, flex_attention_mod).flex_attention_backward = backward
     lowerings[operation] = backward

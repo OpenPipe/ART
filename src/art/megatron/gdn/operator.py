@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+import sys
 from types import MethodType
 from typing import Any, Callable, Iterable, Literal, NamedTuple, Sequence, cast
 
@@ -15,8 +17,14 @@ import triton.language as tl
 from art.megatron.canonical.layout import current_layout
 
 from .conv_gelu import packed_varlen_causal_conv
-from .fla_cp import chunk_gated_delta_rule_native_cp
+from .fla_autotune import ensure_blackwell_fwd_h_configs
+from .fla_cp import (
+    chunk_gated_delta_rule_native_cp,
+    chunk_gated_delta_rule_native_cp_with_snapshots,
+)
+from .fla_tilelang import ensure_tilelang_varlen_bwd
 from .gdn_prefix_tree import (
+    FLA_CHUNK_SIZE,
     GdnPackedExecutionSpec,
     GdnRankExecutionPlan,
     GdnSegmentBucketPlan,
@@ -47,12 +55,26 @@ class _GdnIslandBoundary(NamedTuple):
 
 
 class _GdnRuntimeState:
-    __slots__ = ("active_shape_key", "hidden_layout", "original_shapes")
+    __slots__ = (
+        "active_shape_key",
+        "hidden_layout",
+        "original_shapes",
+        "recompute_local_initial",
+    )
 
     def __init__(self) -> None:
         self.active_shape_key: int | None = None
         self.hidden_layout: Literal["attention", "gdn"] = "attention"
         self.original_shapes: dict[int, tuple[int, int, int]] = {}
+        self.recompute_local_initial: dict[tuple[int, int], Tensor] = {}
+
+
+def _is_megatron_checkpointing() -> bool:
+    mod = sys.modules.get("megatron.core.tensor_parallel.random")
+    if mod is None:
+        return False
+    fn = getattr(mod, "is_checkpointing", None)
+    return bool(fn()) if callable(fn) else False
 
 
 def set_gdn_trace_token_uid_hooks(hooks: Any | None) -> Any | None:
@@ -65,6 +87,8 @@ def set_gdn_trace_token_uid_hooks(hooks: Any | None) -> Any | None:
 def install_prefix_tree_gdn_hooks(model_chunks: Sequence[Any]) -> None:
     """Patch Megatron GatedDeltaNet modules to honor ART prefix-tree packing."""
 
+    ensure_blackwell_fwd_h_configs()
+    ensure_tilelang_varlen_bwd()
     gated_delta_net_type = _optional_gated_delta_net_type()
     if gated_delta_net_type is None:
         return
@@ -378,6 +402,11 @@ def _prefix_tree_forward(
         _mark_cp_layout_active(
             attention_bias, hidden_states, gdn=self, layout=input_layout
         )
+    recompute_local_initial_cache = (
+        _gdn_runtime_state(attention_bias).recompute_local_initial
+        if mark_layout and _is_megatron_checkpointing()
+        else None
+    )
     output = gdn_prefix_tree_forward(
         self,
         hidden_states,
@@ -388,6 +417,7 @@ def _prefix_tree_forward(
         input_layout=input_layout,
         output_layout=output_layout,
         require_prebuilt_plan=True,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
     return output
 
@@ -405,6 +435,7 @@ def gdn_prefix_tree_forward(
     require_prebuilt_plan: bool = False,
     input_layout: Literal["attention", "gdn"] = "attention",
     output_layout: Literal["attention", "gdn"] = "attention",
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run one GDN layer over ART prefix-tree packed rows."""
 
@@ -419,6 +450,7 @@ def gdn_prefix_tree_forward(
         require_prebuilt_plan=require_prebuilt_plan,
         input_layout=input_layout,
         output_layout=output_layout,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
 
 
@@ -435,6 +467,7 @@ def run_gdn_layer(
     require_prebuilt_plan: bool = False,
     input_layout: Literal["attention", "gdn"] = "attention",
     output_layout: Literal["attention", "gdn"] = "attention",
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run one production prefix-tree GDN layer."""
 
@@ -521,6 +554,7 @@ def run_gdn_layer(
             group=cp_group or _default_cp_group(execution_plan.cp_size),
             input_layout=input_layout,
             output_layout=output_layout,
+            recompute_local_initial_cache=recompute_local_initial_cache,
         )
     if input_layout != "attention" or output_layout != "attention":
         raise ValueError("GDN layout controls require a CP execution plan")
@@ -542,7 +576,7 @@ def _run_tree_prefixes(
         recurrent_g,
         recurrent_output,
         plan,
-        state_reference=hidden_states,
+        state_reference=qkv,
     )
     return _project_gdn_output(gdn, recurrent_output, gate, plan)
 
@@ -558,6 +592,7 @@ def _run_tree_depth_buckets(
     state_reference: Tensor,
     group: Any | None = None,
     cp_dependency: Tensor | None = None,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     state_cache = _TreeStateChunkCache(
         device=state_reference.device,
@@ -588,6 +623,7 @@ def _run_tree_depth_buckets(
                     cp_dependency=cp_dependency,
                     recurrent_cp=True,
                     scale_parent_state_gradient=1.0 / plan.cp_size,
+                    recompute_local_initial_cache=recompute_local_initial_cache,
                 )
 
         for bucket in buckets:
@@ -620,13 +656,15 @@ def _run_tree_bucket(
     cp_dependency: Tensor | None = None,
     recurrent_cp: bool = False,
     scale_parent_state_gradient: float | None = None,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
+    has_parent_state = _bucket_has_parent_state(bucket)
     parent_conv, parent_rec = state_cache.parent_states(
         gdn,
         bucket,
         state_reference=state_reference,
     )
-    if _bucket_has_parent_state(bucket):
+    if has_parent_state:
         parent_conv, parent_rec = _couple_parent_states(parent_conv, parent_rec)
         if scale_parent_state_gradient is not None:
             parent_conv = _scale_state_gradient(
@@ -644,29 +682,57 @@ def _run_tree_bucket(
         segment_qkv = _add_autograd_dependency(segment_qkv, cp_dependency)
         segment_beta = _add_autograd_dependency(segment_beta, cp_dependency)
         segment_g = _add_autograd_dependency(segment_g, cp_dependency)
-        parent_conv = _add_autograd_dependency(parent_conv, cp_dependency)
-        parent_rec = _add_autograd_dependency(parent_rec, cp_dependency)
-    segment_out, segment_conv, segment_rec = run_gdn_bucket(
-        bucket,
-        (segment_qkv, segment_beta, segment_g),
-        (parent_conv, parent_rec),
-        gdn=gdn,
-        group=group,
-        recurrent_cp=recurrent_cp,
-        output_final_state=bucket.needs_final_state or recurrent_cp,
-    )
+        if has_parent_state:
+            parent_conv = _add_autograd_dependency(parent_conv, cp_dependency)
+            parent_rec = _add_autograd_dependency(parent_rec, cp_dependency)
+    snapshot_plan = bucket.snapshot_plan
+    conv_snapshots: Tensor | None = None
+    rec_snapshots: Tensor | None = None
+    if snapshot_plan is not None:
+        (
+            segment_out,
+            segment_conv,
+            segment_rec,
+            conv_snapshots,
+            rec_snapshots,
+        ) = _run_gdn_bucket_with_snapshots(
+            bucket,
+            (segment_qkv, segment_beta, segment_g),
+            (parent_conv, parent_rec),
+            gdn=gdn,
+            group=group,
+            recurrent_cp=recurrent_cp,
+            output_final_state=bucket.needs_final_state,
+            recompute_local_initial_cache=recompute_local_initial_cache,
+        )
+    else:
+        segment_out, segment_conv, segment_rec = run_gdn_bucket(
+            bucket,
+            (segment_qkv, segment_beta, segment_g),
+            (parent_conv, parent_rec),
+            gdn=gdn,
+            group=group,
+            recurrent_cp=recurrent_cp,
+            output_final_state=bucket.needs_final_state,
+            recompute_local_initial_cache=recompute_local_initial_cache,
+        )
     if bucket.needs_final_state and (segment_conv is None or segment_rec is None):
         raise RuntimeError("tree GDN execution must return final states")
+    dep_tensors: list[Tensor | None] = [segment_out]
     if (
         bucket.needs_final_state
         and segment_conv is not None
         and segment_rec is not None
     ):
-        cp_dependency = _make_autograd_dependency(
-            segment_out, segment_conv, segment_rec
-        )
-    else:
-        cp_dependency = _make_autograd_dependency(segment_out)
+        dep_tensors.extend((segment_conv, segment_rec))
+    if (
+        snapshot_plan is not None
+        and snapshot_plan.snapshot_count > 0
+        and conv_snapshots is not None
+        and rec_snapshots is not None
+    ):
+        dep_tensors.extend((conv_snapshots, rec_snapshots))
+    cp_dependency = _make_autograd_dependency(*dep_tensors)
     recurrent_output = _scatter_bucket_recurrent_output(
         recurrent_output,
         bucket,
@@ -677,6 +743,14 @@ def _run_tree_bucket(
             bucket,
             cast(Tensor, segment_conv),
             cast(Tensor, segment_rec),
+        )
+    if snapshot_plan is not None and snapshot_plan.snapshot_count > 0:
+        if conv_snapshots is None or rec_snapshots is None:
+            raise RuntimeError("HLD snapshot bucket must return snapshot states")
+        state_cache.append_families(
+            snapshot_plan.snapshot_family_indices,
+            conv_snapshots,
+            rec_snapshots,
         )
     return recurrent_output, cp_dependency
 
@@ -873,10 +947,12 @@ def _select_state_rows(
 ) -> tuple[Tensor, ...]:
     source_rows = tuple(source_row for _, source_row in pairs)
     if len(set(source_rows)) == 1:
+        if len(source_rows) == 1:
+            return tuple(chunk.narrow(0, source_rows[0], 1) for chunk in chunks)
         return tuple(
-            chunk.narrow(0, source_rows[0], 1).expand(
-                len(source_rows), *tuple(chunk.shape[1:])
-            )
+            chunk.narrow(0, source_rows[0], 1)
+            .expand(len(source_rows), *tuple(chunk.shape[1:]))
+            .contiguous()
             for chunk in chunks
         )
     first_row = source_rows[0]
@@ -931,6 +1007,7 @@ def _run_cp_planned_prefixes_and_completions(
     group: Any,
     input_layout: Literal["attention", "gdn"],
     output_layout: Literal["attention", "gdn"],
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     if plan.attention_to_gdn is None or plan.gdn_to_attention is None:
         raise ValueError("CP GDN execution requires prebuilt exchange plans")
@@ -974,6 +1051,7 @@ def _run_cp_planned_prefixes_and_completions(
         state_reference=qkv,
         group=group,
         cp_dependency=cp_dependency,
+        recompute_local_initial_cache=recompute_local_initial_cache,
     )
     projected, out_bias = _project_cp_gdn_output(
         gdn,
@@ -1242,22 +1320,52 @@ def _hidden_layout_exchange_context(
     tp_rank = _tp_rank(projection)
     tp_cp_group = _default_tp_cp_group(plan.cp_size, tp_size)
     tp_cp_rank = _group_rank(tp_cp_group)
-    sharded_forward = shard_cp_exchange_plan_for_sequence_parallel(
-        forward_plan,
-        cp_rank=int(plan.cp_rank),
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        tp_cp_rank=tp_cp_rank,
-        device=_exchange_plan_device(forward_plan),
+    fwd_device = _exchange_plan_device(forward_plan)
+    bwd_device = _exchange_plan_device(backward_plan)
+    fwd_cache_key = (
+        int(plan.cp_rank),
+        tp_rank,
+        tp_size,
+        tp_cp_rank,
+        str(fwd_device),
     )
-    sharded_backward = shard_cp_exchange_plan_for_sequence_parallel(
-        backward_plan,
-        cp_rank=int(plan.cp_rank),
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        tp_cp_rank=tp_cp_rank,
-        device=_exchange_plan_device(backward_plan),
+    bwd_cache_key = (
+        int(plan.cp_rank),
+        tp_rank,
+        tp_size,
+        tp_cp_rank,
+        str(bwd_device),
     )
+    fwd_cache = getattr(forward_plan, "_sp_plan_cache", None)
+    sharded_forward = (
+        fwd_cache.get(fwd_cache_key) if isinstance(fwd_cache, dict) else None
+    )
+    if sharded_forward is None:
+        sharded_forward = shard_cp_exchange_plan_for_sequence_parallel(
+            forward_plan,
+            cp_rank=int(plan.cp_rank),
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_cp_rank=tp_cp_rank,
+            device=fwd_device,
+        )
+        if isinstance(fwd_cache, dict):
+            fwd_cache[fwd_cache_key] = sharded_forward
+    bwd_cache = getattr(backward_plan, "_sp_plan_cache", None)
+    sharded_backward = (
+        bwd_cache.get(bwd_cache_key) if isinstance(bwd_cache, dict) else None
+    )
+    if sharded_backward is None:
+        sharded_backward = shard_cp_exchange_plan_for_sequence_parallel(
+            backward_plan,
+            cp_rank=int(plan.cp_rank),
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_cp_rank=tp_cp_rank,
+            device=bwd_device,
+        )
+        if isinstance(bwd_cache, dict):
+            bwd_cache[bwd_cache_key] = sharded_backward
     return (
         sharded_forward.plan,
         sharded_backward.plan,
@@ -1580,8 +1688,10 @@ def _restore_hidden_from_cp_flat(
         )
     if int(flat.shape[0]) < token_count:
         padded = flat.new_zeros((token_count, hidden_size))
-        if int(flat.shape[0]) > 0:
-            padded[: int(flat.shape[0])] = flat
+        # Even an empty copy must retain the layout exchange's autograd edge.
+        # Otherwise an empty CP rank returns detached padding from a GDN island,
+        # and reentrant checkpoint backward has no differentiable outputs.
+        padded[: int(flat.shape[0])] = flat
         flat = padded
     return flat.reshape(batch_size, seq_len, hidden_size).transpose(0, 1).contiguous()
 
@@ -1690,10 +1800,10 @@ def _project_gdn_inputs(
     gate = gate.reshape(
         batch_size, seq_len, value_heads, gdn.value_head_dim
     ).contiguous()
-    beta = beta.reshape(batch_size, seq_len, value_heads).sigmoid().contiguous()
+    beta = beta.reshape(batch_size, seq_len, value_heads).float().sigmoid().contiguous()
     alpha = alpha.reshape(batch_size, seq_len, value_heads)
     recurrent_g = (
-        -gdn.A_log.exp() * F.softplus(alpha.float() + gdn.dt_bias)
+        -gdn.A_log.float().exp() * F.softplus(alpha.float() + gdn.dt_bias.float())
     ).contiguous()
     return qkv.contiguous(), gate, beta, recurrent_g
 
@@ -1709,15 +1819,39 @@ def _project_empty_gdn_inputs(
         seq_len *= int(getattr(gdn, "sp_size", 1))
     value_heads = _local_value_heads(gdn)
     qkv_width = (gdn.qk_dim * 2 + gdn.v_dim) // gdn.tp_size
+    config = getattr(gdn, "config", None)
+    proj_dtype = getattr(config, "params_dtype", None)
+    if not isinstance(proj_dtype, torch.dtype):
+        in_proj = _gdn_input_projection(gdn)
+        weight = getattr(in_proj, "weight", None)
+        proj_dtype = weight.dtype if isinstance(weight, Tensor) else hidden_states.dtype
     dependency = hidden_states.sum() * 0
-    qkv = hidden_states.new_zeros((batch_size, seq_len, qkv_width)) + dependency
-    gate = (
-        hidden_states.new_zeros((batch_size, seq_len, value_heads, gdn.value_head_dim))
-        + dependency
+    proj_dependency = dependency.to(dtype=proj_dtype)
+    g_dependency = dependency.to(dtype=torch.float32)
+    qkv = (
+        hidden_states.new_zeros((batch_size, seq_len, qkv_width), dtype=proj_dtype)
+        + proj_dependency
     )
-    beta = hidden_states.new_zeros((batch_size, seq_len, value_heads)) + dependency
+    gate = (
+        hidden_states.new_zeros(
+            (batch_size, seq_len, value_heads, gdn.value_head_dim),
+            dtype=proj_dtype,
+        )
+        + proj_dependency
+    )
+    beta = (
+        hidden_states.new_zeros(
+            (batch_size, seq_len, value_heads),
+            dtype=torch.float32,
+        )
+        + g_dependency
+    )
     recurrent_g = (
-        hidden_states.new_zeros((batch_size, seq_len, value_heads)) + dependency
+        hidden_states.new_zeros(
+            (batch_size, seq_len, value_heads),
+            dtype=torch.float32,
+        )
+        + g_dependency
     )
     return (
         qkv.contiguous(),
@@ -2038,7 +2172,6 @@ def _apply_explicit_norm(
     weight = getattr(module, weight_name, None)
     if not isinstance(weight, Tensor):
         return x
-    x_dtype = x.dtype
     x_float = x.float()
     eps = float(getattr(module, "eps", getattr(config, "layernorm_epsilon", 1e-5)))
     normalization = getattr(module, "normalization", None)
@@ -2066,7 +2199,7 @@ def _apply_explicit_norm(
     bias = getattr(module, bias_name, None)
     if isinstance(bias, Tensor):
         normed = normed + bias.float()
-    return normed.to(dtype=x_dtype)
+    return normed.to(dtype=weight.dtype)
 
 
 def _gdn_uses_sequence_parallel(gdn: Any | None) -> bool:
@@ -2231,6 +2364,7 @@ def run_gdn_bucket(
     group: Any | None = None,
     recurrent_cp: bool = False,
     output_final_state: bool = True,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     _disable_reentrant_te_linear_transpose_cache(gdn)
     qkv, beta, recurrent_g = projected_streams
@@ -2323,6 +2457,16 @@ def run_gdn_bucket(
     if recurrent_cp:
         if group is None:
             raise ValueError("CP recurrent GDN bucket requires a process group")
+        precomputed_local_initial: Tensor | None = None
+        capture_local_initial: list[Tensor] | None = None
+        cache_key = (id(gdn), id(bucket))
+        if recompute_local_initial_cache is not None:
+            if torch.is_grad_enabled():
+                precomputed_local_initial = recompute_local_initial_cache.pop(
+                    cache_key, None
+                )
+            else:
+                capture_local_initial = []
         recurrent_out, recurrent_final = chunk_gated_delta_rule_native_cp(
             query,
             key,
@@ -2335,7 +2479,11 @@ def run_gdn_bucket(
             cu_seqlens=bucket.cu_seqlens,
             cu_seqlens_cpu=bucket.cu_seqlens_cpu,
             lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
+            precomputed_local_initial=precomputed_local_initial,
+            capture_local_initial=capture_local_initial,
         )
+        if recompute_local_initial_cache is not None and capture_local_initial:
+            recompute_local_initial_cache[cache_key] = capture_local_initial[0]
     else:
         recurrent_out, recurrent_final = _chunk_gated_delta_rule(
             query,
@@ -2369,6 +2517,206 @@ def run_gdn_bucket(
                 chain_gradient_dependency,
             )
     return recurrent_out, conv_final, recurrent_final
+
+
+def _extract_conv_snapshots(
+    raw_qkv: Tensor,
+    conv_snapshot_token_ends: Tensor,
+    *,
+    tail_width: int,
+) -> Tensor:
+    """Gather differentiable causal-conv tail windows `[M, C, K - 1]` from raw pre-conv qkv."""
+    num_snapshots = int(conv_snapshot_token_ends.numel())
+    channels = int(raw_qkv.shape[1])
+    if num_snapshots == 0 or tail_width == 0:
+        return raw_qkv.new_zeros((num_snapshots, channels, tail_width))
+    if tail_width > FLA_CHUNK_SIZE:
+        raise ValueError(
+            f"GDN HLD conv snapshot tail_width={tail_width} exceeds FLA_CHUNK_SIZE={FLA_CHUNK_SIZE}"
+        )
+    offsets = torch.arange(
+        -tail_width,
+        0,
+        device=raw_qkv.device,
+        dtype=torch.long,
+    )
+    gather_indices = (
+        conv_snapshot_token_ends.to(device=raw_qkv.device, dtype=torch.long).unsqueeze(
+            1
+        )
+        + offsets.unsqueeze(0)
+    ).reshape(-1)
+    gathered = raw_qkv.index_select(0, gather_indices)
+    return (
+        gathered.reshape(num_snapshots, tail_width, channels)
+        .transpose(1, 2)
+        .contiguous()
+    )
+
+
+def _run_gdn_bucket_with_snapshots(
+    bucket: GdnSegmentBucketPlan,
+    projected_streams: tuple[Tensor, Tensor, Tensor],
+    parent_states: tuple[Tensor, Tensor],
+    *,
+    gdn: Any,
+    group: Any | None = None,
+    recurrent_cp: bool = False,
+    output_final_state: bool = False,
+    recompute_local_initial_cache: dict[tuple[int, int], Tensor] | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor, Tensor]:
+    """Run an HLD bucket with fused chunk-boundary recurrent & conv snapshots."""
+    snapshot_plan = bucket.snapshot_plan
+    if snapshot_plan is None:
+        raise ValueError("_run_gdn_bucket_with_snapshots requires bucket.snapshot_plan")
+    _disable_reentrant_te_linear_transpose_cache(gdn)
+    qkv, beta, recurrent_g = projected_streams
+    conv_initial, recurrent_initial = parent_states
+    token_count = int(qkv.shape[0]) if qkv.ndim == 2 else -1
+    batch_size = int(bucket.segment_count)
+    if qkv.ndim != 2 or token_count != int(bucket.real_token_count):
+        raise ValueError(
+            "GDN HLD snapshot bucket requires compact projected streams matching "
+            f"bucket.real_token_count={bucket.real_token_count}, got {tuple(qkv.shape)}"
+        )
+    if (
+        int(conv_initial.shape[0]) != batch_size
+        or int(recurrent_initial.shape[0]) != batch_size
+    ):
+        raise ValueError(
+            f"parent state batch must match bucket segment count {batch_size}"
+        )
+
+    # Extract causal-conv tails from RAW pre-conv qkv so backward autograd adds
+    # light-child conv tail gradients directly onto raw_qkv[b - (K - 1) : b].
+    conv_snapshots = _extract_conv_snapshots(
+        qkv,
+        snapshot_plan.conv_snapshot_token_ends,
+        tail_width=int(conv_initial.shape[-1]),
+    )
+
+    conv_output_final_state = output_final_state
+    chain_conv_final: Tensor | None = None
+    chain_gradient_dependency: Tensor | None = None
+    if recurrent_cp:
+        conv_initial, chain_conv_final, chain_gradient_dependency = (
+            _chain_conv_initial_and_final(
+                qkv,
+                bucket.cu_seqlens_cpu,
+                bucket.lengths_by_rank_cpu,
+                conv_initial,
+                group=group,
+                output_final_state=output_final_state,
+            )
+        )
+        conv_output_final_state = False
+
+    qkv, conv_final = _causal_conv1d_packed_varlen_with_state(
+        gdn,
+        qkv,
+        conv_initial,
+        bucket.cu_seqlens,
+        output_final_state=conv_output_final_state,
+    )
+    if recurrent_cp:
+        conv_final = chain_conv_final
+
+    query, key, value, beta, recurrent_g = _prepare_packed_recurrent_inputs_fused(
+        qkv,
+        beta,
+        recurrent_g,
+        key_heads=_local_key_heads(gdn),
+        value_heads=_local_value_heads(gdn),
+        key_dim=int(gdn.key_head_dim),
+        value_dim=int(gdn.value_head_dim),
+    )
+    if gdn.use_qk_l2norm:
+        query = _l2norm(query.contiguous())
+        key = _l2norm(key.contiguous())
+
+    if recurrent_cp:
+        if group is None:
+            raise ValueError("CP recurrent GDN bucket requires a process group")
+        precomputed_local_initial: Tensor | None = None
+        capture_local_initial: list[Tensor] | None = None
+        cache_key = (id(gdn), id(bucket))
+        if recompute_local_initial_cache is not None:
+            if torch.is_grad_enabled():
+                precomputed_local_initial = recompute_local_initial_cache.pop(
+                    cache_key, None
+                )
+            else:
+                capture_local_initial = []
+        recurrent_out, recurrent_final, recurrent_snapshots = (
+            chunk_gated_delta_rule_native_cp_with_snapshots(
+                query,
+                key,
+                value,
+                g=recurrent_g,
+                beta=beta,
+                initial_state=recurrent_initial,
+                group=group,
+                output_final_state=output_final_state,
+                snapshot_slot_by_chunk=snapshot_plan.snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=snapshot_plan.final_snapshot_slot_by_seq,
+                num_snapshots=snapshot_plan.snapshot_count,
+                cu_seqlens=bucket.cu_seqlens,
+                cu_seqlens_cpu=bucket.cu_seqlens_cpu,
+                lengths_by_rank_cpu=bucket.lengths_by_rank_cpu,
+                precomputed_local_initial=precomputed_local_initial,
+                capture_local_initial=capture_local_initial,
+            )
+        )
+        if recompute_local_initial_cache is not None and capture_local_initial:
+            recompute_local_initial_cache[cache_key] = capture_local_initial[0]
+    else:
+        from .fla_hld_kernels import chunk_gated_delta_rule_with_snapshots
+
+        recurrent_out, recurrent_final, recurrent_snapshots = (
+            chunk_gated_delta_rule_with_snapshots(
+                query,
+                key,
+                value,
+                g=recurrent_g,
+                beta=beta,
+                initial_state=recurrent_initial,
+                output_final_state=output_final_state,
+                cu_seqlens=bucket.cu_seqlens,
+                cu_seqlens_cpu=bucket.cu_seqlens_cpu,
+                snapshot_slot_by_chunk=snapshot_plan.snapshot_slot_by_chunk,
+                final_snapshot_slot_by_seq=snapshot_plan.final_snapshot_slot_by_seq,
+                num_snapshots=snapshot_plan.snapshot_count,
+            )
+        )
+
+    if chain_gradient_dependency is not None:
+        recurrent_out = _add_autograd_dependency(
+            recurrent_out,
+            chain_gradient_dependency,
+        )
+        if conv_final is not None:
+            conv_final = _add_autograd_dependency(conv_final, chain_gradient_dependency)
+        if recurrent_final is not None:
+            recurrent_final = _add_autograd_dependency(
+                recurrent_final,
+                chain_gradient_dependency,
+            )
+        if snapshot_plan.snapshot_count > 0:
+            conv_snapshots = _add_autograd_dependency(
+                conv_snapshots,
+                chain_gradient_dependency,
+            )
+            recurrent_snapshots = _add_autograd_dependency(
+                recurrent_snapshots,
+                chain_gradient_dependency,
+            )
+    return (
+        recurrent_out,
+        conv_final,
+        recurrent_final,
+        conv_snapshots,
+        recurrent_snapshots,
+    )
 
 
 def _chain_conv_initial_and_final(
@@ -2611,13 +2959,17 @@ class _ConvTailScan(torch.autograd.Function):
                 "conv tail source maps must be [segments, tail_width], got "
                 f"{tuple(source_ids.shape)} and {tuple(source_pos.shape)}"
             )
+        parent_initial = parent_initial.contiguous()
+        tails_by_rank = tails_by_rank.contiguous()
+        source_ids = source_ids.contiguous()
+        source_pos = source_pos.contiguous()
         output = torch.empty_like(parent_initial)
         block_c = 256
         _conv_tail_scan_kernel[(segments, triton.cdiv(channels, block_c))](
             parent_initial,
             tails_by_rank,
-            source_ids.contiguous(),
-            source_pos.contiguous(),
+            source_ids,
+            source_pos,
             output,
             segments,
             channels,
@@ -2847,7 +3199,167 @@ def _l2norm(x: Tensor) -> Tensor:
     return dynamic_l2norm(x)
 
 
+class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
+    """Local-bucket FLA gated-delta recurrence unified on ``use_exp2=False``.
+
+    Matches ``fla_cp._NativeCpChunkGatedDeltaRule`` so depth-0 CP chains and
+    depth >= 1 local buckets execute the same fused intra-chunk kernel and
+    natural-exp recurrence math without ``use_exp2`` drift.
+    """
+
+    @staticmethod
+    @torch.amp.custom_fwd(device_type="cuda")
+    def forward(
+        ctx: Any,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        scale: float,
+        initial_state: Tensor | None,
+        output_final_state: bool,
+        cu_seqlens: Tensor | None,
+        cu_seqlens_cpu: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_fwd
+        from fla.ops.utils import prepare_chunk_indices
+
+        from ..segmented_gdn import _ACTIVE as native_gdn_reductions_active
+
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = g.contiguous()
+        beta = beta.contiguous()
+        if initial_state is not None:
+            initial_state = initial_state.contiguous()
+        if cu_seqlens is not None:
+            cu_seqlens = cu_seqlens.contiguous()
+
+        device_ctx = torch.cuda.device(q.device) if q.is_cuda else nullcontext()
+        with device_ctx:
+            chunk_indices = (
+                prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+                if cu_seqlens is not None
+                else None
+            )
+            g_c, o, a_mat, final_state, init_out, _ = chunk_gated_delta_rule_fwd(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                use_exp2=False,
+            )
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            g_c,
+            beta,
+            a_mat,
+            init_out,
+            cu_seqlens,
+            chunk_indices,
+        )
+        ctx.scale = scale
+        ctx._art_native_gdn_reductions = native_gdn_reductions_active.get()
+        return o.to(q.dtype), final_state
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
+        from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_bwd
+
+        from ..segmented_gdn import _ACTIVE as native_gdn_reductions_active
+
+        q, k, v, g_c, beta, a_mat, init_s, cu_sl, c_idx = ctx.saved_tensors
+        do = grad_outputs[0]
+        if do is None:
+            do = v.new_zeros(v.shape)
+        else:
+            do = do.contiguous()
+        dht = grad_outputs[1]
+        if dht is not None:
+            dht = dht.contiguous()
+
+        token = native_gdn_reductions_active.set(
+            getattr(ctx, "_art_native_gdn_reductions", False)
+        )
+        device_ctx = torch.cuda.device(q.device) if q.is_cuda else nullcontext()
+        ensure_tilelang_varlen_bwd()
+        try:
+            with device_ctx:
+                dq, dk, dv, db, dg, dh0, _, _ = chunk_gated_delta_rule_bwd(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g_c,
+                    beta=beta,
+                    A=a_mat,
+                    scale=ctx.scale,
+                    initial_state=init_s,
+                    do=do,
+                    dht=dht,
+                    cu_seqlens=cu_sl,
+                    chunk_indices=c_idx,
+                    use_exp2=False,
+                )
+        finally:
+            native_gdn_reductions_active.reset(token)
+        return (
+            dq.to(q),
+            dk.to(k),
+            dv.to(v),
+            dg.to(g_c),
+            db.to(beta),
+            None,
+            dh0,
+            None,
+            None,
+            None,
+        )
+
+
 def _chunk_gated_delta_rule(*args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
+    ensure_blackwell_fwd_h_configs()
+    ensure_tilelang_varlen_bwd()
+    if (
+        len(args) == 3
+        and not bool(kwargs.get("use_qk_l2norm_in_kernel", False))
+        and not bool(kwargs.get("head_first", False))
+        and not bool(kwargs.get("use_exp2", False))
+        and kwargs.get("cp_context") is None
+        and not bool(kwargs.get("transpose_state_layout", False))
+        and not bool(kwargs.get("use_gate_in_kernel", False))
+        and "g" in kwargs
+        and "beta" in kwargs
+    ):
+        q, k, v = args
+        scale = kwargs.get("scale")
+        if scale is None:
+            scale = float(k.shape[-1] ** -0.5)
+        initial_state = kwargs.get("initial_state")
+        if initial_state is not None and not initial_state.is_contiguous():
+            initial_state = initial_state.contiguous()
+        return _UnifiedChunkGatedDeltaRule.apply(
+            q,
+            k,
+            v,
+            kwargs["g"],
+            kwargs["beta"],
+            float(scale),
+            initial_state,
+            bool(kwargs.get("output_final_state", False)),
+            kwargs.get("cu_seqlens"),
+            kwargs.get("cu_seqlens_cpu"),
+        )
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     except ImportError as exc:

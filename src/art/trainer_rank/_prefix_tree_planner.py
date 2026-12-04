@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import heapq
 from itertools import combinations
 import json
 import struct
@@ -30,6 +31,8 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, overload
 import torch
 
 if TYPE_CHECKING:
+    from art.megatron.vision import ImageInput
+
     from ._planner_cost import ReRanker
 
 Fingerprint: TypeAlias = str
@@ -39,11 +42,13 @@ FixedPointScore: TypeAlias = int | tuple[int, ...]
 _TREE_SCHEMA_VERSION = 2
 _LAYOUT_SCHEMA_VERSION = 2
 _PARTITION_SCHEMA_VERSION = 1
+GDN_CP_PREFIX_TREE_CHUNK_SIZE = 64
 
 
 _U64 = struct.Struct("<Q")
 _I64 = struct.Struct("<q")
 _TOKEN_ROW_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_token_row.v2\0"
+_MULTIMODAL_ROW_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_multimodal_row.v1\0"
 _TOKEN_ROWS_FINGERPRINT_DOMAIN = b"art.trainer_rank.canonical_token_rows.v2\0"
 
 
@@ -59,30 +64,50 @@ def _fingerprint(payload: object) -> Fingerprint:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def canonical_token_row_fingerprint(tokens: Iterable[int]) -> Fingerprint:
+def canonical_token_row_fingerprint(
+    tokens: Iterable[int],
+    *,
+    images: Sequence[ImageInput] = (),
+) -> Fingerprint:
     """Hash one token row with an explicit, cross-process int64 encoding.
 
     Tensor rows take a vectorized path that produces byte-identical digests:
     little-endian int64 element bytes followed by the element count.
+    When ``images`` is non-empty, folds each image span's
+    ``(offset, num_tokens, grid_thw, sha256)`` into a domain-separated digest.
     """
 
     digest = hashlib.sha256()
-    digest.update(_TOKEN_ROW_FINGERPRINT_DOMAIN)
+    digest.update(
+        _MULTIMODAL_ROW_FINGERPRINT_DOMAIN if images else _TOKEN_ROW_FINGERPRINT_DOMAIN
+    )
     if isinstance(tokens, torch.Tensor):
         row = tokens.detach().reshape(-1).cpu().to(dtype=torch.long).contiguous()
         digest.update(row.numpy().astype("<i8", copy=False).tobytes())
         digest.update(_U64.pack(int(row.numel())))
-        return digest.hexdigest()
-    count = 0
-    for token in tokens:
-        value = int(token)
-        if value < -(1 << 63) or value >= 1 << 63:
-            raise ValueError(f"token ID is outside signed int64: {value}")
-        digest.update(_I64.pack(value))
-        count += 1
-    # Length suffixing distinguishes the domain even if the encoding changes
-    # to a variable-width representation in a future schema.
-    digest.update(_U64.pack(count))
+    else:
+        count = 0
+        for token in tokens:
+            value = int(token)
+            if value < -(1 << 63) or value >= 1 << 63:
+                raise ValueError(f"token ID is outside signed int64: {value}")
+            digest.update(_I64.pack(value))
+            count += 1
+        # Length suffixing distinguishes the domain even if the encoding changes
+        # to a variable-width representation in a future schema.
+        digest.update(_U64.pack(count))
+    if images:
+        ordered = sorted(images, key=lambda img: (img.offset, img.num_tokens))
+        digest.update(_U64.pack(len(ordered)))
+        for img in ordered:
+            digest.update(_U64.pack(img.offset))
+            digest.update(_U64.pack(img.num_tokens))
+            digest.update(_U64.pack(img.grid_thw[0]))
+            digest.update(_U64.pack(img.grid_thw[1]))
+            digest.update(_U64.pack(img.grid_thw[2]))
+            sha_bytes = img.sha256.encode("utf-8")
+            digest.update(_U64.pack(len(sha_bytes)))
+            digest.update(sha_bytes)
     return digest.hexdigest()
 
 
@@ -234,6 +259,34 @@ class LayoutCandidate:
     effective_span_thresholds: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class CanonicalPrefixDFSOrder:
+    """Canonical DFS leaf permutation and sharing metadata for one group."""
+
+    order: tuple[int, ...]
+    has_shared_prefix: bool
+    has_proper_shared_subtree: bool
+
+
+def _terminal_sequence_indices(
+    sequence_count: int,
+    segments: Sequence[CanonicalSegment],
+) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    terminal_segment_indices: list[int | None] = [None] * sequence_count
+    for segment in segments:
+        for sequence_index in segment.sequence_indices:
+            terminal_segment_indices[sequence_index] = segment.index
+    if any(index is None for index in terminal_segment_indices):
+        raise AssertionError("canonical tree does not cover every sequence")
+    terminal_values = tuple(
+        int(index) for index in terminal_segment_indices if index is not None
+    )
+    sequences_by_terminal: list[list[int]] = [[] for _ in segments]
+    for sequence_index, terminal_index in enumerate(terminal_values):
+        sequences_by_terminal[terminal_index].append(sequence_index)
+    return terminal_values, tuple(tuple(indices) for indices in sequences_by_terminal)
+
+
 def _finalize_canonical_prefix_tree(
     *,
     sequence_lengths: tuple[int, ...],
@@ -266,25 +319,14 @@ def _finalize_canonical_prefix_tree(
             "structure": structure_fingerprint,
         }
     )
-    terminal_segment_indices: list[int | None] = [None] * len(sequence_lengths)
-    for segment in segments:
-        for sequence_index in segment.sequence_indices:
-            terminal_segment_indices[sequence_index] = segment.index
-    if any(index is None for index in terminal_segment_indices):
-        raise AssertionError("canonical tree does not cover every sequence")
-    terminal_values = tuple(
-        int(index) for index in terminal_segment_indices if index is not None
+    terminal_values, sequences_by_terminal = _terminal_sequence_indices(
+        len(sequence_lengths), segments
     )
-    sequences_by_terminal: list[list[int]] = [[] for _ in segments]
-    for sequence_index, terminal_index in enumerate(terminal_values):
-        sequences_by_terminal[terminal_index].append(sequence_index)
     return CanonicalPrefixTree(
         sequence_lengths=sequence_lengths,
         segments=segments,
         terminal_segment_indices=terminal_values,
-        sequence_indices_by_terminal=tuple(
-            tuple(indices) for indices in sequences_by_terminal
-        ),
+        sequence_indices_by_terminal=sequences_by_terminal,
         decision_indices=tuple(
             segment.index for segment in segments if segment.shareable
         ),
@@ -295,35 +337,59 @@ def _finalize_canonical_prefix_tree(
     )
 
 
-def build_canonical_prefix_tree(
-    sequences: Iterable[Sequence[int] | torch.Tensor],
-) -> CanonicalPrefixTree:
-    """Build a full radix tree iteratively, with no depth limit.
+def canonical_prefix_tree_chunk_size(*, uses_gdn: bool, cp_size: int) -> int:
+    """Return shared-prefix alignment granularity for canonical radix trees.
 
-    The input order is semantic: sequence indices and first-seen sibling order
-    are retained.  Parents are always emitted before children, which permits
-    all subsequent transforms to remain iterative as well.
-
-    Token equality is the only thing the tree needs from the token values, so
-    each shared-segment scan is one vectorized comparison over the active
-    rows' candidate span rather than a per-position Python loop; the result is
-    identical to the scalar algorithm.
+    FLA's gated-delta recurrence uses 64-token WY chunks. On ``CP == 1``,
+    ``_build_chunk_aligned_cp1_tree_buckets`` aligns shared prefixes during GDN
+    bucket construction; on ``CP > 1`` with GDN, aligning shared prefix splits
+    to 64-token boundaries in the canonical radix tree ensures no WY chunk is
+    ever split mid-chunk across ranks or tree depth boundaries.
     """
 
-    rows = tuple(_token_row(sequence) for sequence in sequences)
-    if not rows:
+    return GDN_CP_PREFIX_TREE_CHUNK_SIZE if uses_gdn and cp_size > 1 else 1
+
+
+def _normalize_canonical_prefix_rows(
+    sequences: Iterable[Sequence[int] | torch.Tensor],
+    *,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+) -> tuple[
+    tuple[torch.Tensor, ...],
+    tuple[torch.Tensor, ...],
+    tuple[tuple[ImageInput, ...], ...],
+]:
+    raw_rows = tuple(_token_row(sequence) for sequence in sequences)
+    if not raw_rows:
         raise ValueError("a canonical prefix tree requires at least one sequence")
-    if any(int(row.numel()) == 0 for row in rows):
+    if any(int(row.numel()) == 0 for row in raw_rows):
         raise ValueError("prefix-tree sequences must not be empty")
 
+    if images is not None and any(images):
+        from art.megatron.vision import encode_image_aware_token_rows
+
+        images_by_seq = tuple(tuple(seq_images) for seq_images in images)
+        rows = encode_image_aware_token_rows(raw_rows, images_by_seq)
+    else:
+        images_by_seq = tuple(() for _ in raw_rows)
+        rows = raw_rows
+    return raw_rows, rows, images_by_seq
+
+
+def _build_canonical_prefix_segments(
+    rows: Sequence[torch.Tensor],
+    *,
+    chunk_size: int = 1,
+) -> tuple[tuple[int, ...], tuple[CanonicalSegment, ...]]:
     lengths = tuple(int(row.numel()) for row in rows)
+    row_views = tuple(memoryview(row.numpy()) for row in rows)
     segments: list[CanonicalSegment] = []
     tasks: list[tuple[tuple[int, ...], int, int | None]] = [
         (tuple(range(len(rows))), 0, None)
     ]
     while tasks:
         indices, start, parent_index = tasks.pop()
-        active = tuple(index for index in indices if lengths[index] > start)
+        active = tuple([index for index in indices if lengths[index] > start])
         if not active:
             continue
         depth = 1 if parent_index is None else segments[parent_index].depth + 1
@@ -341,18 +407,61 @@ def build_canonical_prefix_tree(
             )
             continue
 
-        shared_end = min(lengths[index] for index in active)
+        shared_end = lengths[active[0]]
+        for index in active[1:]:
+            row_len = lengths[index]
+            if row_len < shared_end:
+                shared_end = row_len
         cursor = start
         if shared_end > start:
-            span = torch.stack([rows[index][start:shared_end] for index in active])
-            mismatch = (span[1:] != span[0]).any(dim=0)
-            first_mismatch = torch.nonzero(mismatch)
-            cursor = start + (
-                int(first_mismatch[0, 0])
-                if first_mismatch.numel()
-                else shared_end - start
-            )
-        if cursor > start:
+            ref = row_views[active[0]]
+            first_token = ref[start]
+            all_match_first = True
+            for index in active[1:]:
+                if row_views[index][start] != first_token:
+                    all_match_first = False
+                    break
+            if all_match_first:
+                limit = shared_end
+                for index in active[1:]:
+                    row_view = row_views[index]
+                    if (
+                        limit - start <= 256
+                        and row_view[start + 1 : limit] == ref[start + 1 : limit]
+                    ):
+                        continue
+                    lo = start + 1
+                    hi = limit
+                    step = 1
+                    while lo < hi:
+                        probe = lo + step
+                        if probe > hi:
+                            probe = hi
+                        if row_view[lo:probe] == ref[lo:probe]:
+                            lo = probe
+                            step <<= 1
+                        else:
+                            hi = probe
+                            break
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if row_view[lo : mid + 1] == ref[lo : mid + 1]:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    limit = lo
+                    if limit == start + 1:
+                        break
+                cursor = limit
+        all_terminate = cursor > start and all(
+            lengths[index] == cursor for index in active
+        )
+        aligned_cursor = (
+            cursor
+            if all_terminate
+            else start + ((cursor - start) // chunk_size) * chunk_size
+        )
+        if aligned_cursor > start:
             segment_index = len(segments)
             segments.append(
                 CanonicalSegment(
@@ -360,30 +469,125 @@ def build_canonical_prefix_tree(
                     parent_index=parent_index,
                     sequence_indices=active,
                     start=start,
-                    end=cursor,
+                    end=aligned_cursor,
                     depth=depth,
                 )
             )
-            tasks.append((active, cursor, segment_index))
+            if not all_terminate:
+                tasks.append((active, aligned_cursor, segment_index))
             continue
 
-        # Preserve first-seen sibling order.  Pushing in reverse makes the
-        # explicit stack produce the same order as a deterministic DFS.
+        # When 0 <= cursor - start < chunk_size, branch at `cursor` so
+        # sequences ending at `cursor` peel off together as a deduplicated
+        # terminal leaf group (no continuing children, so no chunk split) and
+        # continuing sequences group by their diverging token.
+        branch_pos = cursor
         groups: dict[int, list[int]] = {}
-        sibling_tokens: list[int] = []
+        leaves: list[int] = []
         for sequence_index in active:
-            token = int(rows[sequence_index][start])
-            if token not in groups:
-                groups[token] = []
-                sibling_tokens.append(token)
-            groups[token].append(sequence_index)
-        for token in reversed(sibling_tokens):
-            tasks.append((tuple(groups[token]), start, parent_index))
+            if lengths[sequence_index] == branch_pos:
+                leaves.append(sequence_index)
+            else:
+                token = int(row_views[sequence_index][branch_pos])
+                groups.setdefault(token, []).append(sequence_index)
 
+        # Within this checkpoint group, visit the shorter terminal first, then
+        # the branches in token order. Keep the original indices for unpacking.
+        for token in sorted(groups, reverse=True):
+            tasks.append((tuple(groups[token]), start, parent_index))
+        if leaves:
+            tasks.append((tuple(leaves), start, parent_index))
+
+    del row_views
+    return lengths, tuple(segments)
+
+
+def canonical_prefix_tree_dfs_order(
+    sequences: Iterable[Sequence[int] | torch.Tensor],
+    *,
+    chunk_size: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+) -> CanonicalPrefixDFSOrder:
+    """Compute canonical DFS leaf order without hashing row fingerprints.
+
+    Produces the exact same leaf permutation as iterating
+    ``build_canonical_prefix_tree(...).sequence_indices_by_terminal``,
+    visiting siblings in token order and retaining input order among duplicates.
+    """
+
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    _raw_rows, rows, _images_by_seq = _normalize_canonical_prefix_rows(
+        sequences, images=images
+    )
+    sequence_count = len(rows)
+    if sequence_count == 1:
+        return CanonicalPrefixDFSOrder(
+            order=(0,),
+            has_shared_prefix=False,
+            has_proper_shared_subtree=False,
+        )
+    lengths, segments = _build_canonical_prefix_segments(rows, chunk_size=chunk_size)
+    _, sequences_by_terminal = _terminal_sequence_indices(len(lengths), segments)
+    order = tuple(
+        index
+        for terminal_indices in sequences_by_terminal
+        for index in terminal_indices
+    )
+    has_shared_prefix = False
+    has_proper_shared_subtree = False
+    for segment in segments:
+        count = len(segment.sequence_indices)
+        if count > 1:
+            has_shared_prefix = True
+            if count < sequence_count:
+                has_proper_shared_subtree = True
+                break
+    return CanonicalPrefixDFSOrder(
+        order=order,
+        has_shared_prefix=has_shared_prefix,
+        has_proper_shared_subtree=has_proper_shared_subtree,
+    )
+
+
+def build_canonical_prefix_tree(
+    sequences: Iterable[Sequence[int] | torch.Tensor],
+    *,
+    chunk_size: int = 1,
+    images: Sequence[Sequence[ImageInput]] | None = None,
+) -> CanonicalPrefixTree:
+    """Build a full radix tree iteratively, with no depth limit.
+
+    Sequence indices refer to input rows. Parents precede children, and
+    distinct siblings follow token order, so permutations within a checkpoint
+    group produce the same physical layout.
+
+    When ``chunk_size > 1``, every multi-sequence internal shared prefix
+    segment length is floored to a multiple of ``chunk_size`` so downstream
+    chunked kernels (such as FLA's 64-token GDN WY chunks on ``CP > 1``) never
+    split a chunk mid-way across a shared-prefix boundary. Exact full-sequence
+    duplicate leaves have no continuing child segments and are deduplicated as
+    a single terminal shared leaf without splitting any chunk.
+
+    When ``images`` is provided and non-empty, image positions are mapped to
+    image-hash-aware virtual keys so distinct images of identical dimensions
+    never share prefix-tree nodes.
+    """
+
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+
+    raw_rows, rows, images_by_seq = _normalize_canonical_prefix_rows(
+        sequences, images=images
+    )
+    lengths, segments = _build_canonical_prefix_segments(rows, chunk_size=chunk_size)
     return _finalize_canonical_prefix_tree(
         sequence_lengths=lengths,
-        segments=tuple(segments),
-        row_fingerprints=tuple(canonical_token_row_fingerprint(row) for row in rows),
+        segments=segments,
+        row_fingerprints=tuple(
+            canonical_token_row_fingerprint(row, images=seq_images)
+            for row, seq_images in zip(raw_rows, images_by_seq, strict=True)
+        ),
     )
 
 
@@ -555,28 +759,130 @@ def effective_span_decisions(
     return frozenset(selected)
 
 
+def _iter_effective_span_transitions(
+    tree: CanonicalPrefixTree,
+    *,
+    include_decisions: bool = True,
+) -> Iterator[tuple[int, DecisionSet | None]]:
+    """Yield every exact transition threshold (and optionally decision set).
+
+    For any integer threshold ``t``, ``effective_span_decisions(tree, t)`` is
+    constant until ``t`` exceeds the minimum effective span among currently
+    selected decision nodes. Advancing ``t`` directly to ``min_span + 1`` and
+    incrementally re-evaluating only affected subtrees visits every distinct
+    effective-span layout exactly once, avoiding ``O(D^2)`` redundant
+    ancestor-pair breakpoints on deep variable-turn trees.
+    """
+
+    decisions = tree.decision_indices
+    if not decisions:
+        yield (1, frozenset() if include_decisions else None)
+        return
+
+    d_count = len(decisions)
+    pos_by_seg = {seg_idx: pos for pos, seg_idx in enumerate(decisions)}
+    nearest_dec = [-1] * len(tree.segments)
+    dec_parent = [-1] * d_count
+    dec_children: list[list[int]] = [[] for _ in range(d_count)]
+    dec_ends = [0] * d_count
+    for segment in tree.segments:
+        parent_pos = (
+            -1 if segment.parent_index is None else nearest_dec[segment.parent_index]
+        )
+        pos = pos_by_seg.get(segment.index)
+        if pos is not None:
+            dec_parent[pos] = parent_pos
+            if parent_pos >= 0:
+                dec_children[parent_pos].append(pos)
+            dec_ends[pos] = segment.end
+            nearest_dec[segment.index] = pos
+        else:
+            nearest_dec[segment.index] = parent_pos
+
+    selected = [False] * d_count
+    nearest_end = [0] * d_count
+    cur_span = [-1] * d_count
+    active_set: set[int] = set()
+    heap: list[tuple[int, int]] = []
+
+    for i in range(d_count):
+        parent_pos = dec_parent[i]
+        start = 0 if parent_pos < 0 else nearest_end[parent_pos]
+        end = dec_ends[i]
+        span = end - start
+        if span >= 1:
+            selected[i] = True
+            nearest_end[i] = end
+            cur_span[i] = span
+            heapq.heappush(heap, (span, i))
+            if include_decisions:
+                active_set.add(decisions[i])
+        else:
+            nearest_end[i] = start
+
+    yield (1, frozenset(active_set) if include_decisions else None)
+
+    while heap:
+        while heap and (not selected[heap[0][1]] or cur_span[heap[0][1]] != heap[0][0]):
+            heapq.heappop(heap)
+        if not heap:
+            break
+        min_span = heap[0][0]
+        threshold = min_span + 1
+        dirty: list[int] = []
+        in_dirty: set[int] = set()
+        while heap and heap[0][0] <= min_span:
+            span_val, node = heapq.heappop(heap)
+            if selected[node] and cur_span[node] == span_val and node not in in_dirty:
+                dirty.append(node)
+                in_dirty.add(node)
+        heapq.heapify(dirty)
+        while dirty:
+            node = heapq.heappop(dirty)
+            in_dirty.discard(node)
+            parent_pos = dec_parent[node]
+            start = 0 if parent_pos < 0 else nearest_end[parent_pos]
+            end = dec_ends[node]
+            span = end - start
+            old_sel = selected[node]
+            new_sel = span >= threshold
+            old_near = nearest_end[node]
+            new_near = end if new_sel else start
+            selected[node] = new_sel
+            nearest_end[node] = new_near
+            if new_sel:
+                cur_span[node] = span
+                heapq.heappush(heap, (span, node))
+                if include_decisions and not old_sel:
+                    active_set.add(decisions[node])
+            else:
+                cur_span[node] = -1
+                if include_decisions and old_sel:
+                    active_set.discard(decisions[node])
+            if new_near != old_near:
+                for child in dec_children[node]:
+                    if child not in in_dirty:
+                        in_dirty.add(child)
+                        heapq.heappush(dirty, child)
+        yield (threshold, frozenset(active_set) if include_decisions else None)
+
+
 def effective_span_breakpoints(tree: CanonicalPrefixTree) -> tuple[int, ...]:
     """Return every distinct transition threshold for effective-span policy.
 
-    A node's span can begin at any selected ancestor, so transitions include
-    every positive node-to-decision-ancestor distance plus one.  This finite
-    family covers all nonnegative integer thresholds without imposing a tree
-    depth bound or sweeping all token positions.
+    Advances directly across exact effective-span transition thresholds so
+    every layout reachable by ``effective_span_decisions(tree, t)`` for any
+    nonnegative integer ``t`` is covered without imposing a tree depth bound
+    or enumerating redundant ``O(D^2)`` ancestor-pair distances.
     """
 
-    transitions = {1}
-    decisions = set(tree.decision_indices)
-    for index in tree.decision_indices:
-        segment = tree.segments[index]
-        transitions.add(segment.end + 1)
-        ancestor = segment.parent_index
-        while ancestor is not None:
-            if ancestor in decisions:
-                span = segment.end - tree.segments[ancestor].end
-                if span > 0:
-                    transitions.add(span + 1)
-            ancestor = tree.segments[ancestor].parent_index
-    return tuple(sorted(transitions))
+    return tuple(
+        threshold
+        for threshold, _decisions in _iter_effective_span_transitions(
+            tree,
+            include_decisions=False,
+        )
+    )
 
 
 def _uniform_decisions(tree: CanonicalPrefixTree, depth: int) -> DecisionSet:
@@ -633,9 +939,13 @@ def prefix_tree_layout_candidates(
     for depth in range(2, maximum_depth + 1):
         add(_uniform_decisions(tree, depth), f"uniform_depth_{depth}")
 
-    for threshold in effective_span_breakpoints(tree):
+    for threshold, decisions in _iter_effective_span_transitions(
+        tree,
+        include_decisions=True,
+    ):
+        assert decisions is not None
         add(
-            effective_span_decisions(tree, threshold),
+            decisions,
             f"minimum_effective_span_{threshold}",
             threshold=threshold,
         )
@@ -833,15 +1143,19 @@ def select_prefix_tree_layout(
 
 
 __all__ = [
+    "CanonicalPrefixDFSOrder",
     "CanonicalPrefixTree",
     "CanonicalSegment",
     "DecisionSet",
     "Fingerprint",
     "FixedPointScore",
+    "GDN_CP_PREFIX_TREE_CHUNK_SIZE",
     "LayoutCandidate",
     "PlannedSegment",
     "PrefixTreeLayout",
     "build_canonical_prefix_tree",
+    "canonical_prefix_tree_chunk_size",
+    "canonical_prefix_tree_dfs_order",
     "effective_span_breakpoints",
     "effective_span_decisions",
     "iter_all_prefix_tree_layouts",

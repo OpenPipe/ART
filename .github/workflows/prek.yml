@@ -217,6 +217,9 @@ jobs:
           megatron_runtime/.venv/bin/python -c "import megatron.core.packed_seq_params"
           megatron_runtime/.venv/bin/python -m pytest --nbval --current-env --tb=short \
             tests/unit/test_fla_cp_transition.py \
+            tests/unit/test_cp_scaling_optimizations.py \
+            tests/unit/test_cp_tree_aligned_chunking.py \
+            tests/unit/test_context_parallel_folded_assignment.py \
             tests/unit/test_megatron_reference_logprobs.py \
             tests/unit/test_preprocessing_tokenize.py::test_gemma4_normalizes_json_tool_arguments_for_mapping_template \
             tests/unit/test_moe_routing_replay.py \
@@ -226,6 +229,7 @@ jobs:
             tests/unit/test_prefix_tree_attention_builder.py \
             tests/unit/test_prefix_tree_grad_parity.py \
             tests/unit/test_prefix_tree_packing.py \
+            tests/unit/test_trainer_rank_cp_model_state.py \
             tests/unit/test_trainer_rank_handoff_budget.py \
             tests/unit/test_qwen35_adapter_config.py \
             tests/unit/test_trainer_rank_physical_reserve.py \
@@ -239,6 +243,11 @@ jobs:
             tests/unit/test_trainer_rank_adapter_gradient_memory.py \
             tests/unit/test_trainer_rank_slot_memory.py \
             tests/unit/test_trainer_rank_moe_memory.py \
+            tests/unit/test_moe_caller_cp_coverage.py \
+            tests/unit/test_moe_caller_cp_invariants.py \
+            tests/unit/test_moe_caller_cp_ownership.py \
+            tests/unit/test_moe_caller_report_replay.py \
+            tests/unit/test_moe_long_root_caller.py \
             tests/unit/test_trainer_rank_head_memory.py \
             tests/unit/test_trainer_rank_eager_head_memory.py::test_optional_stats_refusal_keeps_capacity_separate_from_lower_bound \
             tests/unit/test_grouped_planner_replay.py \
@@ -255,6 +264,19 @@ jobs:
             tests/unit/test_canonical_numerics.py \
             tests/unit/test_segmented_expert_lora.py \
             tests/unit/test_segmented_gdn.py \
+            tests/unit/test_gdn_empty_shards.py \
+            tests/unit/test_gdn_cp_radix_correctness.py \
+            tests/unit/test_gdn_hld_decomposition.py \
+            tests/unit/test_gdn_planner_depth_epochs.py \
+            tests/unit/test_glm53_prototype.py \
+            tests/unit/test_glm53_support.py \
+            tests/unit/test_moe_router_compile_invariance.py \
+            tests/unit/test_prefix_tree_chunk_alignment.py \
+            tests/unit/test_fp32_residual.py \
+            tests/unit/test_megatron_runtime_invariants.py \
+            tests/unit/test_nccl_batched_p2p.py \
+            tests/unit/test_fast_weight_loader.py \
+            tests/unit/test_shared_expert_gate_invariance.py \
             tests/unit/test_segmented_router.py \
             tests/unit/test_lora_layouts.py \
             tests/unit/test_trainer_rank_forward_profile.py \
@@ -282,14 +304,18 @@ jobs:
             --deselect=tests/unit/test_trainer_rank_cache_recovery.py::test_dense_cp_exact_demand_fits_after_recovery \
             --deselect=tests/unit/test_trainer_rank_cache_recovery.py::test_dense_cp_exact_demand_refuses_after_recovery \
             --deselect=tests/unit/test_trainer_rank_eager_head_memory.py::test_optional_stats_refusal_keeps_capacity_separate_from_lower_bound \
+            --ignore=tests/unit/test_cp_tree_aligned_chunking.py \
+            --ignore=tests/unit/test_context_parallel_folded_assignment.py \
             --ignore=tests/unit/test_megatron_reference_logprobs.py \
             --ignore=tests/unit/test_moe_routing_replay.py \
             --ignore=tests/unit/test_moe_routing_real_path.py \
+            --ignore=tests/unit/test_moe_router_compile_invariance.py \
             --ignore=tests/unit/test_pipeline_trainer_local_backend.py \
             --ignore=tests/unit/test_prefix_tree.py \
             --ignore=tests/unit/test_prefix_tree_attention_builder.py \
             --ignore=tests/unit/test_prefix_tree_grad_parity.py \
             --ignore=tests/unit/test_prefix_tree_packing.py \
+            --ignore=tests/unit/test_trainer_rank_cp_model_state.py \
             --ignore=tests/unit/test_trainer_rank_handoff_budget.py \
             --ignore=tests/unit/test_qwen35_adapter_config.py \
             --ignore=tests/unit/test_trainer_rank_physical_reserve.py \
@@ -303,11 +329,19 @@ jobs:
             --ignore=tests/unit/test_trainer_rank_adapter_gradient_memory.py \
             --ignore=tests/unit/test_trainer_rank_slot_memory.py \
             --ignore=tests/unit/test_trainer_rank_moe_memory.py \
+            --ignore=tests/unit/test_moe_caller_cp_coverage.py \
+            --ignore=tests/unit/test_moe_caller_cp_invariants.py \
+            --ignore=tests/unit/test_moe_caller_cp_ownership.py \
+            --ignore=tests/unit/test_moe_caller_report_replay.py \
+            --ignore=tests/unit/test_moe_long_root_caller.py \
             --ignore=tests/unit/test_trainer_rank_head_memory.py \
             --ignore=tests/unit/test_grouped_planner_replay.py \
             --ignore=tests/unit/test_canonical_numerics.py \
             --ignore=tests/unit/test_segmented_expert_lora.py \
             --ignore=tests/unit/test_segmented_gdn.py \
+            --ignore=tests/unit/test_gdn_empty_shards.py \
+            --ignore=tests/unit/test_fp32_residual.py \
+            --ignore=tests/unit/test_megatron_runtime_invariants.py \
             --ignore=tests/unit/test_segmented_router.py \
             --ignore=tests/unit/test_lora_layouts.py \
             --ignore=tests/unit/test_trainer_rank_forward_profile.py \

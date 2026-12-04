@@ -56,7 +56,6 @@ def test_parse_prefix_tree_row_rejects_non_contiguous_group() -> None:
 def test_gdn_tree_parser_accepts_nested_tree() -> None:
     pytest.importorskip("megatron.core.packed_seq_params")
     from art.megatron.gdn.gdn_prefix_tree import (
-        GdnPlannerConfig,
         build_gdn_rank_execution_plan,
         parse_gdn_prefix_tree_segments,
     )
@@ -78,17 +77,27 @@ def test_gdn_tree_parser_accepts_nested_tree() -> None:
 
     assert spec.tree_parent_indices == (-1, 0, 1, 1, 0)
     assert spec.tree_depths == (0, 1, 2, 2, 1)
+    # HLD collapses this 3-leaf depth-3 comb into 2 epochs:
+    # Epoch 0 runs the heavy spine [0 -> 1 -> 2], and Epoch 1 replays shared <64-tok
+    # prefixes for the two light leaves [3, 4] with output_mask=False on replayed tokens.
     assert [
         sum(bucket.segment_count for bucket in buckets)
         for buckets in plan.tree_segment_buckets_by_depth
-    ] == [0, 2, 2]
+    ] == [1, 2]
+    spine_bucket = plan.tree_segment_buckets_by_depth[0][0]
+    assert spine_bucket.parent_indices is not None
+    assert spine_bucket.parent_indices.tolist() == [-1]
+    assert spine_bucket.family_indices.tolist() == [2]
+    assert spine_bucket.position_indices.tolist() == [0, 1, 2, 3]
+    assert spine_bucket.output_mask is None
+
     child_bucket = plan.tree_segment_buckets_by_depth[1][0]
     assert child_bucket.parent_indices is not None
     assert child_bucket.parent_indices.tolist() == [-1, -1]
-    assert child_bucket.family_indices.tolist() == [1, 4]
-    assert child_bucket.position_indices.tolist() == [0, 1, 2, 0, 5]
+    assert child_bucket.family_indices.tolist() == [4, 3]
+    assert child_bucket.position_indices.tolist() == [0, 5, 0, 1, 2, 4]
     assert child_bucket.output_mask is not None
-    assert child_bucket.output_mask.tolist() == [True, True, True, False, True]
+    assert child_bucket.output_mask.tolist() == [False, True, False, False, False, True]
 
 
 def test_gdn_tree_parser_accepts_zero_depth_roots() -> None:
@@ -132,10 +141,15 @@ def test_gdn_tree_planner_splits_leaf_and_internal_final_state_buckets() -> None
         parse_gdn_prefix_tree_segments,
     )
 
+    # 5-leaf depth-3 tree (two branching subtrees + one depth-1 leaf) has
+    # HLD epochs == raw depth (3 == 3), so the planner takes the level-by-level
+    # path where depth 1 mixes internal nodes and a leaf in the same bucket.
     pack = prefix_tree_pack(
         (
             torch.tensor([1, 2, 3, 4, 7]),
             torch.tensor([1, 2, 3, 4, 8]),
+            torch.tensor([1, 2, 9, 10, 11]),
+            torch.tensor([1, 2, 9, 10, 12]),
             torch.tensor([1, 2, 5, 6]),
         ),
         max_depth=2,

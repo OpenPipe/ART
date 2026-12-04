@@ -9,7 +9,7 @@ from torch.nn.attention.flex_attention import BlockMask
 from art.megatron.flex_attn.compiled import normalize_sparse_block_size
 from art.megatron.prefix_tree import parse_prefix_tree_row
 
-from .types import AttnMaskKind, FlexMaskSpec
+from .types import AttnMaskKind, FlexMaskSpec, LazyAttnSlices
 
 _INVALID_ABS = -(1 << 63)
 _INVALID_ENTER = -1
@@ -23,6 +23,7 @@ class PreparedBlockMaskContext:
     group_enter_np: np.ndarray
     group_exit_np: np.ndarray
     input_pos_np: np.ndarray | None = None
+    group_parent_enter_np: np.ndarray | None = None
 
 
 def _build_interval_mask_mod(
@@ -89,6 +90,36 @@ def _build_interval_mask_mod(
         delta = q_pos_tensor[query_idx] - k_pos_tensor[kv_idx]
         return allowed & (delta >= 0) & (delta < int(sliding_window))
 
+    if sliding_window is None:
+        setattr(
+            mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+            ),
+        )
+        setattr(mask_mod, "_art_sliding_window", None)
+    else:
+        assert q_pos_tensor is not None and k_pos_tensor is not None
+        setattr(
+            mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+                q_pos_tensor,
+                k_pos_tensor,
+            ),
+        )
+        setattr(mask_mod, "_art_sliding_window", int(sliding_window))
+
     return mask_mod
 
 
@@ -135,195 +166,6 @@ def _select_with_invalid_np(
     return selected
 
 
-def _refine_interval_blocks(
-    *,
-    partial_blocks: np.ndarray,
-    full_blocks: np.ndarray,
-    q_abs: np.ndarray,
-    k_abs: np.ndarray,
-    q_enter: np.ndarray,
-    k_enter: np.ndarray,
-    k_exit: np.ndarray,
-    q_block: int,
-    k_block: int,
-) -> None:
-    if not bool((partial_blocks | full_blocks).any()):
-        return
-
-    q_abs_blocks = _block_matrix(
-        q_abs,
-        block_size=q_block,
-        block_count=int(partial_blocks.shape[0]),
-        fill_value=_INVALID_ABS,
-    )
-    q_enter_blocks = _block_matrix(
-        q_enter,
-        block_size=q_block,
-        block_count=int(partial_blocks.shape[0]),
-        fill_value=_INVALID_ENTER,
-    )
-    k_abs_blocks = _block_matrix(
-        k_abs,
-        block_size=k_block,
-        block_count=int(partial_blocks.shape[1]),
-        fill_value=_INVALID_ABS,
-    )
-    k_enter_blocks = _block_matrix(
-        k_enter,
-        block_size=k_block,
-        block_count=int(partial_blocks.shape[1]),
-        fill_value=_INVALID_ENTER,
-    )
-    k_exit_blocks = _block_matrix(
-        k_exit,
-        block_size=k_block,
-        block_count=int(partial_blocks.shape[1]),
-        fill_value=_INVALID_EXIT,
-    )
-
-    q_valid = (q_abs_blocks >= 0) & (q_enter_blocks >= 0)
-    k_valid = (
-        (k_abs_blocks >= 0) & (k_enter_blocks >= 0) & (k_exit_blocks > k_enter_blocks)
-    )
-    q_all_valid = q_valid.all(axis=1)
-    k_all_valid = k_valid.all(axis=1)
-    q_min_abs = np.where(q_valid, q_abs_blocks, np.iinfo(np.int64).max).min(axis=1)
-    q_min_enter = np.where(
-        q_valid,
-        q_enter_blocks,
-        np.iinfo(np.int64).max,
-    ).min(axis=1)
-    q_max_enter = np.where(q_valid, q_enter_blocks, _INVALID_ENTER).max(axis=1)
-    k_max_abs = np.where(k_valid, k_abs_blocks, _INVALID_ABS).max(axis=1)
-    k_max_enter = np.where(k_valid, k_enter_blocks, _INVALID_ENTER).max(axis=1)
-    k_min_exit = np.where(k_valid, k_exit_blocks, np.iinfo(np.int64).max).min(axis=1)
-    safe_full = (
-        q_all_valid[:, None]
-        & k_all_valid[None, :]
-        & (q_min_abs[:, None] >= k_max_abs[None, :])
-        & (k_max_enter[None, :] <= q_min_enter[:, None])
-        & (q_max_enter[:, None] < k_min_exit[None, :])
-    )
-    candidate_blocks = partial_blocks | (full_blocks & ~safe_full)
-    q_indices, k_indices = np.nonzero(candidate_blocks)
-    if int(q_indices.size) == 0:
-        return
-
-    rows = np.arange(int(k_valid.shape[0]))
-    first_valid_offsets = k_valid.argmax(axis=1)
-    first_enter = k_enter_blocks[rows, first_valid_offsets]
-    first_exit = k_exit_blocks[rows, first_valid_offsets]
-    k_single_interval = k_valid.any(axis=1) & (
-        (~k_valid)
-        | (
-            (k_enter_blocks == first_enter[:, None])
-            & (k_exit_blocks == first_exit[:, None])
-        )
-    ).all(axis=1)
-
-    single_pair = k_single_interval[k_indices]
-    if bool(single_pair.any()):
-        single_q = q_indices[single_pair]
-        single_k = k_indices[single_pair]
-        q_abs_selected = q_abs_blocks[single_q]
-        q_enter_selected = q_enter_blocks[single_q]
-        in_subtree = (
-            q_valid[single_q]
-            & (q_enter_selected >= first_enter[single_k, None])
-            & (q_enter_selected < first_exit[single_k, None])
-        )
-        max_abs_in_subtree = np.where(
-            in_subtree,
-            q_abs_selected,
-            _INVALID_ABS,
-        ).max(axis=1)
-        k_min_abs = np.where(k_valid, k_abs_blocks, np.iinfo(np.int64).max).min(axis=1)
-        has_any = max_abs_in_subtree >= k_min_abs[single_k]
-
-        is_full = (
-            has_any
-            & q_all_valid[single_q]
-            & k_all_valid[single_k]
-            & (q_min_abs[single_q] >= k_max_abs[single_k])
-            & (first_enter[single_k] <= q_min_enter[single_q])
-            & (q_max_enter[single_q] < first_exit[single_k])
-        )
-        partial_blocks[single_q, single_k] = has_any & ~is_full
-        full_blocks[single_q, single_k] = is_full
-
-    intervals_by_k: dict[int, tuple[tuple[int, int, int], ...]] = {}
-
-    def k_intervals(k_idx: int) -> tuple[tuple[int, int, int], ...]:
-        cached = intervals_by_k.get(k_idx)
-        if cached is not None:
-            return cached
-        min_abs_by_interval: dict[tuple[int, int], int] = {}
-        for abs_value, enter_value, exit_value in zip(
-            k_abs_blocks[k_idx, k_valid[k_idx]],
-            k_enter_blocks[k_idx, k_valid[k_idx]],
-            k_exit_blocks[k_idx, k_valid[k_idx]],
-            strict=True,
-        ):
-            key = (int(enter_value), int(exit_value))
-            prior = min_abs_by_interval.get(key)
-            min_abs_by_interval[key] = (
-                int(abs_value) if prior is None else min(prior, int(abs_value))
-            )
-        cached = tuple(
-            (enter, exit, min_abs)
-            for (enter, exit), min_abs in min_abs_by_interval.items()
-        )
-        intervals_by_k[k_idx] = cached
-        return cached
-
-    for q_idx, k_idx in zip(
-        q_indices[~single_pair],
-        k_indices[~single_pair],
-        strict=True,
-    ):
-        q_valid_row = q_valid[q_idx]
-        intervals = k_intervals(int(k_idx))
-        has_any = False
-        if bool(q_valid_row.any()) and intervals:
-            q_abs_row = q_abs_blocks[q_idx]
-            q_enter_row = q_enter_blocks[q_idx]
-            for enter, exit, min_abs in intervals:
-                in_subtree = q_valid_row & (q_enter_row >= enter) & (q_enter_row < exit)
-                if bool(in_subtree.any()) and int(q_abs_row[in_subtree].max()) >= int(
-                    min_abs
-                ):
-                    has_any = True
-                    break
-        is_full = (
-            has_any
-            and bool(q_all_valid[q_idx])
-            and bool(k_all_valid[k_idx])
-            and int(q_min_abs[q_idx]) >= int(k_max_abs[k_idx])
-            and int(k_max_enter[k_idx]) <= int(q_min_enter[q_idx])
-            and int(q_max_enter[q_idx]) < int(k_min_exit[k_idx])
-        )
-        partial_blocks[q_idx, k_idx] = has_any and not is_full
-        full_blocks[q_idx, k_idx] = bool(is_full)
-
-
-def _is_strictly_increasing(values: np.ndarray) -> bool:
-    return int(values.size) <= 1 or bool(np.all(values[1:] > values[:-1]))
-
-
-def _block_min_max(
-    values: np.ndarray,
-    starts: np.ndarray,
-    ends: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    mins = np.empty(starts.shape, dtype=values.dtype)
-    maxes = np.empty(starts.shape, dtype=values.dtype)
-    for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
-        block = values[int(start) : int(end)]
-        mins[index] = block.min()
-        maxes[index] = block.max()
-    return mins, maxes
-
-
 def _block_matrix(
     values: np.ndarray,
     *,
@@ -336,13 +178,14 @@ def _block_matrix(
     return padded.reshape(block_count, block_size)
 
 
-def _build_group_interval_arrays(
+def _build_group_interval_arrays_with_parents(
     *,
     row_tree,
     length: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     enter_by_group: dict[int, int] = {}
     exit_by_group: dict[int, int] = {}
+    parent_enter_list: list[int] = []
     segment_by_group = {segment.group_id: segment for segment in row_tree.segments}
     children_by_group: dict[int, list[int]] = {}
     roots: list[int] = []
@@ -352,21 +195,26 @@ def _build_group_interval_arrays(
         else:
             roots.append(segment.group_id)
 
-    next_enter = 0
-
-    def visit(group_id: int) -> None:
-        nonlocal next_enter
-        enter_by_group[group_id] = next_enter
-        next_enter += 1
-        children = children_by_group.get(group_id, [])
-        children.sort(key=lambda child: segment_by_group[child].start)
-        for child_group_id in children:
-            visit(child_group_id)
-        exit_by_group[group_id] = next_enter
-
     roots.sort(key=lambda root: segment_by_group[root].start)
-    for root_group_id in roots:
-        visit(root_group_id)
+    next_enter = 0
+    stack: list[tuple[int, int, bool]] = [
+        (root_group_id, -1, False) for root_group_id in reversed(roots)
+    ]
+    while stack:
+        group_id, parent_enter, exiting = stack.pop()
+        if exiting:
+            exit_by_group[group_id] = next_enter
+            continue
+        enter_id = next_enter
+        enter_by_group[group_id] = enter_id
+        parent_enter_list.append(parent_enter)
+        next_enter += 1
+        stack.append((group_id, parent_enter, True))
+        children = children_by_group.get(group_id)
+        if children:
+            children.sort(key=lambda child: segment_by_group[child].start)
+            for child_group_id in reversed(children):
+                stack.append((child_group_id, enter_id, False))
 
     enter_by_token = np.full((length,), _INVALID_ENTER, dtype=np.int64)
     exit_by_token = np.full((length,), _INVALID_EXIT, dtype=np.int64)
@@ -376,7 +224,194 @@ def _build_group_interval_arrays(
     if int(row_tree.valid_tokens) < int(length):
         enter_by_token[int(row_tree.valid_tokens) :] = next_enter
         exit_by_token[int(row_tree.valid_tokens) :] = next_enter + 1
+        parent_enter_list.append(-1)
+    return (
+        enter_by_token,
+        exit_by_token,
+        np.asarray(parent_enter_list, dtype=np.int64),
+    )
+
+
+def _build_group_interval_arrays(
+    *,
+    row_tree,
+    length: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    enter_by_token, exit_by_token, _parent_enter = (
+        _build_group_interval_arrays_with_parents(
+            row_tree=row_tree,
+            length=length,
+        )
+    )
     return enter_by_token, exit_by_token
+
+
+def _parent_enter_array(context: PreparedBlockMaskContext) -> np.ndarray:
+    if context.group_parent_enter_np is not None:
+        return context.group_parent_enter_np
+    valid = (context.group_enter_np >= 0) & (
+        context.group_exit_np > context.group_enter_np
+    )
+    if not bool(valid.any()):
+        return np.empty((0,), dtype=np.int64)
+    enters = context.group_enter_np[valid]
+    exits = context.group_exit_np[valid]
+    num_groups = int(enters.max()) + 1
+    exit_by_enter = np.full((num_groups,), -1, dtype=np.int64)
+    exit_by_enter[enters] = exits
+    parent_enter = np.full((num_groups,), -1, dtype=np.int64)
+    anc_stack: list[tuple[int, int]] = []
+    for enter_id in range(num_groups):
+        exit_id = int(exit_by_enter[enter_id])
+        if exit_id <= enter_id:
+            continue
+        while anc_stack and anc_stack[-1][1] <= enter_id:
+            anc_stack.pop()
+        if anc_stack:
+            parent_enter[enter_id] = anc_stack[-1][0]
+        anc_stack.append((enter_id, exit_id))
+    return parent_enter
+
+
+def _reduce_block_group_extrema(
+    block_ids: np.ndarray,
+    group_ids: np.ndarray,
+    abs_values: np.ndarray,
+    *,
+    num_groups: int,
+    take_max: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if int(block_ids.size) <= 1:
+        return block_ids, group_ids, abs_values
+    keys = block_ids * num_groups + group_ids
+    reducer = np.maximum.reduceat if take_max else np.minimum.reduceat
+    changes = np.flatnonzero(keys[1:] != keys[:-1]) + 1
+    run_starts = np.empty(int(changes.size) + 1, dtype=np.int64)
+    run_starts[0] = 0
+    run_starts[1:] = changes
+    run_keys = keys[run_starts]
+    run_extrema = reducer(abs_values, run_starts)
+    if int(run_keys.size) <= 1 or bool(np.all(run_keys[1:] > run_keys[:-1])):
+        return block_ids[run_starts], group_ids[run_starts], run_extrema
+    order = np.argsort(run_keys, kind="mergesort")
+    sorted_keys = run_keys[order]
+    sorted_extrema = run_extrema[order]
+    u_changes = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
+    u_starts = np.empty(int(u_changes.size) + 1, dtype=np.int64)
+    u_starts[0] = 0
+    u_starts[1:] = u_changes
+    u_keys = sorted_keys[u_starts]
+    u_extrema = reducer(sorted_extrema, u_starts)
+    return u_keys // num_groups, u_keys % num_groups, u_extrema
+
+
+def _compute_tree_has_any_blocks(
+    *,
+    q_abs: np.ndarray,
+    k_abs: np.ndarray,
+    q_enter: np.ndarray,
+    k_enter: np.ndarray,
+    k_exit: np.ndarray,
+    parent_enter: np.ndarray,
+    q_block: int,
+    k_block: int,
+    q_blocks: int,
+    k_blocks: int,
+) -> np.ndarray:
+    num_groups = int(parent_enter.size)
+    if num_groups == 0 or q_blocks == 0 or k_blocks == 0:
+        return np.zeros((q_blocks, k_blocks), dtype=bool)
+    valid_q_pos = np.flatnonzero((q_abs >= 0) & (q_enter >= 0))
+    valid_k_pos = np.flatnonzero((k_abs >= 0) & (k_enter >= 0) & (k_exit > k_enter))
+    if int(valid_q_pos.size) == 0 or int(valid_k_pos.size) == 0:
+        return np.zeros((q_blocks, k_blocks), dtype=bool)
+
+    u_qb, u_qg, u_q_max = _reduce_block_group_extrema(
+        valid_q_pos // q_block,
+        q_enter[valid_q_pos],
+        q_abs[valid_q_pos],
+        num_groups=num_groups,
+        take_max=True,
+    )
+    u_kb, u_kg, u_k_min = _reduce_block_group_extrema(
+        valid_k_pos // k_block,
+        k_enter[valid_k_pos],
+        k_abs[valid_k_pos],
+        num_groups=num_groups,
+        take_max=False,
+    )
+
+    q_own_bits = [0] * num_groups
+    u_qb_list = u_qb.tolist()
+    u_qg_list = u_qg.tolist()
+    u_q_max_list = u_q_max.tolist()
+    for qb_val, g_val in zip(u_qb_list, u_qg_list, strict=True):
+        q_own_bits[g_val] |= 1 << qb_val
+
+    q_strict_bits = [0] * num_groups
+    parent_list = parent_enter.tolist()
+    for g_val in range(num_groups - 1, -1, -1):
+        sub = q_own_bits[g_val] | q_strict_bits[g_val]
+        if sub:
+            p_val = parent_list[g_val]
+            if p_val >= 0:
+                q_strict_bits[p_val] |= sub
+
+    has_any_bits = [0] * k_blocks
+    u_kb_list = u_kb.tolist()
+    u_kg_list = u_kg.tolist()
+    u_k_min_list = u_k_min.tolist()
+    for kb_val, g_val in zip(u_kb_list, u_kg_list, strict=True):
+        bits = q_strict_bits[g_val]
+        if bits:
+            has_any_bits[kb_val] |= bits
+
+    n_bytes = (q_blocks + 7) // 8
+    raw = b"".join(bits.to_bytes(n_bytes, "little") for bits in has_any_bits)
+    unpacked = np.unpackbits(
+        np.frombuffer(raw, dtype=np.uint8).reshape(k_blocks, n_bytes),
+        axis=1,
+        bitorder="little",
+    )[:, :q_blocks]
+    tree_has_any = np.array(unpacked.T, dtype=bool, copy=True)
+
+    q_by_g: dict[int, list[tuple[int, int]]] = {}
+    for qb_val, g_val, qmax_val in zip(u_qb_list, u_qg_list, u_q_max_list, strict=True):
+        q_by_g.setdefault(g_val, []).append((qb_val, qmax_val))
+    k_by_g: dict[int, list[tuple[int, int]]] = {}
+    for kb_val, g_val, kmin_val in zip(u_kb_list, u_kg_list, u_k_min_list, strict=True):
+        if g_val in q_by_g:
+            k_by_g.setdefault(g_val, []).append((kb_val, kmin_val))
+    for g_val, k_entries in k_by_g.items():
+        q_entries = q_by_g[g_val]
+        if len(q_entries) == 1 and len(k_entries) == 1:
+            qb_val, qmax_val = q_entries[0]
+            kb_val, kmin_val = k_entries[0]
+            if qmax_val >= kmin_val:
+                tree_has_any[qb_val, kb_val] = True
+        else:
+            qbs = np.fromiter(
+                (entry[0] for entry in q_entries),
+                dtype=np.int64,
+                count=len(q_entries),
+            )
+            qmaxs = np.fromiter(
+                (entry[1] for entry in q_entries),
+                dtype=np.int64,
+                count=len(q_entries),
+            )
+            kbs = np.fromiter(
+                (entry[0] for entry in k_entries),
+                dtype=np.int64,
+                count=len(k_entries),
+            )
+            kmins = np.fromiter(
+                (entry[1] for entry in k_entries),
+                dtype=np.int64,
+                count=len(k_entries),
+            )
+            tree_has_any[np.ix_(qbs, kbs)] |= qmaxs[:, None] >= kmins[None, :]
+    return tree_has_any
 
 
 def _build_sparse_block_mask(
@@ -390,9 +425,6 @@ def _build_sparse_block_mask(
     q_block, k_block = block_size
     q_blocks = (int(spec.q_len) + q_block - 1) // q_block
     k_blocks = (int(spec.k_len) + k_block - 1) // k_block
-    partial_blocks = np.zeros((q_blocks, k_blocks), dtype=bool)
-    full_blocks = np.zeros((q_blocks, k_blocks), dtype=bool)
-    touch_counts = np.zeros((q_blocks, k_blocks), dtype=np.int16)
     q_abs_tensor = spec.exact_mask.q_token_indices.detach().to(
         device="cpu",
         dtype=torch.int64,
@@ -403,8 +435,6 @@ def _build_sparse_block_mask(
     )
     q_abs = q_abs_tensor.numpy()
     k_abs = k_abs_tensor.numpy()
-    q_abs_sorted = _is_strictly_increasing(q_abs[q_abs >= 0])
-    k_abs_sorted = _is_strictly_increasing(k_abs[k_abs >= 0])
     q_enter = _select_with_invalid_np(
         context.group_enter_np,
         q_abs,
@@ -454,127 +484,139 @@ def _build_sparse_block_mask(
             "Cannot build a CP attention block mask without stage slices"
         )
 
-    for slice_ in spec.slices:
-        q_start = max(0, int(slice_.q_range.start))
-        q_end = min(int(spec.q_len), int(slice_.q_range.end))
-        k_start = max(0, int(slice_.k_range.start))
-        k_end = min(int(spec.k_len), int(slice_.k_range.end))
-        q_block_indices = np.arange(
-            q_start // q_block,
-            (q_end + q_block - 1) // q_block,
-            dtype=np.int64,
-        )
-        k_block_indices = np.arange(
-            k_start // k_block,
-            (k_end + k_block - 1) // k_block,
-            dtype=np.int64,
-        )
-        if int(q_block_indices.size) == 0 or int(k_block_indices.size) == 0:
-            continue
-        q_block_start = q_block_indices * q_block
-        q_block_end_raw = (q_block_indices + 1) * q_block
-        q_block_end = np.minimum(q_block_end_raw, int(spec.q_len))
-        k_block_start = k_block_indices * k_block
-        k_block_end_raw = (k_block_indices + 1) * k_block
-        k_block_end = np.minimum(k_block_end_raw, int(spec.k_len))
-        q_overlap_start = np.maximum(
-            q_block_start,
-            q_start,
-        )
-        q_overlap_end = np.minimum(
-            q_block_end,
-            q_end,
-        )
-        k_overlap_start = np.maximum(
-            k_block_start,
-            k_start,
-        )
-        k_overlap_end = np.minimum(
-            k_block_end,
-            k_end,
-        )
-        q_is_full = (q_overlap_start == q_block_start) & (
-            q_overlap_end == q_block_end_raw
-        )
-        k_is_full = (k_overlap_start == k_block_start) & (
-            k_overlap_end == k_block_end_raw
-        )
-        covers_block = q_is_full[:, None] & k_is_full[None, :]
-        if sliding_window is None:
-            window_has_any = None
-            window_is_full = None
-        else:
-            assert q_pos is not None and k_pos is not None
-            q_pos_min, q_pos_max = _block_min_max(
-                q_pos,
-                q_overlap_start,
-                q_overlap_end,
-            )
-            k_pos_min, k_pos_max = _block_min_max(
-                k_pos,
-                k_overlap_start,
-                k_overlap_end,
-            )
-            window_has_any = (q_pos_max[:, None] >= k_pos_min[None, :]) & (
-                q_pos_min[:, None] - k_pos_max[None, :] < int(sliding_window)
-            )
-            window_is_full = (q_pos_min[:, None] >= k_pos_max[None, :]) & (
-                q_pos_max[:, None] - k_pos_min[None, :] < int(sliding_window)
-            )
-        if slice_.mask_kind == AttnMaskKind.FULL:
-            has_any = np.ones(
-                (int(q_block_indices.size), int(k_block_indices.size)), dtype=bool
-            )
-            is_full = covers_block
-        else:
-            q_min, q_max = (
-                (q_abs[q_overlap_start], q_abs[q_overlap_end - 1])
-                if q_abs_sorted
-                else _block_min_max(q_abs, q_overlap_start, q_overlap_end)
-            )
-            k_min, k_max = (
-                (k_abs[k_overlap_start], k_abs[k_overlap_end - 1])
-                if k_abs_sorted
-                else _block_min_max(k_abs, k_overlap_start, k_overlap_end)
-            )
-            has_any = q_max[:, None] >= k_min[None, :]
-            is_full = covers_block & (q_min[:, None] >= k_max[None, :])
-        if sliding_window is not None:
-            assert window_has_any is not None and window_is_full is not None
-            has_any &= window_has_any
-            is_full &= window_is_full
+    i64_max = np.iinfo(np.int64).max
+    i64_min = np.iinfo(np.int64).min
+    q_abs_blocks = _block_matrix(
+        q_abs, block_size=q_block, block_count=q_blocks, fill_value=_INVALID_ABS
+    )
+    q_enter_blocks = _block_matrix(
+        q_enter, block_size=q_block, block_count=q_blocks, fill_value=_INVALID_ENTER
+    )
+    k_abs_blocks = _block_matrix(
+        k_abs, block_size=k_block, block_count=k_blocks, fill_value=_INVALID_ABS
+    )
+    k_enter_blocks = _block_matrix(
+        k_enter, block_size=k_block, block_count=k_blocks, fill_value=_INVALID_ENTER
+    )
+    k_exit_blocks = _block_matrix(
+        k_exit, block_size=k_block, block_count=k_blocks, fill_value=_INVALID_EXIT
+    )
+    q_valid = (q_abs_blocks >= 0) & (q_enter_blocks >= 0)
+    k_valid = (
+        (k_abs_blocks >= 0) & (k_enter_blocks >= 0) & (k_exit_blocks > k_enter_blocks)
+    )
+    q_all_valid = q_valid.all(axis=1)
+    k_all_valid = k_valid.all(axis=1)
+    q_min_abs = np.where(q_valid, q_abs_blocks, i64_max).min(axis=1)
+    q_min_enter = np.where(q_valid, q_enter_blocks, i64_max).min(axis=1)
+    q_max_enter = np.where(q_valid, q_enter_blocks, _INVALID_ENTER).max(axis=1)
+    k_max_abs = np.where(k_valid, k_abs_blocks, _INVALID_ABS).max(axis=1)
+    k_max_enter = np.where(k_valid, k_enter_blocks, _INVALID_ENTER).max(axis=1)
+    k_min_exit = np.where(k_valid, k_exit_blocks, i64_max).min(axis=1)
 
-        q_slice = slice(int(q_block_indices[0]), int(q_block_indices[-1]) + 1)
-        k_slice = slice(int(k_block_indices[0]), int(k_block_indices[-1]) + 1)
-        touch_counts[q_slice, k_slice] += has_any.astype(np.int16)
-        partial_blocks[q_slice, k_slice] |= has_any
-        full_blocks[q_slice, k_slice] |= is_full
+    full_blocks = (
+        q_all_valid[:, None]
+        & k_all_valid[None, :]
+        & (q_min_abs[:, None] >= k_max_abs[None, :])
+        & (k_max_enter[None, :] <= q_min_enter[:, None])
+        & (q_max_enter[:, None] < k_min_exit[None, :])
+    )
 
-    partial_blocks &= ~full_blocks
-    sliding_full_blocks = full_blocks.copy() if sliding_window is not None else None
-    needs_refine = full_blocks | ((touch_counts > 1) & partial_blocks)
-    if bool(needs_refine.any()):
-        refined_partial = partial_blocks & needs_refine
-        refined_full = full_blocks & needs_refine
-        _refine_interval_blocks(
-            partial_blocks=refined_partial,
-            full_blocks=refined_full,
-            q_abs=q_abs,
-            k_abs=k_abs,
-            q_enter=q_enter,
-            k_enter=k_enter,
-            k_exit=k_exit,
-            q_block=q_block,
-            k_block=k_block,
+    q_pos_blocks: np.ndarray | None = None
+    k_pos_blocks: np.ndarray | None = None
+    q_min_pos: np.ndarray | None = None
+    q_max_pos: np.ndarray | None = None
+    k_min_pos: np.ndarray | None = None
+    k_max_pos: np.ndarray | None = None
+    if sliding_window is not None:
+        assert q_pos is not None and k_pos is not None
+        q_any_valid = q_valid.any(axis=1)
+        k_any_valid = k_valid.any(axis=1)
+        q_pos_blocks = _block_matrix(
+            q_pos, block_size=q_block, block_count=q_blocks, fill_value=0
         )
-        partial_blocks = (partial_blocks & ~needs_refine) | refined_partial
-        full_blocks = (full_blocks & ~needs_refine) | refined_full
-    if sliding_full_blocks is not None:
-        promoted = full_blocks & ~sliding_full_blocks
-        partial_blocks |= promoted
-        full_blocks &= sliding_full_blocks
-    # Partial blocks retain exact token masking through mask_mod. Keep ancestry
-    # refinement from promoting sliding-window boundary blocks to full blocks.
+        k_pos_blocks = _block_matrix(
+            k_pos, block_size=k_block, block_count=k_blocks, fill_value=0
+        )
+        q_min_pos = np.where(
+            q_any_valid, np.where(q_valid, q_pos_blocks, i64_max).min(axis=1), 0
+        )
+        q_max_pos = np.where(
+            q_any_valid, np.where(q_valid, q_pos_blocks, i64_min).max(axis=1), 0
+        )
+        k_min_pos = np.where(
+            k_any_valid, np.where(k_valid, k_pos_blocks, i64_max).min(axis=1), 0
+        )
+        k_max_pos = np.where(
+            k_any_valid, np.where(k_valid, k_pos_blocks, i64_min).max(axis=1), 0
+        )
+        window = int(sliding_window)
+        full_blocks &= (q_min_pos[:, None] >= k_max_pos[None, :]) & (
+            q_max_pos[:, None] - k_min_pos[None, :] < window
+        )
+
+    tree_has_any = _compute_tree_has_any_blocks(
+        q_abs=q_abs,
+        k_abs=k_abs,
+        q_enter=q_enter,
+        k_enter=k_enter,
+        k_exit=k_exit,
+        parent_enter=_parent_enter_array(context),
+        q_block=q_block,
+        k_block=k_block,
+        q_blocks=q_blocks,
+        k_blocks=k_blocks,
+    )
+
+    if sliding_window is None:
+        partial_blocks = tree_has_any & ~full_blocks
+    else:
+        assert (
+            q_pos_blocks is not None
+            and k_pos_blocks is not None
+            and q_min_pos is not None
+            and q_max_pos is not None
+            and k_min_pos is not None
+            and k_max_pos is not None
+        )
+        window = int(sliding_window)
+        window_possible = (q_max_pos[:, None] >= k_min_pos[None, :]) & (
+            q_min_pos[:, None] - k_max_pos[None, :] < window
+        )
+        window_full = (q_min_pos[:, None] >= k_max_pos[None, :]) & (
+            q_max_pos[:, None] - k_min_pos[None, :] < window
+        )
+        candidates = tree_has_any & ~full_blocks & window_possible
+        partial_blocks = candidates & window_full
+        boundary = candidates & ~window_full
+        if bool(boundary.any()):
+            b_q, b_k = np.nonzero(boundary)
+            for batch_start in range(0, int(b_q.size), 128):
+                bq = b_q[batch_start : batch_start + 128]
+                bk = b_k[batch_start : batch_start + 128]
+                qa = q_abs_blocks[bq][:, :, None]
+                ka = k_abs_blocks[bk][:, None, :]
+                qe = q_enter_blocks[bq][:, :, None]
+                ke = k_enter_blocks[bk][:, None, :]
+                kx = k_exit_blocks[bk][:, None, :]
+                qp = q_pos_blocks[bq][:, :, None]
+                kp = k_pos_blocks[bk][:, None, :]
+                qv = q_valid[bq][:, :, None]
+                kv = k_valid[bk][:, None, :]
+                delta = qp - kp
+                ok = (
+                    qv
+                    & kv
+                    & (qa >= ka)
+                    & (ke <= qe)
+                    & (qe < kx)
+                    & (delta >= 0)
+                    & (delta < window)
+                )
+                hits = ok.any(axis=(1, 2))
+                if bool(hits.any()):
+                    partial_blocks[bq[hits], bk[hits]] = True
+
     kv_num_blocks, kv_indices = _dense_blocks_to_ordered(
         partial_blocks,
         device=device,
@@ -637,15 +679,18 @@ def prepare_block_mask_context(
         group_ids=flat_group_ids,
         parent_ids=flat_parent_ids,
     )
-    group_enter_np, group_exit_np = _build_group_interval_arrays(
-        row_tree=row_tree,
-        length=int(flat_group_ids.numel()),
+    group_enter_np, group_exit_np, group_parent_enter_np = (
+        _build_group_interval_arrays_with_parents(
+            row_tree=row_tree,
+            length=int(flat_group_ids.numel()),
+        )
     )
     return PreparedBlockMaskContext(
         source_len=int(flat_group_ids.numel()),
         group_enter_np=group_enter_np,
         group_exit_np=group_exit_np,
         input_pos_np=None if flat_input_pos is None else flat_input_pos.numpy(),
+        group_parent_enter_np=group_parent_enter_np,
     )
 
 
@@ -701,6 +746,37 @@ def _validate_supported_mask_spec(
         name="k",
         source_len=source_len,
     )
+    if isinstance(spec.slices, LazyAttnSlices):
+        if not spec.slices:
+            return
+        row_index, min_q_start, max_q_end, min_k_start, max_k_end = (
+            spec.slices.bounds_metadata
+        )
+        if row_index != 0:
+            raise RuntimeError(
+                "Shared-prefix sparse block masks support exactly one packed row."
+            )
+        valid_kinds = {AttnMaskKind.FULL.value, AttnMaskKind.CAUSAL.value}
+        for kind in spec.slices.mask_kinds:
+            if kind not in valid_kinds:
+                raise RuntimeError(f"Unsupported attention mask kind: {kind}")
+        if (
+            min_q_start < 0
+            or max_q_end > int(spec.q_len)
+            or min_k_start < 0
+            or max_k_end > int(spec.k_len)
+        ):
+            raise RuntimeError(
+                f"Attention slice is outside mask bounds: "
+                f"q=[{min_q_start}, {max_q_end}), k=[{min_k_start}, {max_k_end})"
+            )
+        if max_q_end > q_valid_len or max_k_end > k_valid_len:
+            raise RuntimeError(
+                "Attention slices may not cover exact-index tail padding: "
+                f"max_q_end={max_q_end}, max_k_end={max_k_end}, "
+                f"q_valid_len={q_valid_len}, k_valid_len={k_valid_len}"
+            )
+        return
     for slice_ in spec.slices:
         if int(slice_.row_index) != 0:
             raise RuntimeError(

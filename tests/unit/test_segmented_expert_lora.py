@@ -309,3 +309,58 @@ def test_installer_rejects_unsupported_transport_and_parallelism(monkeypatch):
     layer.config.tensor_model_parallel_size = 2
     with pytest.raises(ValueError, match="TP1/CP1/EP1"):
         install_segmented_dispatcher(layer)
+
+
+@pytest.mark.parametrize(
+    ("capability", "expect_native"),
+    [
+        ((9, 0), True),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((8, 0), False),
+        ((12, 0), False),
+    ],
+)
+@pytest.mark.parametrize("shared", ["A", "B", "neither"])
+def test_expert_lora_native_dispatch_gate_by_capability(
+    monkeypatch, capability, expect_native, shared
+):
+    import sys
+    from types import ModuleType
+
+    from art.megatron.segmented_expert_lora import expert_lora
+
+    called: list[str] = []
+    fake_quack = ModuleType("art.megatron.kernels.cute_grouped_lora_quack")
+    fake_shared = ModuleType("art.megatron.kernels.shared_outer_lora")
+
+    def _fake_quack(x, a, b, counts, scale=1.0):
+        called.append("quack")
+        return torch.zeros((x.shape[0], b.shape[-1]), dtype=x.dtype)
+
+    def _fake_shared(x, a, b, counts, scale=1.0, shared_factor="A"):
+        called.append(f"shared_{shared_factor}")
+        return torch.zeros((x.shape[0], b.shape[-1]), dtype=x.dtype)
+
+    setattr(fake_quack, "quack_grouped_lora", _fake_quack)
+    setattr(fake_shared, "shared_outer_lora", _fake_shared)
+    monkeypatch.setitem(sys.modules, fake_quack.__name__, fake_quack)
+    monkeypatch.setitem(sys.modules, fake_shared.__name__, fake_shared)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+
+    class _CudaBf16Tensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    x = torch.randn(5, 8, dtype=torch.bfloat16).as_subclass(_CudaBf16Tensor)
+    a = torch.randn(1 if shared == "A" else 2, 8, 8, dtype=torch.bfloat16)
+    b = torch.randn(1 if shared == "B" else 2, 8, 8, dtype=torch.bfloat16)
+    out = expert_lora(x, a, b, [2, 3], scale=1.0, shared_outer_kernel=True)
+    assert out.shape == (5, 8)
+    expected = (
+        ["quack" if shared == "neither" else f"shared_{shared}"]
+        if expect_native
+        else []
+    )
+    assert called == expected

@@ -11,10 +11,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import lru_cache, partial
 import hashlib
@@ -43,6 +46,7 @@ from typing import (
     overload,
 )
 import weakref
+import zlib
 
 import torch
 from torch.autograd.function import FunctionCtx
@@ -54,6 +58,12 @@ from art.megatron.prefix_tree_packing import (
     _local_position_pairs,
     estimate_prefix_tree_packed_tokens,  # noqa: F401  # read as ``_impl.X`` by _memory / _micro_batch_planner
 )
+from art.megatron.vision import (
+    ImageInput,
+    VisionSidecar,
+    load_vision_sidecar_for_runtime,
+    validate_sequence_images,
+)
 from art.trainer_rank import (  # noqa: F401  # ``_gdn_memory`` is read as ``_impl.X`` by _memory / _micro_batch_planner
     _gdn_memory,
     _planner_evidence,
@@ -64,6 +74,7 @@ from art.trainer_rank._backward_work import region as _backward_region
 from art.trainer_rank._planner_cost import (
     ModelGeometry,
     ParallelShape,
+    ScoringSelection,
     select_scoring,
 )
 from art.trainer_rank._prefix_tree_materializer import (  # noqa: F401  # read as ``_impl.X`` by _memory / _micro_batch_planner
@@ -216,6 +227,9 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
     Routes align with input tokens without a shift and must contain no missing
     (-1) IDs. Shared token prefixes use the first sequence's routes. Omit routes
     for normal model routing. Forward logprobs always describe raw model scores.
+    Optional ``images`` carry multimodal image spans aligned to expanded
+    ``input_tokens`` offsets; when empty (default), the zero-overhead text-only
+    path executes unchanged.
     """
 
     input_tokens: torch.Tensor
@@ -226,6 +240,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
     hidden_states: bool = False
     no_grad: bool | None = None
     checkpoint: AdapterSelection = Unset
+    images: tuple[ImageInput, ...] = ()
 
     @overload
     def __new__(
@@ -239,6 +254,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, None, None]": ...
 
     @overload
@@ -253,6 +269,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, None, None]": ...
 
     @overload
@@ -267,6 +284,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, None, None]": ...
 
     @overload
@@ -281,6 +299,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, torch.Tensor, None]": ...
 
     @overload
@@ -295,6 +314,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, None, torch.Tensor]": ...
 
     @overload
@@ -309,6 +329,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, None, None]": ...
 
     @overload
@@ -323,6 +344,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, torch.Tensor, None]": ...
 
     @overload
@@ -337,6 +359,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, None, torch.Tensor]": ...
 
     @overload
@@ -351,6 +374,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, torch.Tensor, None]": ...
 
     @overload
@@ -365,6 +389,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, None, torch.Tensor]": ...
 
     @overload
@@ -379,6 +404,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, None, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -393,6 +419,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[False] = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, torch.Tensor, None]": ...
 
     @overload
@@ -407,6 +434,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, None, torch.Tensor]": ...
 
     @overload
@@ -421,6 +449,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, None, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -435,6 +464,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[None, TopK, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -449,6 +479,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: Literal[True],
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor, TopK, torch.Tensor, torch.Tensor]": ...
 
     @overload
@@ -463,6 +494,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> "ForwardInput[torch.Tensor | None, TopK | None, torch.Tensor | None, torch.Tensor | None]": ...
 
     def __new__(
@@ -476,6 +508,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> Self:
         return object.__new__(cls)
 
@@ -490,6 +523,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         hidden_states: bool = False,
         no_grad: bool | None = None,
         checkpoint: AdapterSelection = Unset,
+        images: tuple[ImageInput, ...] = (),
     ) -> None:
         self.routed_experts = routed_experts
         self.input_tokens = input_tokens
@@ -499,6 +533,7 @@ class ForwardInput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
         self.hidden_states = hidden_states
         self.no_grad = no_grad
         self.checkpoint = checkpoint
+        self.images = images if isinstance(images, tuple) else tuple(images)
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -615,6 +650,16 @@ class _CacheRecoveryState:
     cost: float = 0.0
     work: float = 0.0
     high: float = 0.0
+    # Episode wall-clock totals split by synchronization scope so SUM across
+    # parallel ranks measures wall-clock seconds instead of multiplying shared
+    # collective pauses by group size, while still summing disjoint DP-local
+    # episodes across DP replicas.
+    world_cost: float = 0.0
+    world_high: float = 0.0
+    local_cost: float = 0.0
+    local_high: float = 0.0
+    recorded_cost: float = 0.0
+    recorded_high: float = 0.0
     first_consumed: bool = False
     invalid: bool = False
     owner: object | None = None
@@ -670,6 +715,51 @@ class _MemoryProfile:
     warm_packed_tokens: int | None = None
     warm_logical_per_packed: float | None = None
     caller_plans: int = 0
+    # Read defaults are class attributes, not serialized v1 dataclass fields.
+    # Only versioned subclasses store the enabled model's state.
+    peak_model_version = 1
+    compute_observations = cast(tuple[tuple[int, int], ...], ())
+    fixed_compute_bytes = 0
+    compute_slope = (0, 1)
+    legacy_bytes_per_token = 0.0
+    profile_format_version = 1
+    rate_floor_tokens = 0
+    rate_observations = cast(tuple[tuple[int, int], ...] | None, None)
+    absolute_compute_floor = 0
+    eligible_packed_tokens = 0
+    subfloor_packed_tokens = 0
+    retained_rate_tokens = 0
+    retained_compute_peaks = cast(tuple[tuple[int, int], ...], ())
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Earlier v2 pickles used the legacy class name. Promote their tagged
+        # state on load so dataclass/report encoders cannot drop those fields.
+        from ._memory import _memory_profile_from_values
+
+        restored = _memory_profile_from_values(state)
+        object.__setattr__(self, "__class__", type(restored))
+        self.__dict__.update(vars(restored))
+
+
+@dataclass(frozen=True)
+class _MemoryProfileV2(_MemoryProfile):
+    peak_model_version: int = 2
+    compute_observations: tuple[tuple[int, int], ...] = ()
+    fixed_compute_bytes: int = 0
+    compute_slope: tuple[int, int] = (0, 1)
+    # A v1 scalar has lost its observations. Never silently discard its bound
+    # on update; a fresh calibration/cache key is needed to remove poisoning.
+    legacy_bytes_per_token: float = 0.0
+    # Fresh collection writes format 5. Earlier formats remain readable; independent
+    # token extents and retained floors cannot be recovered from their hulls.
+    profile_format_version: int = 2
+    rate_floor_tokens: int = 0
+    rate_observations: tuple[tuple[int, int], ...] | None = None
+    absolute_compute_floor: int = 0
+    eligible_packed_tokens: int = 0
+    subfloor_packed_tokens: int = 0
+    retained_rate_tokens: int = 0
+    retained_compute_peaks: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -912,6 +1002,63 @@ class _CheckpointSlot:
     snapshot: bool = False
 
 
+_KeySetDigest = tuple[int, bytes]
+
+
+@dataclass(frozen=True)
+class _GlobalAdapterKeysCache:
+    group: object
+    world_size: int
+    local_keys: frozenset[str]
+    local_digest: _KeySetDigest
+    global_keys: frozenset[str]
+    rank_digests: tuple[_KeySetDigest, ...]
+    rank_digests_tag: bytes
+
+
+def _key_set_digest(keys: AbstractSet[str]) -> _KeySetDigest:
+    encoded = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
+    return (len(keys), hashlib.sha256(encoded).digest())
+
+
+def _rank_digests_tag(rank_digests: Sequence[_KeySetDigest]) -> bytes:
+    hasher = hashlib.sha256()
+    for count, digest in rank_digests:
+        hasher.update(struct.pack("<Q", count))
+        hasher.update(digest)
+    return hasher.digest()[:16]
+
+
+def _compress_key_set(keys: AbstractSet[str]) -> bytes:
+    encoded = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
+    return zlib.compress(encoded, level=1)
+
+
+def _decompress_key_set(payload: bytes) -> list[str]:
+    return cast(list[str], json.loads(zlib.decompress(payload).decode("utf-8")))
+
+
+def _tensor_view_dedup_key(tensor: torch.Tensor) -> tuple[object, ...]:
+    if (
+        type(tensor) in (torch.Tensor, torch.nn.Parameter)
+        and tensor.layout == torch.strided
+        and not tensor.is_meta
+        and tensor.numel() > 0
+    ):
+        return (
+            "view",
+            tensor.device,
+            tensor.dtype,
+            tensor.data_ptr(),
+            tensor.shape,
+            tensor.stride(),
+            tensor.is_conj(),
+            tensor.is_neg(),
+            tensor.requires_grad,
+        )
+    return ("id", id(tensor))
+
+
 @dataclass(frozen=True)
 class MaterializedCheckpoint:
     """A logical checkpoint and its rank-local materialized directory."""
@@ -972,6 +1119,14 @@ class _ForwardItem:
     input_ids: torch.Tensor
     labels: torch.Tensor | None
     routed_experts: torch.Tensor | None = None
+    images: tuple[ImageInput, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PreparedVisionScatter:
+    packed_embeddings: torch.Tensor
+    dst_rows: torch.Tensor
+    src_rows: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -984,9 +1139,27 @@ class _PreparedPackedForward:
     source_positions_by_item: tuple[torch.Tensor, ...]
     context_parallel_group: dist.ProcessGroup | None = None
     token_uids: torch.Tensor | None = None
+    vision_scatter: _PreparedVisionScatter | None = None
+    global_positions_by_item: tuple[torch.Tensor, ...] | None = None
+    packed_token_count: int = 0
 
 
 type _RowMatch = tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class _DeduplicatedTargets:
+    """Deduplicated valid ``(row, label)`` targets across items sharing packed rows."""
+
+    row_offsets: torch.Tensor
+    labels: torch.Tensor
+    chunk_bounds: tuple[int, ...]
+    rows_ascending: tuple[bool, ...]
+    table_size: int
+    has_ignored: bool
+    item_indices: torch.Tensor
+    item_slices: tuple[tuple[int, tuple[int, ...], int, int, bool], ...]
+    local_to_global: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1028,6 +1201,7 @@ class _FlatForwardPlan:
     signature: _MemorySignature
     selected_max_depth: int = 0
     inactive_logical_tokens: int = 0
+    caller_cp_workload: _memory._CPWorkload | None = None
 
     @property
     def active_logical_tokens(self) -> int:
@@ -1222,10 +1396,9 @@ class _PlannerFacts(NamedTuple):
     etp_size: int
     # Score for this runtime: a fitted table inside its calibrated execution
     # class (version 2, identified by table id), the fallback outside it
-    # (version 1); see select_scoring. The tables were calibrated on training
-    # forwards (forward + backward); groups that run without gradients keep
-    # the fallback until forward-only execution is validated separately, so
-    # the grad mode is part of the identity.
+    # (version 1); see select_scoring. Training (grad_enabled=True) and
+    # forward-only (grad_enabled=False) groups are calibrated separately and
+    # cached under their own identity.
     coefficient_version: int
     coefficient_table: str | None
     grad_enabled: bool = True
@@ -1482,7 +1655,6 @@ def _shared_expert_output_bytes_per_token(layer: torch.nn.Module) -> int:
         "params_dtype": torch.bfloat16,
         "moe_shared_expert_overlap": False,
         "sequence_parallel": False,
-        "fp32_residual_connection": False,
         "add_bias_linear": False,
         "use_te_activation_func": False,
         "bias_activation_fusion": False,
@@ -1508,6 +1680,12 @@ def _shared_expert_output_bytes_per_token(layer: torch.nn.Module) -> int:
                 "postprocess",
             )
         )
+        or any(
+            type(getattr(c, "fp32_residual_connection", None)) is not bool
+            for c in (config, shared_config)
+        )
+        or getattr(config, "fp32_residual_connection", None)
+        is not getattr(shared_config, "fp32_residual_connection", None)
         or any(
             type(getattr(c, name, None)) is not type(value) or getattr(c, name) != value
             for c in (config, shared_config)
@@ -1982,6 +2160,7 @@ from art.trainer_rank import _memory, _micro_batch_planner, _optimizer, _slots
 
 class TrainerRank:
     def __init__(self, runtime: TrainingRuntime) -> None:
+        self._forward_replica_group: dist.ProcessGroup | None = None
         options = _planner_misses.parse_options(os.environ)
         self._allow_oversized_batches = options.allow_oversized_batches
         self._planner_reporter = _planner_misses.Reporter(options.threshold_pct)
@@ -2126,6 +2305,14 @@ class TrainerRank:
         self._moe_gradient_stages = (
             tuple(gradient_stages) if self._moe_checkpoint_grad_bytes_per_token else ()
         )
+        forward_only_selection = select_scoring(
+            device_capability=capability,
+            device_memory_bytes=device_memory,
+            param_dtype=str(parameter.dtype),
+            geometry=self._geometry,
+            shape=self._parallel_shape,
+            grad_enabled=False,
+        )
         selection = select_scoring(
             device_capability=capability,
             device_memory_bytes=device_memory,
@@ -2133,11 +2320,22 @@ class TrainerRank:
             geometry=self._geometry,
             shape=self._parallel_shape,
         )
+        self._validate_planner_cohort(
+            selection,
+            forward_only_selection=forward_only_selection,
+            device_capability=capability,
+            device_memory_bytes=device_memory,
+            param_dtype=str(parameter.dtype),
+        )
         self._coefficient_version = selection.version
         self._coefficient_table = selection.table_id
         self._planner_coefficients = selection.coefficients
         # Two-stage selection on re-ranked shapes (part of the table identity).
         self._planner_reranker = selection.reranker
+        self._forward_only_coefficient_version = forward_only_selection.version
+        self._forward_only_coefficient_table = forward_only_selection.table_id
+        self._forward_only_planner_coefficients = forward_only_selection.coefficients
+        self._forward_only_planner_reranker = forward_only_selection.reranker
         if selection.table_id is None:
             logger.warning(
                 "TrainerRank layout cost model: runtime (capability=%s, device "
@@ -2169,6 +2367,7 @@ class TrainerRank:
         self._checkpoint_process_group: dist.ProcessGroup | None = None
         self._checkpoint_finalize_process_group: dist.ProcessGroup | None = None
         self._checkpoint_group_lock = threading.Lock()
+        self._global_lora_adapter_keys_cache: _GlobalAdapterKeysCache | None = None
         self._checkpoint_snapshot_spill: _SnapshotSpill | None = None
         self._checkpoint_prepare_lock = threading.Lock()
         self._checkpoint_finalize_lock = threading.Lock()
@@ -2193,6 +2392,8 @@ class TrainerRank:
         # Tracked peak-counter resets, and the latest (resets, peak) reading.
         self._peak_resets = 0
         self._peak_reading: tuple[int, int] | None = None
+        self._suppressed_caller_memory_samples = 0
+        self._caller_memory_sample_warning_logged = False
         self._split_memory_floors: dict[bytes, int] = {}
         self._split_memory_floor_status = "not_observed"
         self._last_global_micro_batch_size: int | None = None
@@ -2206,6 +2407,17 @@ class TrainerRank:
         ] = OrderedDict()
         self._tree_cache: OrderedDict[str, CanonicalPrefixTree] = OrderedDict()
         self._layout_cache_lock = threading.Lock()
+        self._vision_sidecar: VisionSidecar | None = None
+        self._vision_sidecar_loaded: bool = False
+        if os.environ.get(
+            "ART_MEGATRON_EAGER_LOAD_VISION_SIDECAR", ""
+        ).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            self.load_vision_sidecar()
         self._speculative_planner: ThreadPoolExecutor | None = None
         self._speculative_planning_future: Future[None] | None = None
         self._planning_seconds_accum = 0.0
@@ -2213,6 +2425,219 @@ class TrainerRank:
         self._last_forward_telemetry_snapshot: dict[str, Any] | None = None
         _configure_moe_dispatcher_caches(runtime.model)
         self.zero_grad()
+
+    def _expert_admission_scope_error(
+        self, cohort: dist.ProcessGroup | None
+    ) -> str | None:
+        shape = self._parallel_shape
+        if shape.ep == shape.etp == 1:
+            return None
+        message = (
+            "TrainerRank requires the expert tensor/model group "
+            f"(EP={shape.ep}, ETP={shape.etp}) to be contained in the TP x CP "
+            f"forward-memory admission group (TP={shape.tp}, CP={shape.cp})"
+        )
+        if dist.is_available() and dist.is_initialized():
+            try:
+                from megatron.core import parallel_state as ps
+
+                expert = ps.get_expert_tensor_and_model_parallel_group(
+                    check_initialized=False
+                )
+                if expert is not None:
+                    expert_ranks = dist.get_process_group_ranks(expert)
+                    cohort_ranks = dist.get_process_group_ranks(
+                        cohort if cohort is not None else dist.group.WORLD
+                    )
+                    if set(expert_ranks) <= set(cohort_ranks):
+                        return None
+                    return (
+                        f"{message}; got expert ranks={expert_ranks}, "
+                        f"admission ranks={cohort_ranks}"
+                    )
+            except (
+                AssertionError,
+                AttributeError,
+                ImportError,
+                KeyError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+            ):
+                pass
+        return f"{message}; group membership is unavailable"
+
+    def _global_aux_admission_scope_error(
+        self, cohort: dist.ProcessGroup | None
+    ) -> str | None:
+        message = (
+            "TrainerRank requires the global auxiliary loss TP x DP x CP group "
+            "to be contained in the forward-memory admission group"
+        )
+        try:
+            modules = tuple(
+                module for chunk in self.runtime.model for module in chunk.modules()
+            )
+            routers = []
+            if modules:
+                try:
+                    from megatron.core.transformer.moe.router import Router
+                except ImportError:
+                    pass
+                else:
+                    routers = [
+                        module for module in modules if isinstance(module, Router)
+                    ]
+            # Native routers execute their own layer settings. Provider/parent
+            # values may have been overridden and are only a fallback.
+            configs = (
+                [getattr(router, "config", None) for router in routers]
+                if routers
+                else [
+                    self.runtime.provider,
+                    *(getattr(module, "config", None) for module in modules),
+                ]
+            )
+            has_moe = bool(
+                routers
+                or self._geometry.moe_experts
+                or self._moe_layers
+                or getattr(self.runtime.model_support_handler, "is_moe", False)
+                or getattr(
+                    getattr(self.runtime, "model_support_spec", None), "is_moe", False
+                )
+                or any(getattr(config, "num_moe_experts", None) for config in configs)
+            )
+            configured = enabled = False
+            for config in configs:
+                kind = getattr(config, "moe_router_load_balancing_type", None)
+                coefficient = getattr(config, "moe_aux_loss_coeff", None)
+                if kind is None and coefficient is None:
+                    if routers:
+                        raise ValueError(
+                            "router auxiliary loss configuration is unavailable"
+                        )
+                    continue
+                configured = True
+                # Explicit zero disables every aux loss, even without a type.
+                if coefficient == 0 and not isinstance(kind, list):
+                    continue
+                if isinstance(kind, str):
+                    if kind != "global_aux_loss":
+                        continue
+                elif isinstance(kind, list) and all(isinstance(k, str) for k in kind):
+                    if "global_aux_loss" not in kind:
+                        continue
+                    if not isinstance(coefficient, list) or len(coefficient) != len(
+                        kind
+                    ):
+                        raise ValueError(
+                            "auxiliary loss types and coefficients must align"
+                        )
+                    coefficient = coefficient[kind.index("global_aux_loss")]
+                else:
+                    raise ValueError("auxiliary loss type is unknown")
+                if not isinstance(coefficient, (int, float)) or not math.isfinite(
+                    coefficient
+                ):
+                    raise ValueError("global auxiliary loss coefficient is unknown")
+                enabled |= coefficient != 0
+            # Native TransformerConfig exposes its aux_loss/0.0 defaults.
+            # Missing custom MoE settings cannot establish a disabled loss.
+            if not configured and has_moe:
+                raise ValueError("MoE auxiliary loss configuration is unavailable")
+            if not enabled:
+                return None
+            if dist.is_available() and dist.is_initialized():
+                from megatron.core import parallel_state as ps
+
+                group = ps.get_tensor_and_data_parallel_group(
+                    with_context_parallel=True
+                )
+                if group is not None:
+                    router_ranks = dist.get_process_group_ranks(group)
+                    cohort_ranks = dist.get_process_group_ranks(
+                        cohort if cohort is not None else dist.group.WORLD
+                    )
+                    if set(router_ranks) <= set(cohort_ranks):
+                        return None
+                    return (
+                        f"{message}; got router ranks={router_ranks}, "
+                        f"admission ranks={cohort_ranks}"
+                    )
+            return f"{message}; group membership is unavailable"
+        except (
+            AssertionError,
+            AttributeError,
+            ImportError,
+            KeyError,
+            OverflowError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            return f"{message}; {error}"
+
+    def _validate_planner_cohort(
+        self,
+        selection: ScoringSelection,
+        *,
+        forward_only_selection: ScoringSelection | None = None,
+        device_capability: tuple[int, int] | None,
+        device_memory_bytes: int | None,
+        param_dtype: str,
+    ) -> None:
+        # Agree once, before layout selection, slot setup or model execution.
+        # A local scope error joins the exchange so no cohort peer waits alone.
+        cohort = self._forward_memory_group()
+        scope_error = (
+            "; ".join(
+                error
+                for error in (
+                    self._expert_admission_scope_error(cohort),
+                    self._global_aux_admission_scope_error(cohort),
+                )
+                if error is not None
+            )
+            or None
+        )
+        identity_payload: dict[str, Any] = {
+            "scoring": asdict(selection),
+            "device_capability": device_capability,
+            "device_memory_bytes": device_memory_bytes,
+            "param_dtype": param_dtype,
+            "geometry": asdict(self._geometry),
+            "shape": asdict(self._parallel_shape),
+        }
+        if forward_only_selection is not None:
+            identity_payload["forward_only_scoring"] = asdict(forward_only_selection)
+        identity = json.dumps(
+            identity_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        local = (identity, scope_error)
+        peers = [local]
+        if dist.is_available() and dist.is_initialized():
+            peers = [local] * dist.get_world_size(cohort)
+            # Pin the model device for every CUDA backend spelling. Gloo
+            # object transport remains on CPU even inside this context.
+            with (
+                torch.cuda.device(self.device)
+                if self.device.type == "cuda"
+                else nullcontext()
+            ):
+                dist.all_gather_object(peers, local, group=cohort)
+        errors = sorted({error for _, error in peers if error is not None})
+        if errors:
+            raise TrainerRankRuntimeSupportError("; ".join(errors))
+        identities = sorted({value for value, _ in peers})
+        if len(identities) != 1:
+            raise TrainerRankRuntimeSupportError(
+                "TrainerRank requires identical layout-scoring identities and "
+                "accelerator facts within the TP x CP forward-memory admission "
+                f"group; got {identities}"
+            )
 
     def zero_grad(self) -> None:
         for chunk in self.runtime.model:
@@ -2623,15 +3048,28 @@ class TrainerRank:
         """Yield admitted micro-batches; the caller runs its loss and backward.
 
         Admission learns each call's whole peak, including the caller's loss
-        and backward. For grad-enabled single-target requests of at least 64
-        tokens under one-layer full recompute, it prices model memory by packed
-        rows and charges 6 KiB per logical token for the head plus the caller's
-        loss saves and backward transients. A caller whose per-token head and
+        and backward. For grad-enabled single-target and bounded multi-column
+        target requests (1 <= K <= 16 columns) of at least 64 tokens under
+        one-layer full recompute, it prices model memory by packed rows and
+        charges 6 KiB plus 512 B per extra target column per logical token for
+        the head plus the caller's loss saves and backward transients. A caller
+        whose per-token head and
         loss memory peaks above that is unsupported: shared plans can exceed
-        their estimate. Backward is learned only when it runs inside the yield;
+        their estimate. For pure no-grad forwards without dense logits or wide
+        targets (K > 16), decoder activations scale with packed rows up to 16x
+        beyond the profile's observed sharing ratio while logical outputs are
+        priced separately. Backward is learned only when it runs inside the yield;
         a backward deferred past it is not. A wave with another TrainerRank
         forward inside its yield cannot lower later estimates below the
         signature's first wave.
+
+        Close this iterator on early exit to release its local references.
+        Closing never samples memory or performs a profiling collective.
+        Non-device post-yield sampling/update exceptions skip learning for that local
+        sample, are counted, and warn once per trainer instance. They do not
+        interrupt the next wave; device faults and process-control exceptions
+        still propagate.
+        The caller coordinates errors before starting another replicated wave.
         """
         if not isinstance(yield_empty, bool):
             raise TypeError("yield_empty must be a bool")
@@ -2683,7 +3121,10 @@ class TrainerRank:
     ) -> None:
         # Every WORLD wave reaches this before the public iterator skips empty
         # outputs. Forward has already executed: never replan or retry here.
-        with self._cache_recovery_episode(error=error) as (owner, started):
+        with self._cache_recovery_episode(error=error, sync_across_dp=True) as (
+            owner,
+            started,
+        ):
             exchange_error: BaseException | None = None
             try:
                 failed, gradients = self._recovery_reduce(
@@ -3031,6 +3472,7 @@ class TrainerRank:
         checkpoint_floor: tuple[int, int] = (0, 0),
         retained_tokens: int | None = None,
         hybridep_growth_bytes: int = 0,
+        caller_cp_workload: _memory._CPWorkload | None = None,
     ) -> _SubforwardCost:
         checkpoint_memory = self._sequence_parallel_lora_floor(
             self._checkpoint_memory_floor(group_rows, slot_refs, gdn_segments),
@@ -3050,6 +3492,8 @@ class TrainerRank:
             retained_tokens=retained_tokens,
             include_checkpoint_input_gradient=False,
             checkpoint_memory=checkpoint_memory,
+            caller_cp_workload=caller_cp_workload,
+            include_cold_extrapolation=False,
         )
         checkpoint_retained, checkpoint_workspace = checkpoint_memory
         retained = self._retained_memory_bytes(
@@ -3103,15 +3547,20 @@ class TrainerRank:
             )
         # HybridEP buffer growth stays allocated through the forward and
         # backward peaks, but is not forward retention.
+        cold = _memory._cold_extrapolation_factor(
+            self._memory_profiles.get(signature), packed_tokens
+        )
         return _SubforwardCost(
-            required=required + int(hybridep_growth_bytes * _MEMORY_SAFETY_FACTOR),
-            retained=retained,
-            checkpoint_retained=checkpoint_retained,
-            checkpoint_workspace=checkpoint_workspace,
-            checkpoint_input_gradient=gradient,
-            checkpoint_peak_increment=required - forward_required,
-            hybridep_growth=hybridep_growth_bytes,
-            checkpoint_adapter_gradient=adapter_gradient,
+            required=math.ceil(
+                (required + int(hybridep_growth_bytes * _MEMORY_SAFETY_FACTOR)) * cold
+            ),
+            retained=math.ceil(retained * cold),
+            checkpoint_retained=math.ceil(checkpoint_retained * cold),
+            checkpoint_workspace=math.ceil(checkpoint_workspace * cold),
+            checkpoint_input_gradient=math.ceil(gradient * cold),
+            checkpoint_peak_increment=math.ceil((required - forward_required) * cold),
+            hybridep_growth=math.ceil(hybridep_growth_bytes * cold),
+            checkpoint_adapter_gradient=math.ceil(adapter_gradient * cold),
             checkpoint_adapter_gradient_slots=json.dumps(
                 [
                     [ref.kind, ref.name]
@@ -3192,6 +3641,134 @@ class TrainerRank:
                     {f"slot_{index}": slot for index, (_ref, slot) in enumerate(slots)}
                 )
 
+    def _global_lora_adapter_keys(
+        self, templates: Mapping[str, torch.Tensor]
+    ) -> AbstractSet[str]:
+        if not (dist.is_available() and dist.is_initialized()):
+            return templates.keys()
+        group = self._checkpoint_group()
+        world_size = dist.get_world_size()
+        cache = getattr(self, "_global_lora_adapter_keys_cache", None)
+        if (
+            cache is not None
+            and cache.group is group
+            and cache.world_size == world_size
+            and templates.keys() == cache.local_keys
+        ):
+            return cache.global_keys
+
+        local_keys = frozenset(templates)
+        local_digest = _key_set_digest(local_keys)
+        gathered: list[object] = [None] * world_size
+        dist.all_gather_object(gathered, local_digest, group=group)
+        if any(isinstance(item, set) for item in gathered):
+            union: set[str] = set(local_keys)
+            for item in gathered:
+                if isinstance(item, set):
+                    union.update(cast(set[str], item))
+            return union
+
+        rank_digests = tuple(
+            cast(_KeySetDigest, item) for item in gathered if item is not None
+        )
+        if rank_digests and all(item == local_digest for item in rank_digests):
+            global_keys = local_keys
+        else:
+            compressed = _compress_key_set(local_keys)
+            gathered_blobs: list[bytes | None] = [None] * world_size
+            dist.all_gather_object(gathered_blobs, compressed, group=group)
+            union_keys: set[str] = set(local_keys)
+            seen_blobs: set[bytes] = {compressed}
+            for blob in gathered_blobs:
+                if blob is None or blob in seen_blobs:
+                    continue
+                seen_blobs.add(blob)
+                union_keys.update(_decompress_key_set(blob))
+            global_keys = frozenset(union_keys)
+
+        if len(rank_digests) == world_size:
+            self._global_lora_adapter_keys_cache = _GlobalAdapterKeysCache(
+                group=group,
+                world_size=world_size,
+                local_keys=local_keys,
+                local_digest=local_digest,
+                global_keys=global_keys,
+                rank_digests=rank_digests,
+                rank_digests_tag=_rank_digests_tag(rank_digests),
+            )
+        return global_keys
+
+    def _gather_distributed_key_union(
+        self,
+        local_keys: AbstractSet[str],
+        *,
+        group: dist.ProcessGroup | None,
+    ) -> frozenset[str]:
+        if not (dist.is_available() and dist.is_initialized()):
+            return (
+                cast(frozenset[str], local_keys)
+                if isinstance(local_keys, frozenset)
+                else frozenset(local_keys)
+            )
+        world_size = dist.get_world_size()
+        cache = getattr(self, "_global_lora_adapter_keys_cache", None)
+        cache_valid = (
+            cache is not None
+            and cache.group is group
+            and cache.world_size == world_size
+        )
+        if cache_valid and local_keys == cache.local_keys:
+            local_digest = cache.local_digest
+            cache_tag: bytes | None = cache.rank_digests_tag
+        else:
+            local_digest = _key_set_digest(local_keys)
+            cache_tag = None
+
+        summary = (local_digest[0], local_digest[1], cache_tag)
+        gathered: list[object] = [None] * world_size
+        dist.all_gather_object(gathered, summary, group=group)
+        if any(isinstance(item, set) for item in gathered):
+            union: set[str] = set(local_keys)
+            for item in gathered:
+                if isinstance(item, set):
+                    union.update(cast(set[str], item))
+            return frozenset(union)
+
+        summaries = [
+            cast(tuple[int, bytes, bytes | None], item)
+            for item in gathered
+            if item is not None
+        ]
+        rank_digests = tuple((count, digest) for count, digest, _tag in summaries)
+        first_tag = summaries[0][2] if summaries else None
+        if (
+            first_tag is not None
+            and len(summaries) == world_size
+            and all(tag == first_tag for _count, _digest, tag in summaries)
+            and cache_valid
+            and cache.rank_digests_tag == first_tag
+            and rank_digests == cache.rank_digests
+        ):
+            return cache.global_keys
+        if rank_digests and all(digest == local_digest for digest in rank_digests):
+            return (
+                cast(frozenset[str], local_keys)
+                if isinstance(local_keys, frozenset)
+                else frozenset(local_keys)
+            )
+
+        compressed = _compress_key_set(local_keys)
+        gathered_blobs: list[bytes | None] = [None] * world_size
+        dist.all_gather_object(gathered_blobs, compressed, group=group)
+        union_keys: set[str] = set(local_keys)
+        seen_blobs: set[bytes] = {compressed}
+        for blob in gathered_blobs:
+            if blob is None or blob in seen_blobs:
+                continue
+            seen_blobs.add(blob)
+            union_keys.update(_decompress_key_set(blob))
+        return frozenset(union_keys)
+
     def _prepare_adapter_model(
         self,
         name: str,
@@ -3200,13 +3777,9 @@ class TrainerRank:
         canonicalized: bool = False,
     ) -> dict[str, torch.Tensor]:
         templates = self._local_lora_adapter_templates()
-        keys = set(adapter_model)
-        expected = set(templates)
-        if dist.is_available() and dist.is_initialized():
-            gathered: list[set[str] | None] = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, expected, group=self._checkpoint_group())
-            expected = set().union(*(value for value in gathered if value is not None))
-        if unknown := sorted(keys - expected):
+        expected = self._global_lora_adapter_keys(templates)
+        if not (adapter_model.keys() <= expected):
+            unknown = sorted(adapter_model.keys() - expected)
             preview = ", ".join(repr(key) for key in unknown[:8])
             more = "" if len(unknown) <= 8 else f", ... +{len(unknown) - 8} more"
             raise ValueError(
@@ -3214,9 +3787,12 @@ class TrainerRank:
                 f"LoRA wrapper sites: {preview}{more}. Configure the Megatron "
                 "runtime with matching LoRA target modules before loading."
             )
-        local_state = {
-            key: tensor for key, tensor in adapter_model.items() if key in templates
-        }
+        if adapter_model.keys() <= templates.keys():
+            local_state = dict(adapter_model)
+        else:
+            local_state = {
+                key: tensor for key, tensor in adapter_model.items() if key in templates
+            }
         adapter_model = (
             local_state
             if canonicalized
@@ -3224,26 +3800,44 @@ class TrainerRank:
                 local_state, self.runtime.model
             )
         )
-        if set(adapter_model) != set(local_state):
+        if (
+            adapter_model is not local_state
+            and adapter_model.keys() != local_state.keys()
+        ):
             raise TrainerRankSlotStateError(
                 "Model-specific LoRA canonicalization changed the adapter key set "
                 f"for checkpoint {name!r}."
             )
-        return {
-            key: tensor.to(
-                device=templates[key].device,
-                dtype=templates[key].dtype,
-                non_blocking=True,
-            )
-            for key, tensor in adapter_model.items()
-        }
+        converted: dict[
+            tuple[tuple[object, ...], torch.device, torch.dtype], torch.Tensor
+        ] = {}
+        prepared: dict[str, torch.Tensor] = {}
+        for key, tensor in adapter_model.items():
+            template = templates[key]
+            target_device = template.device
+            target_dtype = template.dtype
+            if tensor.device == target_device and tensor.dtype == target_dtype:
+                prepared[key] = tensor
+                continue
+            dedup_key = (_tensor_view_dedup_key(tensor), target_device, target_dtype)
+            moved = converted.get(dedup_key)
+            if moved is None:
+                moved = tensor.to(
+                    device=target_device,
+                    dtype=target_dtype,
+                    non_blocking=True,
+                )
+                converted[dedup_key] = moved
+            prepared[key] = moved
+        return prepared
 
     def _local_lora_adapter_templates(self) -> dict[str, torch.Tensor]:
         templates: dict[str, torch.Tensor] = {}
         for chunk in self.runtime.model:
             for module in chunk.modules():
+                expected_tuple = getattr(module, "_expected_weight_keys_tuple", None)
                 expected_weight_keys = getattr(module, "_expected_weight_keys", None)
-                if not callable(expected_weight_keys):
+                if not callable(expected_tuple) and not callable(expected_weight_keys):
                     continue
                 for suffix, parameter_name in (
                     ("lora_A", "A_T"),
@@ -3252,21 +3846,38 @@ class TrainerRank:
                     parameter = getattr(module, parameter_name, None)
                     if not isinstance(parameter, torch.Tensor):
                         continue
-                    templates.update(
-                        (str(key), parameter) for key in expected_weight_keys(suffix)
-                    )
+                    if callable(expected_tuple):
+                        templates.update(
+                            dict.fromkeys(expected_tuple(suffix), parameter)
+                        )
+                    else:
+                        assert callable(expected_weight_keys)
+                        templates.update(
+                            (str(key), parameter)
+                            for key in expected_weight_keys(suffix)
+                        )
         return templates
 
     def _local_parameter_key_groups(self, name: str) -> tuple[tuple[str, ...], ...]:
         ref = self._slot_ref(name)
-        return tuple(
-            tuple(str(key) for key in expected(str(suffix).removesuffix(".weight")))
-            for chunk in self.runtime.model
-            for module in chunk.modules()
-            if (lora_params := getattr(module, "_lora_params", None)) is not None
-            if (expected := getattr(module, "_expected_weight_keys", None)) is not None
-            for suffix, _param in lora_params(ref)
-        )
+        groups: list[tuple[str, ...]] = []
+        for chunk in self.runtime.model:
+            for module in chunk.modules():
+                lora_params = getattr(module, "_lora_params", None)
+                if lora_params is None:
+                    continue
+                expected_tuple = getattr(module, "_expected_weight_keys_tuple", None)
+                expected = getattr(module, "_expected_weight_keys", None)
+                if not callable(expected_tuple) and not callable(expected):
+                    continue
+                for suffix, _param in lora_params(ref):
+                    clean_suffix = str(suffix).removesuffix(".weight")
+                    if callable(expected_tuple):
+                        groups.append(expected_tuple(clean_suffix))
+                    else:
+                        assert callable(expected)
+                        groups.append(tuple(str(key) for key in expected(clean_suffix)))
+        return tuple(groups)
 
     @staticmethod
     def _slot_ref(name: str | None) -> "LoRASlotRef":
@@ -3323,6 +3934,9 @@ class TrainerRank:
                     grad.div_(ps.get_context_parallel_world_size())
             else:
                 group = ps.get_expert_data_parallel_group()
+            replica = getattr(self, "_forward_replica_group", None)
+            if replica is not None:
+                group = replica
             if group is not None and group.size() > 1:
                 add(group, dist.ReduceOp.SUM, grad)
 
@@ -3335,15 +3949,51 @@ class TrainerRank:
             coalesced_all_reduce(bucket_grads, group=group, op=op)
         return grads
 
+    @property
+    def forward_replica_group(self) -> dist.ProcessGroup | None:
+        return getattr(self, "_forward_replica_group", None)
+
+    def set_forward_replica_group(self, group: dist.ProcessGroup | None) -> None:
+        """Scope admission, input distribution and gradient sums to a DP replica.
+
+        Configure only while this trainer is idle, on every replica member.
+        All TP/CP/EP sizes must be one. Global optimizer norm collectives still
+        require every model rank; this is not an independent optimizer instance.
+        None restores WORLD admission and Megatron DP assignment.
+        A Gloo group uses CPU admission votes even for a CUDA model.
+        """
+        if group is not None:
+            if any(
+                getattr(self._parallel_shape, key) != 1
+                for key in ("tp", "cp", "ep", "etp")
+            ):
+                raise ValueError("forward replica groups require TP1/CP1/EP1")
+            if dist.get_rank(group) < 0:
+                raise ValueError("rank is not a member of the forward replica group")
+        self._forward_replica_group = group
+
+    def _forward_collective_device(self) -> torch.device | str:
+        group = getattr(self, "_forward_replica_group", None)
+        if group is not None and dist.get_backend(group) == "gloo":
+            return "cpu"
+        return self.device if self.device.type == "cuda" else "cpu"
+
     def _validate_replicated_top_level_count(
         self, count: int, *, yield_empty: bool
     ) -> None:
         if not (dist.is_available() and dist.is_initialized()):
             return
         configurations: list[tuple[int, bool] | None] = [
-            None for _ in range(dist.get_world_size())
+            None
+            for _ in range(
+                dist.get_world_size(getattr(self, "_forward_replica_group", None))
+            )
         ]
-        dist.all_gather_object(configurations, (int(count), yield_empty))
+        dist.all_gather_object(
+            configurations,
+            (int(count), yield_empty),
+            group=getattr(self, "_forward_replica_group", None),
+        )
         if len(set(configurations)) == 1:
             return
         raise ValueError(
@@ -3354,6 +4004,9 @@ class TrainerRank:
         )
 
     def _dp_rank_and_size(self) -> tuple[int, int]:
+        group = getattr(self, "_forward_replica_group", None)
+        if group is not None:
+            return dist.get_rank(group), dist.get_world_size(group)
         try:
             from megatron.core import parallel_state as ps
 
@@ -3646,6 +4299,21 @@ class TrainerRank:
             else None
         )
         try:
+            wave_vision_embeds: dict[str, torch.Tensor] | None = None
+            wave_images = [
+                img
+                for group in plan.groups
+                for item in group.items
+                for img in item.images
+            ]
+            if wave_images:
+                sidecar = self._ensure_vision_sidecar()
+                model_dtype = next(self.runtime.model[0].parameters()).dtype
+                wave_vision_embeds = sidecar.encode_images(
+                    wave_images,
+                    device=self.device,
+                    dtype=model_dtype,
+                )
             for group_index, group in enumerate(plan.groups):
                 from art.megatron.lora import use_lora_slot
 
@@ -3653,7 +4321,14 @@ class TrainerRank:
                     self._set_hybridep_rows(hybridep[0][group_index])
                 with torch.set_grad_enabled(group.grad_enabled):
                     with use_lora_slot(group.slot_ref):
-                        prepared = self._prepare_packed_forward(group.packed)
+                        if wave_vision_embeds is not None:
+                            prepared = self._prepare_packed_forward(
+                                group.packed,
+                                items=group.items,
+                                vision_embeddings=wave_vision_embeds,
+                            )
+                        else:
+                            prepared = self._prepare_packed_forward(group.packed)
                         from art.megatron.routed_experts import (
                             prepare_routes,
                             use_routes,
@@ -3747,7 +4422,7 @@ class TrainerRank:
 
     @contextmanager
     def _cache_recovery_episode(
-        self, *, error: BaseException | None = None
+        self, *, error: BaseException | None = None, sync_across_dp: bool = False
     ) -> Iterator[tuple[object, float | None]]:
         state = None
         started = None
@@ -3796,6 +4471,14 @@ class TrainerRank:
                         else:
                             state.cost += elapsed
                             state.high = max(state.high, elapsed)
+                            if sync_across_dp:
+                                state.world_cost += elapsed
+                                state.world_high = max(state.world_high, elapsed)
+                            else:
+                                state.local_cost += elapsed
+                                state.local_high = max(state.local_high, elapsed)
+                            state.recorded_cost += elapsed
+                            state.recorded_high = max(state.recorded_high, elapsed)
                         _planner_evidence.record(
                             self,
                             "recovery",
@@ -3898,13 +4581,15 @@ class TrainerRank:
             return values
         tensor = torch.tensor(
             values,
-            device=self.device if self.device.type == "cuda" else "cpu",
+            device=self._forward_collective_device() if sync_across_dp else self.device,
             dtype=torch.float64,
         )
         dist.all_reduce(
             tensor,
             op=getattr(dist.ReduceOp, op),
-            group=None if sync_across_dp else self._forward_memory_group(),
+            group=getattr(self, "_forward_replica_group", None)
+            if sync_across_dp
+            else self._forward_memory_group(),
         )
         return [float(value) for value in tensor.tolist()]
 
@@ -3941,9 +4626,41 @@ class TrainerRank:
             backward.harvest()
         now = self._recovery_clock()
         elapsed = None if now is None or started is None else now - started
+        group_invalid = False
+        local_group_size = 1
+        world_group_size = 1
+        dist_mod = globals().get("dist")
+        if (
+            dist_mod is not None
+            and dist_mod.is_available()
+            and dist_mod.is_initialized()
+        ):
+            get_world_size = getattr(dist_mod, "get_world_size", None)
+            if callable(get_world_size):
+                try:
+                    local_group = self._forward_memory_group()
+                    local_group_size = int(
+                        get_world_size(local_group)
+                        if local_group is not None
+                        else get_world_size()
+                    )
+                    if sync_across_dp:
+                        world_group = getattr(self, "_forward_replica_group", None)
+                        world_group_size = int(
+                            get_world_size(world_group)
+                            if world_group is not None
+                            else get_world_size()
+                        )
+                    else:
+                        world_group_size = local_group_size
+                    if local_group_size < 1 or world_group_size < local_group_size:
+                        group_invalid = True
+                except Exception:
+                    group_invalid = True
         with state.lock:
             invalid = (
                 state.invalid
+                or group_invalid
                 or (backward is not None and backward.invalid)
                 or state.owner is not owner
                 or elapsed is None
@@ -3954,9 +4671,45 @@ class TrainerRank:
             # B survives forward rollback. O deliberately includes observer spans
             # also covered by recovery; reductions retain the original topology.
             work = state.work + (0.0 if backward is None else backward.work_ns / 1e9)
-            accounted_cost = projected + (
-                0.0 if backward is None else backward.cost_ns / 1e9
-            )
+            observer_cost = 0.0 if backward is None else backward.cost_ns / 1e9
+            accounted_cost = projected + observer_cost
+            # Normalize synchronized collective episodes by their participating
+            # group size before SUM so parallel ranks do not multiply the same
+            # wall-clock barrier pause by world_size (e.g. 8x on CP=8), while
+            # disjoint DP-local episodes still sum across DP replicas.
+            if local_group_size == 1 and world_group_size == 1:
+                cost_share = accounted_cost
+                high_share = state.high
+            else:
+                manual_cost = max(0.0, state.cost - state.recorded_cost)
+                elapsed_val = 0.0 if elapsed is None else elapsed
+                if sync_across_dp:
+                    cost_share = (
+                        state.world_cost / world_group_size
+                        + state.local_cost / local_group_size
+                        + manual_cost
+                        + (elapsed_val + observer_cost) / world_group_size
+                    )
+                    high_share = (
+                        max(
+                            state.world_high / world_group_size,
+                            state.local_high / local_group_size,
+                        )
+                        if state.high == state.recorded_high
+                        else state.high
+                    )
+                else:
+                    cost_share = (
+                        state.world_cost
+                        + state.local_cost
+                        + elapsed_val
+                        + observer_cost
+                    ) / local_group_size + manual_cost
+                    high_share = (
+                        max(state.world_high, state.local_high) / local_group_size
+                        if state.high == state.recorded_high
+                        else state.high
+                    )
             invalid |= any(
                 not math.isfinite(value) or value < 0
                 for value in (
@@ -3966,11 +4719,14 @@ class TrainerRank:
                     state.high,
                     projected + state.high,
                     accounted_cost + state.high,
+                    cost_share,
+                    high_share,
+                    cost_share + high_share,
                 )
             )
-            local_cost = [0.0, 0.0] if invalid else [accounted_cost, state.high]
-        # SUM costs deliberately overcharges parallel ranks; unlike MAX of
-        # lifetime costs, it cannot miss episodes with different slow ranks.
+            local_cost = [0.0, 0.0] if invalid else [cost_share, high_share]
+        # SUM of scope-normalized shares measures wall-clock seconds for shared
+        # episodes while still summing disjoint DP-local episodes across ranks.
         costs = self._recovery_reduce(
             local_cost, op="SUM", sync_across_dp=sync_across_dp
         )
@@ -4218,10 +4974,14 @@ class TrainerRank:
             return local
         value = torch.tensor(
             int(local),
-            device=self.device if self.device.type == "cuda" else "cpu",
+            device=self._forward_collective_device(),
             dtype=torch.int32,
         )
-        dist.all_reduce(value, op=dist.ReduceOp.MIN)
+        dist.all_reduce(
+            value,
+            op=dist.ReduceOp.MIN,
+            group=getattr(self, "_forward_replica_group", None),
+        )
         return bool(value.item())
 
     def _forward_item(self, request: AnyForwardInput) -> _ForwardItem:
@@ -4253,18 +5013,54 @@ class TrainerRank:
                 )
         routes = request.routed_experts
         if routes is not None:
-            from art.megatron.routed_experts import router_bindings, validate_routes
+            from art.megatron.routed_experts import (
+                route_prefix_cache_lookup,
+                router_bindings,
+                validate_routes,
+            )
 
             if not hasattr(self, "_routing_bindings"):
                 self._routing_bindings = router_bindings(self.runtime.model)
+            prefix_cache = getattr(self, "_route_prefix_cache", None)
+            prefix_key = None
+            toks_np = None
+            ref_prefix = None
+            if prefix_cache is not None:
+                prefix_key, toks_np, ref_prefix = route_prefix_cache_lookup(
+                    prefix_cache,
+                    input_ids=input_ids,
+                    routes=routes,
+                    bindings_id=id(self._routing_bindings),
+                )
+            validate_kwargs = (
+                {"reference_prefix": ref_prefix} if ref_prefix is not None else {}
+            )
             routes = validate_routes(
                 routes,
                 int(input_ids.numel()),
                 self.runtime.provider.num_layers,
                 self._routing_bindings,
+                **validate_kwargs,
             )
+            if (
+                prefix_cache is not None
+                and prefix_key is not None
+                and toks_np is not None
+            ):
+                existing = prefix_cache.get(prefix_key)
+                if existing is None or len(toks_np) > len(existing[0]):
+                    prefix_cache[prefix_key] = (toks_np, routes)
+        images = (
+            validate_sequence_images(request.images, int(input_ids.numel()))
+            if request.images
+            else ()
+        )
         return _ForwardItem(
-            request=request, input_ids=input_ids, labels=labels, routed_experts=routes
+            request=request,
+            input_ids=input_ids,
+            labels=labels,
+            routed_experts=routes,
+            images=images,
         )
 
     def _forward_packed(
@@ -4275,24 +5071,45 @@ class TrainerRank:
         hidden_by_row = self._gather_sequence_parallel_hidden(
             self._decoder_hidden(prepared)
         )
-        outputs = self._project_head(items, prepared, hidden_by_row)
         group = prepared.context_parallel_group
         if group is None:
-            return outputs
-        tensors = [
-            tensor
-            for output in outputs
+            return self._project_head(items, prepared, hidden_by_row)
+
+        global_positions_by_item = getattr(prepared, "global_positions_by_item", None)
+        token_uids = getattr(prepared, "token_uids", None)
+        packed_token_count = int(getattr(prepared, "packed_token_count", 0))
+        cp_target_sink: list[tuple[torch.Tensor, _DeduplicatedTargets]] | None = None
+        if (
+            global_positions_by_item is not None
+            and token_uids is not None
+            and packed_token_count > 0
+            and _has_shared_labelled_positions(
+                global_positions_by_item, items, packed_token_count
+            )
+        ):
+            cp_target_sink = []
+            self._cp_target_bundle_sink = cp_target_sink
+        try:
+            outputs = self._project_head(items, prepared, hidden_by_row)
+        finally:
+            self._cp_target_bundle_sink = None
+
+        cp_target_bundle = cp_target_sink[0] if cp_target_sink else None
+        tensors: list[torch.Tensor] = []
+        if cp_target_bundle is not None:
+            tensors.append(cp_target_bundle[0])
+        for output in outputs:
             for tensor in (
                 output.target_logprobs,
                 output.logits,
                 output.hidden_states,
                 None if output.top_k is None else output.top_k.logprobs,
                 None if output.top_k is None else output.top_k.tokens,
-            )
-            if tensor is not None
-        ]
+            ):
+                if tensor is not None:
+                    tensors.append(tensor)
         grad_flags = [False for _ in tensors]
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and tensors:
             flags = torch.tensor(
                 [
                     tensor.is_floating_point()
@@ -4306,7 +5123,52 @@ class TrainerRank:
             grad_flags = flags.tolist()
         needs_grad = iter(grad_flags)
 
-        def gather(tensor: torch.Tensor | None) -> torch.Tensor | None:
+        gathered_target_logprobs: list[torch.Tensor | None] | None = None
+        if cp_target_bundle is not None:
+            local_unique_logprobs, dedup = cp_target_bundle
+            assert dedup.local_to_global is not None
+            if next(needs_grad) and not local_unique_logprobs.requires_grad:
+                # Empty shards must still enter decoder backward collectives.
+                # A frozen decoder with a trainable head only needs a leaf.
+                local_unique_logprobs = (
+                    local_unique_logprobs + hidden_by_row.reshape(-1)[:1].sum() * 0.0
+                )
+                local_unique_logprobs.requires_grad_(True)
+            global_unique_logprobs = cast(
+                torch.Tensor,
+                _GatherContextParallelRows.apply(
+                    local_unique_logprobs,
+                    dedup.local_to_global,
+                    dedup.table_size,
+                    group,
+                ),
+            )
+            gathered_target_logprobs = [None for _ in items]
+            _scatter_deduplicated_logprobs(
+                global_unique_logprobs,
+                dedup,
+                gathered_target_logprobs,
+                device=hidden_by_row.device,
+            )
+            gathered_target_logprobs, _ = _anchor_disconnected_outputs(
+                gathered_target_logprobs,
+                [],
+                hidden_by_row,
+            )
+            if not any(
+                output.logits is not None
+                or output.hidden_states is not None
+                or output.top_k is not None
+                for output in outputs
+            ):
+                return [
+                    replace(output, target_logprobs=gathered_target_logprobs[index])
+                    for index, output in enumerate(outputs)
+                ]
+
+        def gather(
+            tensor: torch.Tensor | None, positions: torch.Tensor, length: int
+        ) -> torch.Tensor | None:
             if tensor is None:
                 return None
             if next(needs_grad) and not tensor.requires_grad:
@@ -4319,17 +5181,39 @@ class TrainerRank:
         for index, (item, output, source_positions) in enumerate(
             zip(items, outputs, prepared.source_positions_by_item, strict=True)
         ):
+            if (
+                output.target_logprobs is None
+                and output.logits is None
+                and output.hidden_states is None
+                and output.top_k is None
+            ):
+                if gathered_target_logprobs is not None:
+                    outputs[index] = replace(
+                        output,
+                        target_logprobs=gathered_target_logprobs[index],
+                    )
+                continue
             positions = source_positions.to(device=hidden_by_row.device)
             length = int(item.input_ids.numel())
             outputs[index] = replace(
                 output,
-                target_logprobs=gather(output.target_logprobs),
-                logits=gather(output.logits),
-                hidden_states=gather(output.hidden_states),
+                target_logprobs=(
+                    gathered_target_logprobs[index]
+                    if gathered_target_logprobs is not None
+                    else gather(output.target_logprobs, positions, length)
+                ),
+                logits=gather(output.logits, positions, length),
+                hidden_states=gather(output.hidden_states, positions, length),
                 top_k=(
                     TopK(
-                        cast(torch.Tensor, gather(output.top_k.logprobs)),
-                        cast(torch.Tensor, gather(output.top_k.tokens)),
+                        cast(
+                            torch.Tensor,
+                            gather(output.top_k.logprobs, positions, length),
+                        ),
+                        cast(
+                            torch.Tensor,
+                            gather(output.top_k.tokens, positions, length),
+                        ),
                     )
                     if output.top_k is not None
                     else None
@@ -4354,11 +5238,46 @@ class TrainerRank:
             dict[str, object] | None,
             forward_kwargs.pop("extra_block_kwargs", None),
         )
-        preprocessed = model._preprocess(
-            input_ids=prepared.tokens,
-            position_ids=prepared.position_ids,
-            packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
-        )
+        if prepared.vision_scatter is not None:
+            embed_pos = (
+                prepared.position_ids
+                if getattr(
+                    getattr(model, "embedding", None), "add_position_embedding", False
+                )
+                else None
+            )
+            decoder_input_override = model.embedding(
+                input_ids=prepared.tokens,
+                position_ids=embed_pos,
+            )
+            scatter = prepared.vision_scatter
+            if int(scatter.dst_rows.numel()) > 0:
+                vision_rows = (
+                    scatter.packed_embeddings.index_select(0, scatter.src_rows)
+                    .to(dtype=decoder_input_override.dtype)
+                    .unsqueeze(1)
+                )
+                decoder_input_override = decoder_input_override.index_copy(
+                    0, scatter.dst_rows, vision_rows
+                )
+            if (
+                torch.is_grad_enabled()
+                and decoder_input_override.is_leaf
+                and not decoder_input_override.requires_grad
+            ):
+                decoder_input_override.requires_grad_(True)
+            preprocessed = model._preprocess(
+                input_ids=prepared.tokens,
+                position_ids=prepared.position_ids,
+                decoder_input=decoder_input_override,
+                packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
+            )
+        else:
+            preprocessed = model._preprocess(
+                input_ids=prepared.tokens,
+                position_ids=prepared.position_ids,
+                packed_seq_params=cast("PackedSeqParams", prepared.packed_seq_params),
+            )
         (
             decoder_input,
             rotary_pos_emb,
@@ -4397,9 +5316,174 @@ class TrainerRank:
             else None
         )
         device = hidden_by_row.device
-        target_logprobs = [None for _ in items]
+        target_logprobs: list[torch.Tensor | None] = [None for _ in items]
         logits: list[torch.Tensor | None] = [None for _ in items]
         top_k: list[TopK | None] = [None for _ in items]
+
+        cp_sink = getattr(self, "_cp_target_bundle_sink", None)
+        dedup_result: tuple[torch.Tensor, _DeduplicatedTargets] | None = None
+        if cp_sink is not None:
+            global_positions_by_item = cast(
+                Sequence[torch.Tensor],
+                getattr(prepared, "global_positions_by_item"),
+            )
+            token_uids = cast(torch.Tensor, getattr(prepared, "token_uids"))
+            packed_token_count = int(getattr(prepared, "packed_token_count"))
+            extra_local = [
+                prepared.positions_by_item[index].to(device=device)
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            extra_global = [
+                global_positions_by_item[index]
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            dedup_result = _build_deduplicated_targets(
+                positions_by_item=global_positions_by_item,
+                labels_by_item=[item.labels for item in items],
+                device=device,
+                extra_local_positions=extra_local,
+                local_token_uids=token_uids,
+                packed_token_count=packed_token_count,
+                extra_global_positions=extra_global,
+            )
+        elif _has_shared_labelled_positions(
+            prepared.positions_by_item,
+            items,
+            int(getattr(prepared, "packed_token_count", 0)),
+        ):
+            local_labels = [
+                _select_item_labels(item.labels, source_positions)
+                if item.labels is not None
+                else None
+                for item, source_positions in zip(
+                    items, prepared.source_positions_by_item, strict=True
+                )
+            ]
+            extra_local = [
+                prepared.positions_by_item[index].to(device=device)
+                for index, item in enumerate(items)
+                if item.request.logits or item.request.top_k is not None
+            ]
+            dedup_result = _build_deduplicated_targets(
+                positions_by_item=prepared.positions_by_item,
+                labels_by_item=local_labels,
+                device=device,
+                extra_local_positions=extra_local,
+            )
+
+        if dedup_result is not None:
+            row_tensor, dedup = dedup_result
+            any_logits = False
+            any_topk = False
+            for index, (item, positions_cpu) in enumerate(
+                zip(items, prepared.positions_by_item, strict=True)
+            ):
+                if item.request.logits:
+                    any_logits = True
+                    logits[index] = torch.empty(
+                        (int(positions_cpu.numel()), _padded_vocab_size(model)),
+                        device=device,
+                        dtype=hidden_by_row.dtype,
+                    )
+                if item.request.top_k is not None:
+                    any_topk = True
+                    shape = (int(positions_cpu.numel()), item.request.top_k)
+                    top_k[index] = TopK(
+                        logprobs=torch.empty(shape, device=device, dtype=torch.float32),
+                        tokens=torch.empty(shape, device=device, dtype=torch.long),
+                    )
+            local_unique_logprobs = torch.empty(0, device=device, dtype=torch.float32)
+            if int(row_tensor.numel()):
+                num_chunks = (
+                    int(row_tensor.numel()) + _HEAD_CHUNK_TOKENS - 1
+                ) // _HEAD_CHUNK_TOKENS
+                if any_logits or any_topk:
+                    rows_cpu = row_tensor.detach().cpu()
+                    cpu_matches_opt: tuple[_RowMatch | None, ...] = tuple(
+                        _row_match(
+                            positions.cpu(),
+                            rows_cpu,
+                            chunk_tokens=_HEAD_CHUNK_TOKENS,
+                        )
+                        if item.request.logits or item.request.top_k is not None
+                        else None
+                        for item, positions in zip(
+                            items, prepared.positions_by_item, strict=True
+                        )
+                    )
+                    local_row_matches_opt: tuple[_RowMatch | None, ...] = tuple(
+                        (match[0].to(device), match[1].to(device), match[2])
+                        if match is not None
+                        else None
+                        for match in cpu_matches_opt
+                    )
+                    logit_rows_cpu = torch.cat(
+                        tuple(
+                            match[1]
+                            for item, match in zip(items, cpu_matches_opt, strict=True)
+                            if item.request.logits and match is not None
+                        )
+                        or (torch.empty(0, dtype=torch.long),)
+                    ).unique(sorted=True)
+                    logit_rows = logit_rows_cpu.to(device)
+                    logit_bounds = _chunk_boundaries(
+                        logit_rows_cpu,
+                        end=int(row_tensor.numel()),
+                        chunk_tokens=_HEAD_CHUNK_TOKENS,
+                    )
+                else:
+                    local_row_matches_opt = (None,) * len(items)
+                    logit_rows = torch.empty(0, dtype=torch.long, device=device)
+                    logit_bounds = (0,) * (num_chunks + 1)
+                projected_unique = self._project_vocab_parallel(
+                    items,
+                    hidden_by_row,
+                    row_tensor,
+                    row_matches=local_row_matches_opt,
+                    distinct_rows=(),
+                    logit_rows=logit_rows,
+                    logit_bounds=logit_bounds,
+                    output_weight=output_weight,
+                    target_logprobs=target_logprobs,
+                    top_k=top_k,
+                    logits=logits,
+                    label_rows=[None for _ in items],
+                    dedup_targets=dedup,
+                )
+                if projected_unique is not None:
+                    local_unique_logprobs = projected_unique
+            if cp_sink is not None:
+                cp_sink.append((local_unique_logprobs, dedup))
+            else:
+                _scatter_deduplicated_logprobs(
+                    local_unique_logprobs,
+                    dedup,
+                    target_logprobs,
+                    device=device,
+                )
+            target_logprobs, top_k = _anchor_disconnected_outputs(
+                target_logprobs,
+                top_k,
+                hidden_by_row,
+            )
+            return [
+                ForwardOutput(
+                    target_logprobs=target_logprobs[index],
+                    top_k=top_k[index],
+                    logits=logits[index],
+                    hidden_states=(
+                        _select_positions(hidden_by_row, positions)
+                        if item.request.hidden_states
+                        else None
+                    ),
+                )
+                for index, (item, positions) in enumerate(
+                    zip(items, prepared.positions_by_item, strict=True)
+                )
+            ]
+
         label_rows: list[torch.Tensor | None] = [None for _ in items]
         projected_rows: list[torch.Tensor] = []
 
@@ -4516,7 +5600,7 @@ class TrainerRank:
         hidden_by_row: torch.Tensor,
         rows: torch.Tensor,
         *,
-        row_matches: Sequence[_RowMatch],
+        row_matches: Sequence[_RowMatch | None],
         distinct_rows: Sequence[bool],
         logit_rows: torch.Tensor,
         logit_bounds: tuple[int, ...],
@@ -4525,46 +5609,76 @@ class TrainerRank:
         top_k: list[TopK | None],
         logits: list[torch.Tensor | None],
         label_rows: list[torch.Tensor | None],
-    ) -> None:
-        from torch.utils.checkpoint import checkpoint
-
+        dedup_targets: _DeduplicatedTargets | None = None,
+    ) -> torch.Tensor | None:
         model = _language_model(self.runtime.model[0])
         max_top_k = max((int(item.request.top_k or 0) for item in items), default=0)
         need_log_z = any(
             item.labels is not None or item.request.top_k is not None for item in items
         )
+        unique_logprob_chunks: list[torch.Tensor] = []
+        extra_item_indices = (
+            tuple(
+                index
+                for index, item in enumerate(items)
+                if logits[index] is not None or item.request.top_k is not None
+            )
+            if dedup_targets is not None
+            else ()
+        )
         for chunk_index, start in enumerate(
             range(0, int(rows.numel()), _HEAD_CHUNK_TOKENS)
         ):
             chunk_rows = rows[start : start + _HEAD_CHUNK_TOKENS]
-            selections = []
-            for offsets, row_offsets, bounds in row_matches:
-                begin, finish = bounds[chunk_index : chunk_index + 2]
-                selections.append(
-                    (offsets[begin:finish], row_offsets[begin:finish] - start)
+            chunk_u_rows: torch.Tensor | None = None
+            selections: list[tuple[torch.Tensor, torch.Tensor]] = []
+            chunk_labels: list[torch.Tensor | None] = []
+            if dedup_targets is not None:
+                u_start, u_end = dedup_targets.chunk_bounds[
+                    chunk_index : chunk_index + 2
+                ]
+                if u_end > u_start:
+                    chunk_u_rows = dedup_targets.row_offsets[u_start:u_end] - start
+                    chunk_targets: tuple[torch.Tensor, torch.Tensor] | None = (
+                        chunk_u_rows,
+                        dedup_targets.labels[u_start:u_end],
+                    )
+                else:
+                    chunk_targets = None
+                rows_ascending = dedup_targets.rows_ascending[chunk_index]
+            else:
+                for match in row_matches:
+                    assert match is not None
+                    offsets, row_offsets, bounds = match
+                    begin, finish = bounds[chunk_index : chunk_index + 2]
+                    selections.append(
+                        (offsets[begin:finish], row_offsets[begin:finish] - start)
+                    )
+                chunk_labels = [
+                    labels.index_select(0, offsets)
+                    if labels is not None
+                    and item_logprobs is not None
+                    and int(offsets.numel())
+                    else None
+                    for (offsets, _), labels, item_logprobs in zip(
+                        selections, label_rows, target_logprobs, strict=True
+                    )
+                ]
+                labelled = [
+                    (labels, distinct)
+                    for labels, distinct in zip(
+                        chunk_labels, distinct_rows, strict=True
+                    )
+                    if labels is not None
+                ]
+                # One item's single labels on distinct rows: the targets' rows
+                # ascend, which the kernels' backward groups without sorting.
+                rows_ascending = (
+                    len(labelled) == 1
+                    and labelled[0][1]
+                    and int(labelled[0][0].numel()) == int(labelled[0][0].shape[0])
                 )
-            chunk_labels = [
-                labels.index_select(0, offsets)
-                if labels is not None
-                and item_logprobs is not None
-                and int(offsets.numel())
-                else None
-                for (offsets, _), labels, item_logprobs in zip(
-                    selections, label_rows, target_logprobs, strict=True
-                )
-            ]
-            labelled = [
-                (labels, distinct)
-                for labels, distinct in zip(chunk_labels, distinct_rows, strict=True)
-                if labels is not None
-            ]
-            # One item's single labels on distinct rows: the targets' rows
-            # ascend, which the kernels' backward groups without sorting.
-            rows_ascending = (
-                len(labelled) == 1
-                and labelled[0][1]
-                and int(labelled[0][0].numel()) == int(labelled[0][0].shape[0])
-            )
+                chunk_targets = _chunk_targets(selections, chunk_labels)
             # Recompute vocabulary-sized intermediates one chunk at a time in
             # backward; chunking alone otherwise retains every chunk's logits.
             local_logits, log_z, local_topk, target_logits = (
@@ -4574,12 +5688,23 @@ class TrainerRank:
                     output_weight=output_weight,
                     need_log_z=need_log_z,
                     max_top_k=max_top_k,
-                    targets=_chunk_targets(selections, chunk_labels),
+                    targets=chunk_targets,
                     rows_ascending=rows_ascending,
                 )
             )
             if target_logits is not None:
                 target_logits = _all_reduce_tensor_parallel_sum(target_logits)
+            if dedup_targets is not None and chunk_u_rows is not None:
+                if log_z is None or target_logits is None:
+                    raise RuntimeError("target logprobs require logsumexp")
+                if rows_ascending and int(chunk_u_rows.numel()) == int(
+                    chunk_rows.numel()
+                ):
+                    selected_log_z = log_z
+                else:
+                    selected_log_z = log_z.index_select(0, chunk_u_rows)
+                unique_logprob_chunks.append(target_logits - selected_log_z)
+                del selected_log_z
             target_start = 0
             logit_start, logit_end = logit_bounds[chunk_index : chunk_index + 2]
             logit_chunk_offsets = logit_rows[logit_start:logit_end] - start
@@ -4592,8 +5717,20 @@ class TrainerRank:
                     seq_len=int(logit_chunk_offsets.numel()),
                 ).squeeze(0)
 
-            for index, item in enumerate(items):
-                offsets, chunk_offsets = selections[index]
+            iter_indices: Iterable[int] = (
+                extra_item_indices if dedup_targets is not None else range(len(items))
+            )
+            for index in iter_indices:
+                item = items[index]
+                if dedup_targets is not None:
+                    match = row_matches[index]
+                    assert match is not None
+                    offsets_all, row_offsets_all, bounds = match
+                    begin, finish = bounds[chunk_index : chunk_index + 2]
+                    offsets = offsets_all[begin:finish]
+                    chunk_offsets = row_offsets_all[begin:finish] - start
+                else:
+                    offsets, chunk_offsets = selections[index]
                 if int(offsets.numel()) == 0:
                     continue
                 item_logits = logits[index]
@@ -4604,18 +5741,19 @@ class TrainerRank:
                         0,
                         torch.searchsorted(logit_chunk_offsets, chunk_offsets),
                     )
-                labels = chunk_labels[index]
-                item_logprobs = target_logprobs[index]
-                if item_logprobs is not None and labels is not None:
-                    if log_z is None or target_logits is None:
-                        raise RuntimeError("target logprobs require logsumexp")
-                    target_end = target_start + int(labels.numel())
-                    item_logprobs[offsets] = _target_logprobs(
-                        target_logits[target_start:target_end],
-                        labels,
-                        log_z.index_select(0, chunk_offsets),
-                    )
-                    target_start = target_end
+                if dedup_targets is None:
+                    labels = chunk_labels[index]
+                    item_logprobs = target_logprobs[index]
+                    if item_logprobs is not None and labels is not None:
+                        if log_z is None or target_logits is None:
+                            raise RuntimeError("target logprobs require logsumexp")
+                        target_end = target_start + int(labels.numel())
+                        item_logprobs[offsets] = _target_logprobs(
+                            target_logits[target_start:target_end],
+                            labels,
+                            log_z.index_select(0, chunk_offsets),
+                        )
+                        target_start = target_end
                 k = item.request.top_k
                 if k is not None:
                     if log_z is None or local_topk is None:
@@ -4640,6 +5778,14 @@ class TrainerRank:
                     del selected_log_z, values
             # Do not retain prior chunk buffers while the next stats RHS runs.
             del local_logits, chunk_logits, log_z, local_topk, target_logits
+
+        if dedup_targets is None:
+            return None
+        if not unique_logprob_chunks:
+            return torch.empty(0, device=hidden_by_row.device, dtype=torch.float32)
+        if len(unique_logprob_chunks) == 1:
+            return unique_logprob_chunks[0]
+        return torch.cat(unique_logprob_chunks, dim=0)
 
     def _checkpointed_head_stats(
         self,
@@ -4893,14 +6039,73 @@ class TrainerRank:
         )
         return cast(torch.Tensor, gathered).squeeze(1)
 
+    @property
+    def vision_sidecar(self) -> VisionSidecar | None:
+        return self._vision_sidecar
+
+    def set_vision_sidecar(self, sidecar: VisionSidecar | None) -> None:
+        self._vision_sidecar = sidecar
+        self._vision_sidecar_loaded = True
+
+    def load_vision_sidecar(self) -> VisionSidecar | None:
+        if not self._vision_sidecar_loaded:
+            self._vision_sidecar = load_vision_sidecar_for_runtime(
+                self.runtime,
+                device=self.device,
+            )
+            self._vision_sidecar_loaded = True
+        return self._vision_sidecar
+
+    def _ensure_vision_sidecar(self) -> VisionSidecar:
+        sidecar = self.load_vision_sidecar()
+        if sidecar is None:
+            raise RuntimeError(
+                "Received multimodal ForwardInput with images, but this runtime has "
+                "no VisionSidecar (HF config has no vision_config)."
+            )
+        return sidecar
+
+    def _model_uses_mrope(self) -> bool:
+        if self._vision_sidecar is not None:
+            return bool(self._vision_sidecar.uses_mrope)
+        try:
+            model = _language_model(self.runtime.model[0])
+        except RuntimeError:
+            model = None
+        if getattr(model, "position_embedding_type", None) == "mrope":
+            return True
+        return (
+            getattr(self.runtime.provider, "position_embedding_type", None) == "mrope"
+        )
+
+    def _vision_spatial_merge_size(self) -> int:
+        if self._vision_sidecar is not None:
+            return int(self._vision_sidecar.spatial_merge_size)
+        bundle = getattr(self.runtime, "provider_bundle", None)
+        bridge = getattr(bundle, "bridge", None)
+        hf_pretrained = getattr(bridge, "hf_pretrained", None)
+        hf_config = getattr(hf_pretrained, "config", None)
+        vision_config = getattr(hf_config, "vision_config", None)
+        if vision_config is not None:
+            return int(getattr(vision_config, "spatial_merge_size", 2))
+        return 2
+
     def _prepare_packed_forward(
         self,
         batch: PrefixTreePack,
+        *,
+        items: Sequence[_ForwardItem] | None = None,
+        vision_embeddings: Mapping[str, torch.Tensor] | None = None,
     ) -> _PreparedPackedForward:
         topology = self._topology()
         batch = _pad_packed_batch(batch, multiple=int(topology.tp))
         if int(topology.cp) > 1:
-            return self._prepare_context_parallel_forward(batch, topology=topology)
+            return self._prepare_context_parallel_forward(
+                batch,
+                topology=topology,
+                items=items,
+                vision_embeddings=vision_embeddings,
+            )
         from art.megatron.prefix_tree_state import create_prefix_tree_state
         from art.megatron.training.microbatches import (
             _art_flex_sliding_windows,
@@ -4909,12 +6114,32 @@ class TrainerRank:
 
         handler = self.runtime.model_support_handler
         provider = self.runtime.provider
+        token_uids = torch.arange(batch.tokens.numel(), dtype=torch.int64).unsqueeze(0)
+        model_position_ids = (
+            batch.mrope_position_ids
+            if batch.mrope_position_ids is not None
+            else batch.position_ids
+        )
+        vision_scatter = (
+            _build_vision_scatter(
+                batch=batch,
+                items=items,
+                vision_embeddings=vision_embeddings,
+                local_token_uids=token_uids,
+                sequence_parallel=self._sequence_parallel,
+                tp_rank=_tp_rank_for_scatter(int(topology.tp)),
+                tp_size=int(topology.tp),
+                device=self.device,
+            )
+            if vision_embeddings is not None
+            and items is not None
+            and any(item.images for item in items)
+            else None
+        )
         return _PreparedPackedForward(
             tokens=batch.tokens.to(self.device),
-            token_uids=torch.arange(batch.tokens.numel(), dtype=torch.int64).unsqueeze(
-                0
-            ),
-            position_ids=batch.position_ids.to(self.device),
+            token_uids=token_uids,
+            position_ids=model_position_ids.to(self.device),
             attention_state=create_prefix_tree_state(
                 group_ids=batch.group_ids,
                 parent_ids=batch.parent_ids,
@@ -4937,6 +6162,9 @@ class TrainerRank:
                 )
                 for positions in batch.positions_by_sequence
             ),
+            vision_scatter=vision_scatter,
+            global_positions_by_item=batch.positions_by_sequence,
+            packed_token_count=int(batch.tokens.shape[1]),
         )
 
     def _configure_hybridep(
@@ -4956,8 +6184,10 @@ class TrainerRank:
             return None
         from megatron.core.transformer.moe import fused_a2a
 
+        from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
         from art.megatron.train import (
             _ensure_hybridep_capacity,
+            _hybridep_max_supported_capacity,
             _hybridep_token_capacity,
         )
 
@@ -4970,19 +6200,21 @@ class TrainerRank:
         )
         current = fused_a2a._hybrid_ep_buffer
         live = self._has_live_hybridep_graphs()
+        max_rows = max(rows)
         # The buffer must hold the busiest rank's planned rows: cost-aware CP
         # plans (few long histories, shared prefixes) can put more than the
         # near-balanced extent on one rank, and every rank sizes the buffer
         # identically because the planned counts are the same on all ranks.
-        required_capacity = max(
+        resolved_capacity = resolve_hybridep_token_capacity(
             _hybridep_token_capacity(sequence_length, int(topology.cp)),
-            max(rows),
+            max_rows,
+            max_capacity=_hybridep_max_supported_capacity(current_buffer=current),
         )
         if live and (
             current is None
             or id(current) != getattr(self, "_hybridep_buffer_id", None)
             or int(current.configurer.buffer_config.max_num_of_tokens_per_rank)
-            < required_capacity
+            < resolved_capacity
         ):
             raise TrainerRankSlotStateError(
                 "Cannot grow or replace the HybridEP buffer while an earlier "
@@ -4993,7 +6225,7 @@ class TrainerRank:
             self.runtime,
             packed_sequence_length=sequence_length,
             context_parallel_size=int(topology.cp),
-            required_capacity=required_capacity,
+            required_capacity=max_rows,
         )
         current = fused_a2a._hybrid_ep_buffer
         if current is None:
@@ -5075,6 +6307,8 @@ class TrainerRank:
         batch: PrefixTreePack,
         *,
         topology: "ParallelTopology",
+        items: Sequence[_ForwardItem] | None = None,
+        vision_embeddings: Mapping[str, torch.Tensor] | None = None,
     ) -> _PreparedPackedForward:
         from megatron.core import parallel_state as ps
 
@@ -5121,6 +6355,9 @@ class TrainerRank:
             gdn_planner_config=_gdn_planner_config_for_provider(provider, handler),
             block_mask_variants=_art_flex_cp_block_mask_variants(provider, self.device),
             target_device=self.device,
+            model_support_handler=handler,
+            attention_head_dim=provider.kv_channels,
+            attention_value_head_dim=provider.kv_channels,
         )
         if prepared.rank_plan is None:
             raise RuntimeError("CP forward preparation did not return a rank plan")
@@ -5137,15 +6374,43 @@ class TrainerRank:
             _local_position_pairs(local_positions, positions)
             for positions in batch.positions_by_sequence
         )
+        if batch.mrope_position_ids is not None:
+            local_position_ids = _dispatch_tensor(
+                batch.mrope_position_ids,
+                rank_plan=prepared.rank_plan,
+                pad_value=0,
+                pad_multiple=prepared.pad_multiple,
+            ).to(device=self.device, non_blocking=True)
+        else:
+            local_position_ids = prepared.tensors.input_pos
+        vision_scatter = (
+            _build_vision_scatter(
+                batch=batch,
+                items=items,
+                vision_embeddings=vision_embeddings,
+                local_token_uids=local_positions,
+                sequence_parallel=self._sequence_parallel,
+                tp_rank=_tp_rank_for_scatter(int(topology.tp)),
+                tp_size=int(topology.tp),
+                device=self.device,
+            )
+            if vision_embeddings is not None
+            and items is not None
+            and any(item.images for item in items)
+            else None
+        )
         return _PreparedPackedForward(
             tokens=prepared.tensors.tokens,
             token_uids=local_positions,
-            position_ids=prepared.tensors.input_pos,
+            position_ids=local_position_ids,
             attention_state=cast("ArtContextParallelState", prepared.attention_state),
             packed_seq_params=prepared.packed_seq_params,
             positions_by_item=tuple(pair[0] for pair in local_position_pairs),
             source_positions_by_item=tuple(pair[1] for pair in local_position_pairs),
             context_parallel_group=ps.get_context_parallel_group(),
+            vision_scatter=vision_scatter,
+            global_positions_by_item=batch.positions_by_sequence,
+            packed_token_count=int(batch.tokens.shape[1]),
         )
 
     def _topology(self) -> "ParallelTopology":
@@ -5211,6 +6476,7 @@ class TrainerRank:
     # dispatch and per-instance overrides (tests monkeypatch these) behaving as
     # before.
     _forward_micro_batches = _micro_batch_planner._forward_micro_batches
+    _order_micro_batch_items = _micro_batch_planner._order_micro_batch_items
     _plan_admissible_forward = _micro_batch_planner._plan_admissible_forward
     _find_admissible_forward = _micro_batch_planner._find_admissible_forward
     _admit_split_rung = _micro_batch_planner._admit_split_rung
@@ -5318,10 +6584,15 @@ def _active_logical_tokens(requests: Sequence[AnyForwardInput]) -> int:
     )
 
 
-# Grad-enabled single-target training measured flat per packed row across
-# sharing ratios. Wide labels, dense or top-k outputs and no_grad forwards (whose
-# GDN branch states are uncharged) keep the logical/packed ratio extrapolation.
-_PACKED_PRICED_MIXES = frozenset({"target:single", "inactive"})
+# Grad-enabled single-target and bounded multi-column target training (1 <= K <=
+# 16, e.g. stable_reinforce's ``target:(9,)``) measured flat per packed row
+# across sharing ratios. MoE routing replay (``target:single+routes`` and
+# ``target:(K,)+routes``) shares the same packed-row activation scaling because
+# ``prepare_routes`` indexes packed rows and ``_estimate_group_request_output_bytes``
+# accounts for the replay tensors separately. Wide labels (K > 16), dense or
+# top-k grad outputs keep the logical/packed ratio extrapolation.
+_PACKED_PRICED_MIXES = frozenset({"target:single", "target:single+routes", "inactive"})
+_PACKED_PRICED_MAX_TARGET_COLUMNS = 16
 # Packed pricing charges head and caller memory per active logical row: label
 # copies, positions, row-match vectors, saved masks and the caller's loss saves
 # and backward transients. Each request's buffers are separate allocations
@@ -5329,9 +6600,82 @@ _PACKED_PRICED_MIXES = frozenset({"target:single", "inactive"})
 # head peaked at eight blocks plus 22 B (4,118 B). Callers whose head and loss
 # memory peaks above this charge per token are unsupported.
 _PACKED_PRICED_LOGICAL_ROW_BYTES = 12 * 512
-# Shorter single-target requests keep the logical extrapolation, so each
+# Extra per-logical-row charge for each additional target column beyond 1 in a
+# bounded multi-column target mix (``target:(K,)``, 2 <= K <= 16): covers extra
+# int64 labels, checkpointed (row, label) pairs, target-logit/mask/gradient
+# buffers and caller per-column saves with conservative allocator margin.
+_PACKED_PRICED_TARGET_COLUMN_ROW_BYTES = 512
+# Shorter packed-priced requests keep the logical extrapolation, so each
 # packed-priced request brings at least 384 KiB for per-request constants.
 _PACKED_PRICED_MIN_REQUEST_TOKENS = 64
+# Pure no_grad forwards without dense logits or wide targets (K > 16) have no
+# caller backward graph or checkpointed head chunks; decoder activations scale
+# with packed rows. Bound unmeasured sharing extrapolation at 16x beyond the
+# profile's observed logical/packed ratio so 10x-16x compressed forward_only
+# batches anchored at R=1.0x are not inflated back up to logical_tokens.
+_NO_GRAD_PACKED_PRICED_TRUST_GROWTH = 16
+
+
+def _packed_priced_target_columns(mix_key: str) -> int | None:
+    """Target column count for a pure target(+routes)/inactive mix, or None if unsupported."""
+    if mix_key == "inactive":
+        return 0
+    base = mix_key[: -len("+routes")] if mix_key.endswith("+routes") else mix_key
+    if base == "target:single":
+        return 1
+    if base.startswith("target:(") and base.endswith(",)"):
+        body = base[len("target:(") : -2]
+        if body.isascii() and body.isdigit() and str(int(body)) == body:
+            width = int(body)
+            if 1 <= width <= _PACKED_PRICED_MAX_TARGET_COLUMNS:
+                return width
+    return None
+
+
+def _packed_priced_target_width(signature: "_MemorySignature") -> int | None:
+    """Max target width across ``signature.request_mix``, or None if unsupported."""
+    width = 0
+    for mix_key in signature.request_mix:
+        columns = _packed_priced_target_columns(mix_key)
+        if columns is None:
+            return None
+        width = max(width, columns)
+    return width
+
+
+def _packed_priced_logical_row_bytes(signature: "_MemorySignature") -> int:
+    """Per-logical-row head and caller charge for a grad packed-priced signature."""
+    width = _packed_priced_target_width(signature)
+    extra_columns = 0 if width is None or width <= 1 else width - 1
+    return (
+        _PACKED_PRICED_LOGICAL_ROW_BYTES
+        + extra_columns * _PACKED_PRICED_TARGET_COLUMN_ROW_BYTES
+    )
+
+
+def _no_grad_mix_packed_priced(mix_key: str) -> bool:
+    """Whether a no_grad request mix has packed-scaling decoder activations.
+
+    Dense full-vocab logits and wide multi-column targets (K > 16) stay on the
+    conservative logical/packed extrapolation.
+    """
+    if mix_key == "inactive":
+        return True
+    for part in mix_key.split("+"):
+        if part == "logits":
+            return False
+        if part.startswith("target:") and _packed_priced_target_columns(part) is None:
+            return False
+    return True
+
+
+def _no_grad_packed_priced(signature: "_MemorySignature") -> bool:
+    return (
+        bool(signature.grad_modes)
+        and all(not mode for mode in signature.grad_modes)
+        and all(_no_grad_mix_packed_priced(mix) for mix in signature.request_mix)
+        and not signature.short_requests
+    )
 
 
 def _packed_priced(signature: "_MemorySignature", one_layer_recompute: bool) -> bool:
@@ -5341,7 +6685,7 @@ def _packed_priced(signature: "_MemorySignature", one_layer_recompute: bool) -> 
         one_layer_recompute
         and bool(signature.grad_modes)
         and all(signature.grad_modes)
-        and _PACKED_PRICED_MIXES.issuperset(signature.request_mix)
+        and _packed_priced_target_width(signature) is not None
         and not signature.short_requests
     )
 
@@ -5366,15 +6710,125 @@ def _request_mix_key(request: AnyForwardInput) -> str:
         parts.append("hidden")
     if request.routed_experts is not None:
         parts.append("routes")
+    if request.images:
+        parts.append("images")
     return "+".join(parts) if parts else "inactive"
 
 
-def _short_request(request: AnyForwardInput) -> bool:
+def _short_request(request: AnyForwardInput, *, no_grad: bool = False) -> bool:
     """Too short for packed pricing: a duplicate adds no packed row, and caller
-    memory per request can outgrow its few logical-row charges."""
+    or per-request buffer rounding can outgrow its few logical-row charges."""
+    mix_key = _request_mix_key(request)
+    if mix_key == "inactive":
+        return False
+    columns = _packed_priced_target_columns(mix_key)
+    eligible = (columns is not None and columns > 0) or (
+        (no_grad or request.no_grad is True) and _no_grad_mix_packed_priced(mix_key)
+    )
     return (
-        _request_mix_key(request) == "target:single"
+        eligible
         and int(request.input_tokens.numel()) < _PACKED_PRICED_MIN_REQUEST_TOKENS
+    )
+
+
+def _tp_rank_for_scatter(tp_size: int) -> int:
+    if tp_size <= 1:
+        return 0
+    from megatron.core import parallel_state as ps
+
+    return int(ps.get_tensor_model_parallel_rank())
+
+
+def _build_vision_scatter(
+    *,
+    batch: PrefixTreePack,
+    items: Sequence[_ForwardItem],
+    vision_embeddings: Mapping[str, torch.Tensor],
+    local_token_uids: torch.Tensor,
+    sequence_parallel: bool,
+    tp_rank: int,
+    tp_size: int,
+    device: torch.device,
+) -> _PreparedVisionScatter:
+    """Build local (CP/TP/SP-aware) vision embedding scatter indices on CPU."""
+    packed_seq_len = int(batch.tokens.shape[1])
+    sha_base_offset: dict[str, int] = {}
+    embed_parts: list[torch.Tensor] = []
+    embed_cursor = 0
+    for item in items:
+        for img in item.images:
+            if img.sha256 in sha_base_offset:
+                continue
+            embed = vision_embeddings.get(img.sha256)
+            if embed is None:
+                raise RuntimeError(
+                    f"Missing encoded vision embeddings for sha256={img.sha256!r}"
+                )
+            if int(embed.shape[0]) != img.num_tokens:
+                raise ValueError(
+                    f"Vision embedding length mismatch for sha256={img.sha256!r}: "
+                    f"got {int(embed.shape[0])}, expected {img.num_tokens}"
+                )
+            sha_base_offset[img.sha256] = embed_cursor
+            embed_parts.append(embed)
+            embed_cursor += int(embed.shape[0])
+
+    packed_embed_index = torch.full((packed_seq_len,), -1, dtype=torch.int64)
+    for seg in batch.segments:
+        rep_item = items[seg.sequence_indices[0]]
+        if not rep_item.images:
+            continue
+        for img in rep_item.images:
+            overlap_start = max(seg.start, img.offset)
+            overlap_end = min(seg.end, img.offset + img.num_tokens)
+            if overlap_start < overlap_end:
+                span_len = overlap_end - overlap_start
+                packed_pos_start = seg.packed_start + (overlap_start - seg.start)
+                embed_pos_start = sha_base_offset[img.sha256] + (
+                    overlap_start - img.offset
+                )
+                packed_embed_index[packed_pos_start : packed_pos_start + span_len] = (
+                    torch.arange(
+                        embed_pos_start,
+                        embed_pos_start + span_len,
+                        dtype=torch.int64,
+                    )
+                )
+
+    flat_uids = local_token_uids.detach().cpu().reshape(-1).to(dtype=torch.int64)
+    if sequence_parallel and tp_size > 1:
+        local_len = int(flat_uids.numel())
+        if local_len % tp_size != 0:
+            raise RuntimeError(
+                f"Local sequence length {local_len} must be divisible by TP={tp_size} "
+                "for sequence-parallel vision embedding scatter."
+            )
+        sp_len = local_len // tp_size
+        sp_offset = tp_rank * sp_len
+        sp_uids = flat_uids[sp_offset : sp_offset + sp_len]
+    else:
+        sp_uids = flat_uids
+
+    valid_uid_mask = (sp_uids >= 0) & (sp_uids < packed_seq_len)
+    safe_uids = sp_uids.clamp(0, max(packed_seq_len - 1, 0))
+    mapped = torch.where(
+        valid_uid_mask,
+        packed_embed_index.index_select(0, safe_uids)
+        if packed_seq_len > 0
+        else torch.full_like(sp_uids, -1),
+        torch.full_like(sp_uids, -1),
+    )
+    dst_rows = torch.nonzero(mapped >= 0, as_tuple=False).reshape(-1)
+    src_rows = mapped.index_select(0, dst_rows)
+    packed_embeddings = (
+        torch.cat(embed_parts, dim=0)
+        if embed_parts
+        else torch.empty((0, 0), device=device)
+    )
+    return _PreparedVisionScatter(
+        packed_embeddings=packed_embeddings,
+        dst_rows=dst_rows.to(device=device, non_blocking=True),
+        src_rows=src_rows.to(device=device, non_blocking=True),
     )
 
 
@@ -5400,15 +6854,32 @@ def _pad_packed_batch(
         dtype=batch.group_ids.dtype,
         device=device,
     ).unsqueeze(0)
+    pos_pad_shape = (*batch.position_ids.shape[:-1], pad)
+    padded_position_ids = torch.cat(
+        (batch.position_ids, batch.position_ids.new_zeros(pos_pad_shape)),
+        dim=-1,
+    )
+    padded_mrope = (
+        None
+        if batch.mrope_position_ids is None
+        else torch.cat(
+            (
+                batch.mrope_position_ids,
+                batch.mrope_position_ids.new_zeros(
+                    (*batch.mrope_position_ids.shape[:-1], pad)
+                ),
+            ),
+            dim=-1,
+        )
+    )
     return PrefixTreePack(
         tokens=torch.cat((batch.tokens, batch.tokens.new_zeros((1, pad))), dim=1),
         group_ids=torch.cat((batch.group_ids, pad_group_ids), dim=1),
         parent_ids=torch.cat((batch.parent_ids, pad_group_ids), dim=1),
-        position_ids=torch.cat(
-            (batch.position_ids, batch.position_ids.new_zeros((1, pad))), dim=1
-        ),
+        position_ids=padded_position_ids,
         positions_by_sequence=batch.positions_by_sequence,
         segments=batch.segments,
+        mrope_position_ids=padded_mrope,
     )
 
 
@@ -5815,6 +7286,344 @@ def _validate_custom_optimizer_state(
             f"expected FP32 tensors with shape {expected_shape} and a nonnegative "
             f"finite step (invalid={invalid}, step={state.step})."
         )
+
+
+def _has_shared_labelled_positions(
+    positions_by_item: Sequence[torch.Tensor],
+    items: Sequence[_ForwardItem],
+    packed_token_count: int = 0,
+) -> bool:
+    """True iff labelled items share any packed row (or repeat a row).
+
+    Zero-overhead O(B log B) interval check on CPU in the disjoint ``R = 1.0x``
+    case, with no GPU synchronization.
+    """
+    labelled_pos = [
+        positions
+        for item, positions in zip(items, positions_by_item, strict=True)
+        if item.labels is not None and int(positions.numel()) > 0
+    ]
+    if len(labelled_pos) <= 1:
+        return False
+    total = sum(int(pos.numel()) for pos in labelled_pos)
+    if packed_token_count > 0 and total > packed_token_count:
+        return True
+    if all(pos.device.type == "cpu" for pos in labelled_pos):
+        seen_first: set[int] = set()
+        intervals: list[tuple[int, int]] = []
+        all_monotonic = True
+        for pos in labelled_pos:
+            first = int(pos[0])
+            if first in seen_first:
+                return True
+            seen_first.add(first)
+            last = int(pos[-1])
+            length = int(pos.numel())
+            if length > 1:
+                if (
+                    last - first + 1 == length and bool((pos[1:] == pos[:-1] + 1).all())
+                ) or bool((pos[1:] > pos[:-1]).all()):
+                    intervals.append((first, last))
+                else:
+                    all_monotonic = False
+                    break
+            else:
+                intervals.append((first, last))
+        if all_monotonic:
+            intervals.sort()
+            if all(
+                intervals[index][0] > intervals[index - 1][1]
+                for index in range(1, len(intervals))
+            ):
+                return False
+        joined = torch.cat(labelled_pos)
+        return int(joined.unique().numel()) < int(joined.numel())
+    device = labelled_pos[0].device
+    joined = torch.cat([pos.to(device=device) for pos in labelled_pos])
+    return int(joined.unique().numel()) < int(joined.numel())
+
+
+def _select_item_labels(
+    labels: torch.Tensor,
+    source_positions: torch.Tensor,
+) -> torch.Tensor:
+    length = int(source_positions.numel())
+    if length == 0:
+        return labels[:0]
+    if (
+        length == int(labels.shape[0])
+        and source_positions.device.type == "cpu"
+        and int(source_positions[0]) == 0
+        and int(source_positions[-1]) == length - 1
+        and (
+            length == 1
+            or bool((source_positions[1:] == source_positions[:-1] + 1).all())
+        )
+    ):
+        return labels
+    return labels.index_select(0, source_positions.to(device=labels.device))
+
+
+def _cat_to_device(
+    tensors: Sequence[torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    if not tensors:
+        return torch.empty(0, dtype=torch.long, device=device)
+    if len(tensors) == 1:
+        return tensors[0].to(device=device, dtype=torch.long)
+    first_device = tensors[0].device
+    if all(tensor.device == first_device for tensor in tensors):
+        return torch.cat(list(tensors)).to(device=device, dtype=torch.long)
+    return torch.cat([tensor.to(device=device, dtype=torch.long) for tensor in tensors])
+
+
+def _build_deduplicated_targets(
+    *,
+    positions_by_item: Sequence[torch.Tensor],
+    labels_by_item: Sequence[torch.Tensor | None],
+    device: torch.device,
+    extra_local_positions: Sequence[torch.Tensor],
+    local_token_uids: torch.Tensor | None = None,
+    packed_token_count: int = 0,
+    extra_global_positions: Sequence[torch.Tensor] = (),
+) -> tuple[torch.Tensor, _DeduplicatedTargets] | None:
+    """Deduplicate identical ``(packed_row, label)`` pairs across all labelled items.
+
+    When ``local_token_uids`` is provided (CP > 1), deduplication runs in global
+    packed coordinates so all CP ranks share one deterministic target table,
+    allowing a single fused CP ``all_reduce`` over unique targets.
+    """
+    pos_parts: list[torch.Tensor] = []
+    label_parts: list[torch.Tensor] = []
+    item_meta: list[tuple[int, tuple[int, ...], int, int]] = []
+    cursor = 0
+    for index, (positions, labels) in enumerate(
+        zip(positions_by_item, labels_by_item, strict=True)
+    ):
+        if labels is None:
+            continue
+        shape = tuple(labels.shape)
+        numel = int(labels.numel())
+        rows_n = int(labels.shape[0])
+        item_meta.append((index, shape, cursor, cursor + numel))
+        cursor += numel
+        if numel == 0:
+            continue
+        cols = numel // rows_n
+        if cols == 1:
+            flat_pos = positions.reshape(-1)
+        else:
+            flat_pos = positions.reshape(-1, 1).expand(rows_n, cols).reshape(-1)
+        pos_parts.append(flat_pos)
+        label_parts.append(labels.reshape(-1))
+
+    if not label_parts:
+        return None
+
+    all_pos = _cat_to_device(pos_parts, device)
+    all_labels = _cat_to_device(label_parts, device)
+    max_label = (1 << 32) - 1
+    in_range = (all_labels >= 0) & (all_labels < max_label)
+    norm_labels = torch.where(in_range, all_labels, -1)
+    # Encode non-ignored (pos, label) into non-negative int64 keys and ignored
+    # (-100) labels into -1, which sorts uniquely to index 0 when present.
+    keys = torch.where(
+        all_labels != -100,
+        (all_pos << 32) | (norm_labels + 1),
+        -1,
+    )
+    del all_pos, all_labels, in_range, norm_labels
+
+    unique_keys, item_indices = torch.unique(keys, sorted=True, return_inverse=True)
+    del keys
+
+    has_ignored = bool(
+        int(unique_keys.numel()) > 0 and int(unique_keys[0].item()) == -1
+    )
+    valid_unique_keys = unique_keys[1:] if has_ignored else unique_keys
+    table_size = int(valid_unique_keys.numel())
+    if table_size == 0:
+        return None
+    unique_pos = valid_unique_keys >> 32
+    unique_labels = (valid_unique_keys & 0xFFFFFFFF) - 1
+    del unique_keys, valid_unique_keys
+
+    if not has_ignored:
+        item_slices = tuple(
+            (index, shape, start, end, end > start)
+            for index, shape, start, end in item_meta
+        )
+    else:
+        item_has_valid = torch.stack(
+            [
+                (item_indices[start:end] != 0).any()
+                if end > start
+                else torch.tensor(False, device=device)
+                for _, _, start, end in item_meta
+            ]
+        ).tolist()
+        projected_set: torch.Tensor | None = None
+        slices_list: list[tuple[int, tuple[int, ...], int, int, bool]] = []
+        for (index, shape, start, end), has_valid in zip(
+            item_meta, item_has_valid, strict=True
+        ):
+            if end == start:
+                overlaps = False
+            elif has_valid:
+                overlaps = True
+            else:
+                if projected_set is None:
+                    extra = (
+                        extra_global_positions
+                        if local_token_uids is not None
+                        else extra_local_positions
+                    )
+                    proj_parts = [
+                        unique_pos,
+                        *[
+                            p.to(device=device, dtype=torch.long)
+                            for p in extra
+                            if int(p.numel()) > 0
+                        ],
+                    ]
+                    projected_set = torch.cat(proj_parts).unique(sorted=True)
+                item_pos = positions_by_item[index].to(device=device, dtype=torch.long)
+                overlaps = bool(torch.isin(item_pos, projected_set).any().item())
+            slices_list.append((index, shape, start, end, overlaps))
+        item_slices = tuple(slices_list)
+
+    if local_token_uids is not None:
+        flat_uids = local_token_uids.reshape(-1).to(device=device, dtype=torch.long)
+        valid_uid_local = torch.nonzero(flat_uids >= 0, as_tuple=False).reshape(-1)
+        valid_uid_global = flat_uids.index_select(0, valid_uid_local)
+        global_to_local = torch.full(
+            (packed_token_count,), -1, dtype=torch.long, device=device
+        )
+        if int(valid_uid_global.numel()):
+            global_to_local.index_copy_(0, valid_uid_global, valid_uid_local)
+        mapped_local_rows = global_to_local.index_select(0, unique_pos)
+        local_to_global: torch.Tensor | None = torch.nonzero(
+            mapped_local_rows >= 0, as_tuple=False
+        ).reshape(-1)
+        local_unique_rows = mapped_local_rows.index_select(0, local_to_global)
+        local_unique_labels = unique_labels.index_select(0, local_to_global)
+        del (
+            flat_uids,
+            valid_uid_local,
+            valid_uid_global,
+            global_to_local,
+            mapped_local_rows,
+        )
+        if int(local_unique_rows.numel()) > 1:
+            order = local_unique_rows.argsort(stable=True)
+            local_unique_rows = local_unique_rows.index_select(0, order)
+            local_unique_labels = local_unique_labels.index_select(0, order)
+            local_to_global = local_to_global.index_select(0, order)
+            del order
+    else:
+        local_to_global = None
+        local_unique_rows = unique_pos
+        local_unique_labels = unique_labels
+
+    non_empty_extra = [p for p in extra_local_positions if int(p.numel()) > 0]
+    if not non_empty_extra:
+        if int(local_unique_rows.numel()):
+            row_tensor, row_offsets = torch.unique_consecutive(
+                local_unique_rows, return_inverse=True
+            )
+        else:
+            row_tensor = torch.empty(0, dtype=torch.long, device=device)
+            row_offsets = torch.empty(0, dtype=torch.long, device=device)
+    else:
+        parts = (
+            [local_unique_rows, *non_empty_extra]
+            if int(local_unique_rows.numel())
+            else non_empty_extra
+        )
+        row_tensor = torch.cat(parts).unique(sorted=True)
+        row_offsets = (
+            torch.searchsorted(row_tensor, local_unique_rows)
+            if int(local_unique_rows.numel())
+            else torch.empty(0, dtype=torch.long, device=device)
+        )
+
+    num_rows = int(row_tensor.numel())
+    num_chunks = (num_rows + _HEAD_CHUNK_TOKENS - 1) // _HEAD_CHUNK_TOKENS
+    if int(row_offsets.numel()) == 0:
+        chunk_bounds = (0,) * (num_chunks + 1)
+        rows_ascending = (True,) * num_chunks
+    else:
+        edges = torch.arange(
+            0, num_rows, _HEAD_CHUNK_TOKENS, dtype=torch.long, device=device
+        )
+        edges = torch.cat(
+            (edges, torch.tensor((num_rows,), dtype=torch.long, device=device))
+        )
+        bounds_t = torch.searchsorted(row_offsets, edges)
+        dup = torch.zeros(int(row_offsets.numel()), dtype=torch.long, device=device)
+        if int(row_offsets.numel()) > 1:
+            dup[1:] = (row_offsets[1:] == row_offsets[:-1]).to(torch.long)
+        dup_cs = dup.cumsum(0)
+        starts_t = bounds_t[:-1]
+        ends_t = bounds_t[1:]
+        max_idx = int(row_offsets.numel()) - 1
+        dup_at_end = dup_cs.index_select(0, (ends_t - 1).clamp(min=0, max=max_idx))
+        dup_at_start = dup_cs.index_select(0, starts_t.clamp(min=0, max=max_idx))
+        chunk_has_dup = (ends_t - starts_t > 1) & (dup_at_end > dup_at_start)
+        meta_cpu = torch.cat((bounds_t, (~chunk_has_dup).to(torch.long))).tolist()
+        chunk_bounds = tuple(meta_cpu[: num_chunks + 1])
+        rows_ascending = tuple(bool(v) for v in meta_cpu[num_chunks + 1 :])
+
+    return row_tensor, _DeduplicatedTargets(
+        row_offsets=row_offsets,
+        labels=local_unique_labels,
+        chunk_bounds=chunk_bounds,
+        rows_ascending=rows_ascending,
+        table_size=table_size,
+        has_ignored=has_ignored,
+        item_indices=item_indices,
+        item_slices=item_slices,
+        local_to_global=local_to_global,
+    )
+
+
+def _scatter_deduplicated_logprobs(
+    unique_logprobs: torch.Tensor,
+    dedup: _DeduplicatedTargets,
+    target_logprobs: list[torch.Tensor | None],
+    *,
+    device: torch.device,
+) -> None:
+    if dedup.has_ignored:
+        table = torch.cat(
+            (unique_logprobs.new_zeros((1,)), unique_logprobs),
+            dim=0,
+        )
+    else:
+        table = unique_logprobs
+
+    all_active = all(
+        overlaps and end > start for _, _, start, end, overlaps in dedup.item_slices
+    )
+    if all_active:
+        all_selected = table.index_select(0, dedup.item_indices)
+        lengths = [end - start for _, _, start, end, _ in dedup.item_slices]
+        for (item_index, shape, _, _, _), part in zip(
+            dedup.item_slices, all_selected.split(lengths), strict=True
+        ):
+            target_logprobs[item_index] = part.reshape(shape)
+        return
+
+    for item_index, shape, start, end, overlaps in dedup.item_slices:
+        if not overlaps or end == start:
+            target_logprobs[item_index] = torch.zeros(
+                shape, device=device, dtype=torch.float32
+            )
+        else:
+            target_logprobs[item_index] = table.index_select(
+                0, dedup.item_indices[start:end]
+            ).reshape(shape)
 
 
 def _chunk_targets(

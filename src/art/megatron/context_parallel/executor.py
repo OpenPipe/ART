@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch._dynamo import config as dynamo_config
 import torch.distributed as dist
@@ -10,15 +13,20 @@ import triton
 import triton.language as tl
 
 from art.megatron.flex_attn.compiled import (
+    SHORT_DETERMINISTIC_ATTN_MAX_STAGE_LEN,
     SparseBlockSize,
     flash_sparse_block_size_for_head_dim,
     flex_backend_for_head_dims,
     get_sparse_compiled_flex_attention,
+    get_sparse_compiled_flex_attention_backward,
     normalize_flex_lse,
     normalize_sparse_block_size,
     prepare_sparse_flex_attention,
     select_sparse_execution_family,
+    short_deterministic_flash_sparse_compiled_flex_attention,
+    short_deterministic_flash_sparse_compiled_flex_attention_backward,
     sparse_compiled_flex_attention,
+    sparse_compiled_flex_attention_backward,
 )
 
 from .block_mask import build_block_mask_from_context, prepare_block_mask_context
@@ -31,10 +39,12 @@ from .range_ops import (
 )
 from .types import (
     ArtContextParallelState,
+    AttnSlice,
     CpBlockMaskVariant,
     DkvReducePlan,
     ExactMaskMetadata,
     FlexMaskSpec,
+    LazyAttnSlices,
     StageExecutionSpec,
     StagePlan,
     TokenRange,
@@ -47,6 +57,11 @@ _DYNAMO_CONFIG = cast(Any, dynamo_config)
 _DYNAMO_CONFIG.recompile_limit = max(int(_DYNAMO_CONFIG.recompile_limit), 256)
 _DYNAMO_CONFIG.cache_size_limit = max(int(_DYNAMO_CONFIG.cache_size_limit), 256)
 _STAGE_QUERY_GATHER_STREAMS: dict[tuple[str, int | None], torch.cuda.Stream] = {}
+_STAGE_BLOCK_MASK_LRU_LIMIT = 16
+_STAGE_BLOCK_MASK_LRU: OrderedDict[
+    tuple[str, int, int, tuple[int, int], str, int | None],
+    tuple[StageExecutionSpec, BlockMask | None],
+] = OrderedDict()
 
 
 def _stage_sparse_block_size(
@@ -144,10 +159,11 @@ def _softmax_offset_backward_values(
     merged_lse = _safe_logaddexp(accum_lse, sink)
     key_weight = _safe_exp_diff(accum_lse, merged_lse)
     sink_weight = _safe_exp_diff(sink, merged_lse)
-    grad_output_accum = grad_output.to(dtype=accum_out.dtype)
+    accum_dtype = _accum_output_dtype(accum_out.dtype)
+    grad_output_accum = grad_output.to(dtype=accum_dtype)
     grad_accum_out = grad_output_accum * key_weight.unsqueeze(-1)
     scale_grad = (
-        (grad_output_accum * accum_out.to(dtype=grad_output_accum.dtype)).sum(dim=-1)
+        (grad_output_accum * accum_out.to(dtype=accum_dtype)).sum(dim=-1)
         * key_weight
         * sink_weight
     )
@@ -679,8 +695,21 @@ class FlexAttentionKernel:
                 k_len=int(k.shape[2]),
                 block_size=block_mask.BLOCK_SIZE,
             )
+        # Route short grad-enabled FLASH sparse stages through the dedicated
+        # compiled callable (FLASH forward + deterministic Triton backward) so
+        # Hopper SM90 GQA dK/dV backward avoids non-deterministic atomicAdd drift
+        # while long stages (> 256) remain on unmodified FA4 forward+backward.
+        use_short_deterministic_bwd = (
+            torch.is_grad_enabled()
+            and backend == "FLASH"
+            and str(compile_key) == "sparse"
+            and int(q.shape[2]) <= SHORT_DETERMINISTIC_ATTN_MAX_STAGE_LEN
+            and int(k.shape[2]) <= SHORT_DETERMINISTIC_ATTN_MAX_STAGE_LEN
+        )
         compiled_flex_attention = (
-            sparse_compiled_flex_attention
+            short_deterministic_flash_sparse_compiled_flex_attention
+            if use_short_deterministic_bwd
+            else sparse_compiled_flex_attention
             if str(compile_key) == "sparse" and backend == "FLASH"
             else get_sparse_compiled_flex_attention(
                 family_key=str(compile_key),
@@ -708,6 +737,88 @@ class FlexAttentionKernel:
         )
         lse = normalize_flex_lse(lse, backend=backend)
         return out, lse
+
+    def run_backward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse_nat: torch.Tensor,
+        grad_out: torch.Tensor,
+        grad_lse_nat: torch.Tensor | None,
+        *,
+        is_local_stage: bool = True,
+        compile_key: str | None = None,
+        block_mask: BlockMask | None,
+        scale: float,
+        enable_gqa: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if block_mask is None:
+            raise RuntimeError(
+                "ART context parallel attention backward requires a concrete block mask."
+            )
+        mask_buffers = cast(
+            tuple[torch.Tensor, ...] | None,
+            getattr(block_mask.mask_mod, "_art_interval_mask_buffers", None),
+        )
+        if mask_buffers is None:
+            raise RuntimeError(
+                "Direct compiled context-parallel backward requires ART interval mask metadata."
+            )
+        sliding_window = cast(
+            int | None,
+            getattr(block_mask.mask_mod, "_art_sliding_window", None),
+        )
+        backend = flex_backend_for_head_dims(
+            head_dim=int(q.shape[-1]),
+            head_dim_v=int(v.shape[-1]),
+            device=q.device,
+        )
+        if compile_key is None:
+            _q_len, _k_len, compile_key = select_sparse_execution_family(
+                is_local_stage=bool(is_local_stage),
+                q_len=int(q.shape[2]),
+                k_len=int(k.shape[2]),
+                block_size=block_mask.BLOCK_SIZE,
+            )
+        use_short_deterministic_bwd = (
+            backend == "FLASH"
+            and str(compile_key) == "sparse"
+            and int(q.shape[2]) <= SHORT_DETERMINISTIC_ATTN_MAX_STAGE_LEN
+            and int(k.shape[2]) <= SHORT_DETERMINISTIC_ATTN_MAX_STAGE_LEN
+        )
+        compiled_backward = (
+            short_deterministic_flash_sparse_compiled_flex_attention_backward
+            if use_short_deterministic_bwd
+            else sparse_compiled_flex_attention_backward
+            if str(compile_key) == "sparse" and backend == "FLASH"
+            else get_sparse_compiled_flex_attention_backward(
+                family_key=str(compile_key),
+                backend=backend,
+                head_dim=int(q.shape[-1]),
+                head_dim_v=int(v.shape[-1]),
+                triton_num_stages_2_head_dims=self.triton_num_stages_2_head_dims,
+                device=q.device,
+            )
+        )
+        return cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            compiled_backward(
+                q,
+                k,
+                v,
+                out,
+                lse_nat,
+                grad_out,
+                grad_lse_nat,
+                block_mask=block_mask,
+                scale=scale,
+                enable_gqa=enable_gqa,
+                mask_buffers=mask_buffers,
+                sliding_window=sliding_window,
+            ),
+        )
 
 
 def _build_stage_block_mask(
@@ -759,12 +870,15 @@ def _build_stage_block_mask(
             input_pos=state.input_pos,
         )
         state.execution_cache.block_mask_context = block_mask_context
+    mask_slices = (
+        stage_plan.slices if execution_spec.slices is None else execution_spec.slices
+    )
     mask = build_block_mask_from_context(
         FlexMaskSpec(
             q_len=int(execution_spec.q_len),
             k_len=int(execution_spec.k_len),
             block_size=resolved_block_size,
-            slices=stage_plan.slices,
+            slices=mask_slices,
             exact_mask=mask_metadata,
         ),
         context=block_mask_context,
@@ -831,6 +945,29 @@ def _stage_block_mask_cache_key(
     )
 
 
+def _stage_block_mask_lru_key(
+    *,
+    stage_plan: StagePlan,
+    state: ArtContextParallelState,
+    block_size: tuple[int, int],
+    sliding_window: int | None,
+    device: torch.device,
+) -> tuple[str, int, int, tuple[int, int], str, int | None] | None:
+    if sliding_window is not None:
+        return None
+    planning_key = getattr(state.rank_plan, "planning_key", None)
+    if not isinstance(planning_key, str) or not planning_key:
+        return None
+    return (
+        planning_key,
+        int(state.rank_plan.rank),
+        int(stage_plan.stage_index),
+        block_size,
+        device.type,
+        device.index,
+    )
+
+
 def prepare_context_parallel_execution_state(
     *,
     state: ArtContextParallelState,
@@ -846,19 +983,67 @@ def prepare_context_parallel_execution_state(
         if stage_plan.q_len <= 0 or stage_plan.k_len <= 0 or not stage_plan.slices:
             continue
         for variant in variants:
+            resolved_block_size = normalize_sparse_block_size(variant.block_size)
+            lru_key = _stage_block_mask_lru_key(
+                stage_plan=stage_plan,
+                state=state,
+                block_size=resolved_block_size,
+                sliding_window=variant.sliding_window,
+                device=device,
+            )
+            cached_pair = (
+                _STAGE_BLOCK_MASK_LRU.get(lru_key) if lru_key is not None else None
+            )
+            if cached_pair is not None:
+                assert lru_key is not None
+                _STAGE_BLOCK_MASK_LRU.move_to_end(lru_key)
+                execution_spec, mask = cached_pair
+                state.execution_cache.stage_execution_specs[
+                    (int(stage_plan.stage_index), resolved_block_size)
+                ] = execution_spec
+                if execution_spec.k_align_dst_indices is not None:
+                    _k_align_dst_index_tensor(
+                        state=state,
+                        stage_index=int(stage_plan.stage_index),
+                        block_size=resolved_block_size,
+                        dst_indices=execution_spec.k_align_dst_indices,
+                        device=device,
+                    )
+                cache_key = _stage_block_mask_cache_key(
+                    stage_plan=stage_plan,
+                    execution_spec=execution_spec,
+                    block_size=resolved_block_size,
+                    sliding_window=variant.sliding_window,
+                    device=device,
+                )
+                state.execution_cache.block_masks[cache_key] = mask
+                continue
             execution_spec = _resolve_stage_execution_spec(
                 stage_plan=stage_plan,
                 state=state,
-                block_size=variant.block_size,
+                block_size=resolved_block_size,
             )
-            _build_stage_block_mask(
+            if execution_spec.k_align_dst_indices is not None:
+                _k_align_dst_index_tensor(
+                    state=state,
+                    stage_index=int(stage_plan.stage_index),
+                    block_size=resolved_block_size,
+                    dst_indices=execution_spec.k_align_dst_indices,
+                    device=device,
+                )
+            mask = _build_stage_block_mask(
                 stage_plan=stage_plan,
                 state=state,
                 device=device,
                 execution_spec=execution_spec,
-                block_size=variant.block_size,
+                block_size=resolved_block_size,
                 sliding_window=variant.sliding_window,
             )
+            if lru_key is not None:
+                _STAGE_BLOCK_MASK_LRU[lru_key] = (execution_spec, mask)
+                _STAGE_BLOCK_MASK_LRU.move_to_end(lru_key)
+                while len(_STAGE_BLOCK_MASK_LRU) > _STAGE_BLOCK_MASK_LRU_LIMIT:
+                    _STAGE_BLOCK_MASK_LRU.popitem(last=False)
 
 
 def _validate_stage_block_alignment(
@@ -906,6 +1091,258 @@ def _pad_stage_token_tensor(
     return torch.cat((tensor, pad), dim=dim)
 
 
+def _compute_group_aligned_k_map_np(
+    k_token_indices: np.ndarray,
+    group_ids: np.ndarray,
+    *,
+    k_block: int,
+) -> tuple[tuple[int, ...], int] | None:
+    """Vectorized NumPy implementation of group-boundary K block alignment."""
+    n_k = int(k_token_indices.size)
+    if k_block <= 1 or n_k <= 1:
+        return None
+    n_groups = int(group_ids.size)
+    if n_groups == 0:
+        return None
+    if int(k_token_indices.min()) < 0 or int(k_token_indices.max()) >= n_groups:
+        return None
+    groups = group_ids[k_token_indices]
+    transitions = np.flatnonzero(groups[1:] != groups[:-1]) + 1
+    if int(transitions.size) == 0:
+        return None
+    pad_total = 0
+    pads: list[tuple[int, int]] = []
+    for t_raw in transitions.tolist():
+        t = int(t_raw)
+        rem = (t + pad_total) % k_block
+        if rem != 0:
+            delta = k_block - rem
+            pad_total += delta
+            pads.append((t, delta))
+    if pad_total == 0:
+        return None
+    offsets = np.zeros(n_k, dtype=np.int64)
+    for t, delta in pads:
+        offsets[t] += delta
+    dst_np = np.arange(n_k, dtype=np.int64) + np.cumsum(offsets)
+    return tuple(int(v) for v in dst_np.tolist()), n_k + pad_total
+
+
+def _compute_group_aligned_k_map(
+    k_token_indices: Sequence[int],
+    group_ids: Sequence[int],
+    *,
+    k_block: int,
+) -> tuple[tuple[int, ...], int] | None:
+    """Map logical stage K token offsets to ``k_block``-aligned positions at group transitions.
+
+    Returns ``(dst_indices, aligned_k_len)`` when at least one tree-group
+    transition falls mid-``k_block`` (``dst % k_block != 0``), or ``None`` when
+    every group boundary is already ``k_block``-aligned (fast-path zero-op).
+    """
+
+    if k_block <= 1 or len(k_token_indices) <= 1:
+        return None
+    return _compute_group_aligned_k_map_np(
+        np.asarray(k_token_indices, dtype=np.int64),
+        np.asarray(group_ids, dtype=np.int64),
+        k_block=int(k_block),
+    )
+
+
+def _remap_slices_for_k_alignment(
+    slices: Sequence[AttnSlice],
+    dst_indices: Sequence[int],
+) -> tuple[AttnSlice, ...]:
+    """Remap stage ``AttnSlice.k_range`` intervals onto contiguous valid runs in ``dst_indices``.
+
+    Splitting across inserted pad gaps guarantees every remapped slice covers
+    only valid (non-``-1``) K indices so ``block_mask.py`` boundary lookups
+    never touch ``-1`` padding slots.
+    """
+
+    remapped: list[AttnSlice] = []
+    n_dst = len(dst_indices)
+    for sl in slices:
+        ks = int(sl.k_range.start)
+        ke = min(int(sl.k_range.end), n_dst)
+        if ke <= ks or ks < 0 or ks >= n_dst:
+            continue
+        run_start = int(dst_indices[ks])
+        prev = run_start
+        for pos in range(ks + 1, ke):
+            cur = int(dst_indices[pos])
+            if cur != prev + 1:
+                remapped.append(
+                    AttnSlice(
+                        q_range=sl.q_range,
+                        k_range=TokenRange(start=run_start, end=prev + 1),
+                        mask_kind=sl.mask_kind,
+                        row_index=sl.row_index,
+                        family_index=sl.family_index,
+                    )
+                )
+                run_start = cur
+            prev = cur
+        remapped.append(
+            AttnSlice(
+                q_range=sl.q_range,
+                k_range=TokenRange(start=run_start, end=prev + 1),
+                mask_kind=sl.mask_kind,
+                row_index=sl.row_index,
+                family_index=sl.family_index,
+            )
+        )
+    return tuple(remapped)
+
+
+def _k_align_dst_index_tensor(
+    *,
+    state: ArtContextParallelState,
+    stage_index: int,
+    block_size: tuple[int, int],
+    dst_indices: tuple[int, ...],
+    device: torch.device,
+) -> torch.Tensor:
+    execution_cache = getattr(state, "execution_cache", None)
+    cache = getattr(execution_cache, "k_align_index_tensors", None)
+    key = (int(stage_index), block_size, device.type, device.index)
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    tensor = torch.tensor(dst_indices, dtype=torch.int64, device=device)
+    if cache is not None:
+        cache[key] = tensor
+    return tensor
+
+
+def _scatter_aligned_stage_token_tensor(
+    tensor: torch.Tensor,
+    *,
+    dst_indices: torch.Tensor,
+    target_len: int,
+    head_major: bool = False,
+) -> torch.Tensor:
+    seq_dim = 1 if head_major else 0
+    padded_shape = list(tensor.shape)
+    padded_shape[seq_dim] = int(target_len)
+    # Out-of-place `index_copy` keeps pad slots zero-filled and preserves exact
+    # autograd gradients back to the logical stage K/V tensor.
+    return tensor.new_zeros(padded_shape).index_copy(seq_dim, dst_indices, tensor)
+
+
+def _build_stage_execution_spec(
+    *,
+    stage_plan: StagePlan,
+    state: ArtContextParallelState,
+    resolved_block_size: tuple[int, int],
+) -> StageExecutionSpec:
+    _, k_block = resolved_block_size
+    mask_meta = stage_plan.mask_metadata
+    group_ids_tensor = getattr(state, "group_ids", None)
+    logical_k_len = _logical_stage_k_len(stage_plan)
+    align: tuple[tuple[int, ...], int] | None = None
+    if (
+        mask_meta is not None
+        and group_ids_tensor is not None
+        and stage_plan.slices
+        and logical_k_len > 1
+        and int(k_block) > 1
+        and int(mask_meta.k_token_indices.numel()) >= logical_k_len
+    ):
+        k_abs_np = (
+            mask_meta.k_token_indices[:logical_k_len]
+            .detach()
+            .to(device="cpu", dtype=torch.int64)
+            .numpy()
+        )
+        group_ids_np = (
+            group_ids_tensor.detach()
+            .to(device="cpu", dtype=torch.int64)
+            .reshape(-1)
+            .numpy()
+        )
+        align = _compute_group_aligned_k_map_np(
+            k_abs_np,
+            group_ids_np,
+            k_block=int(k_block),
+        )
+
+    if align is not None and mask_meta is not None:
+        dst_indices, aligned_k_len = align
+        target_q_len, target_k_len, compile_key = select_sparse_execution_family(
+            is_local_stage=bool(stage_plan.is_local_stage),
+            q_len=int(stage_plan.q_len),
+            k_len=max(int(stage_plan.k_len), int(aligned_k_len)),
+            block_size=resolved_block_size,
+        )
+        q_idx = _pad_exact_indices(mask_meta.q_token_indices, int(target_q_len))
+        k_idx = torch.full(
+            (int(target_k_len),),
+            -1,
+            dtype=mask_meta.k_token_indices.dtype,
+            device=mask_meta.k_token_indices.device,
+        )
+        dst_idx_tensor = torch.tensor(
+            dst_indices,
+            dtype=torch.int64,
+            device=k_idx.device,
+        )
+        k_idx.index_copy_(
+            0, dst_idx_tensor, mask_meta.k_token_indices[: len(dst_indices)]
+        )
+        aligned_meta = ExactMaskMetadata(
+            q_token_indices=q_idx,
+            k_token_indices=k_idx,
+            cache_key=(
+                f"{mask_meta.cache_key}:kalign:q{int(target_q_len)}:k{int(target_k_len)}"
+            ),
+        )
+        if isinstance(stage_plan.slices, LazyAttnSlices):
+            base_slices = stage_plan.slices
+            row_idx, min_q, max_q, _min_k, _max_k = base_slices.bounds_metadata
+            aligned_slices: Sequence[AttnSlice] = LazyAttnSlices(
+                lambda: _remap_slices_for_k_alignment(base_slices, dst_indices),
+                non_empty=bool(base_slices),
+                mask_kinds=base_slices.mask_kinds,
+                row_index=row_idx,
+                min_q_start=min_q,
+                max_q_end=max_q,
+                min_k_start=0,
+                max_k_end=int(aligned_k_len),
+            )
+        else:
+            aligned_slices = _remap_slices_for_k_alignment(
+                stage_plan.slices, dst_indices
+            )
+        return StageExecutionSpec(
+            q_len=int(target_q_len),
+            k_len=int(target_k_len),
+            compile_key=str(compile_key),
+            mask_metadata=aligned_meta,
+            slices=aligned_slices,
+            k_align_dst_indices=dst_indices,
+        )
+
+    target_q_len, target_k_len, compile_key = select_sparse_execution_family(
+        is_local_stage=bool(stage_plan.is_local_stage),
+        q_len=int(stage_plan.q_len),
+        k_len=int(stage_plan.k_len),
+        block_size=resolved_block_size,
+    )
+    return StageExecutionSpec(
+        q_len=int(target_q_len),
+        k_len=int(target_k_len),
+        compile_key=str(compile_key),
+        mask_metadata=_resize_exact_mask_metadata(
+            stage_plan.mask_metadata,
+            q_len=int(target_q_len),
+            k_len=int(target_k_len),
+        ),
+    )
+
+
 def _resolve_stage_execution_spec(
     *,
     stage_plan: StagePlan,
@@ -917,61 +1354,22 @@ def _resolve_stage_execution_spec(
     )
     cache_key = (int(stage_plan.stage_index), resolved_block_size)
     execution_cache = getattr(state, "execution_cache", None)
-    if execution_cache is None:
-        target_q_len, target_k_len, compile_key = select_sparse_execution_family(
-            is_local_stage=bool(stage_plan.is_local_stage),
-            q_len=int(stage_plan.q_len),
-            k_len=int(stage_plan.k_len),
-            block_size=resolved_block_size,
-        )
-        return StageExecutionSpec(
-            q_len=int(target_q_len),
-            k_len=int(target_k_len),
-            compile_key=str(compile_key),
-            mask_metadata=_resize_exact_mask_metadata(
-                stage_plan.mask_metadata,
-                q_len=int(target_q_len),
-                k_len=int(target_k_len),
-            ),
-        )
-    cache = getattr(execution_cache, "stage_execution_specs", None)
-    if cache is None:
-        target_q_len, target_k_len, compile_key = select_sparse_execution_family(
-            is_local_stage=bool(stage_plan.is_local_stage),
-            q_len=int(stage_plan.q_len),
-            k_len=int(stage_plan.k_len),
-            block_size=resolved_block_size,
-        )
-        return StageExecutionSpec(
-            q_len=int(target_q_len),
-            k_len=int(target_k_len),
-            compile_key=str(compile_key),
-            mask_metadata=_resize_exact_mask_metadata(
-                stage_plan.mask_metadata,
-                q_len=int(target_q_len),
-                k_len=int(target_k_len),
-            ),
-        )
-    cached = cache.get(cache_key)
-    if cached is not None:
-        return cached
-    target_q_len, target_k_len, compile_key = select_sparse_execution_family(
-        is_local_stage=bool(stage_plan.is_local_stage),
-        q_len=int(stage_plan.q_len),
-        k_len=int(stage_plan.k_len),
-        block_size=resolved_block_size,
+    cache = (
+        None
+        if execution_cache is None
+        else getattr(execution_cache, "stage_execution_specs", None)
     )
-    resolved = StageExecutionSpec(
-        q_len=int(target_q_len),
-        k_len=int(target_k_len),
-        compile_key=str(compile_key),
-        mask_metadata=_resize_exact_mask_metadata(
-            stage_plan.mask_metadata,
-            q_len=int(target_q_len),
-            k_len=int(target_k_len),
-        ),
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+    resolved = _build_stage_execution_spec(
+        stage_plan=stage_plan,
+        state=state,
+        resolved_block_size=resolved_block_size,
     )
-    cache[cache_key] = resolved
+    if cache is not None:
+        cache[cache_key] = resolved
     return resolved
 
 
@@ -988,17 +1386,18 @@ def _run_stage_attention(
     sliding_window: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     sparse_block_size = _stage_sparse_block_size(q_stage, v_stage)
+    resolved_block_size = normalize_sparse_block_size(sparse_block_size)
     execution_spec = _resolve_stage_execution_spec(
         stage_plan=stage_plan,
         state=state,
-        block_size=sparse_block_size,
+        block_size=resolved_block_size,
     )
     block_mask = _get_prepared_stage_block_mask(
         stage_plan=stage_plan,
         state=state,
         device=q_stage.device,
         execution_spec=execution_spec,
-        block_size=sparse_block_size,
+        block_size=resolved_block_size,
         sliding_window=sliding_window,
     )
     _validate_stage_block_alignment(
@@ -1008,21 +1407,44 @@ def _run_stage_attention(
     )
     logical_q_len = _logical_stage_q_len(stage_plan)
     input_head_major = q_stage.ndim == 3 and int(q_stage.shape[1]) == logical_q_len
+    seq_dim = 1 if input_head_major else 0
     q_stage = _pad_stage_token_tensor(
         q_stage,
         target_len=int(execution_spec.q_len),
         head_major=input_head_major,
     )
-    k_stage = _pad_stage_token_tensor(
-        k_stage,
-        target_len=int(execution_spec.k_len),
-        head_major=input_head_major,
-    )
-    v_stage = _pad_stage_token_tensor(
-        v_stage,
-        target_len=int(execution_spec.k_len),
-        head_major=input_head_major,
-    )
+    dst_indices = execution_spec.k_align_dst_indices
+    if dst_indices is not None and len(dst_indices) == int(k_stage.shape[seq_dim]):
+        dst_tensor = _k_align_dst_index_tensor(
+            state=state,
+            stage_index=int(stage_plan.stage_index),
+            block_size=resolved_block_size,
+            dst_indices=dst_indices,
+            device=k_stage.device,
+        )
+        k_stage = _scatter_aligned_stage_token_tensor(
+            k_stage,
+            dst_indices=dst_tensor,
+            target_len=int(execution_spec.k_len),
+            head_major=input_head_major,
+        )
+        v_stage = _scatter_aligned_stage_token_tensor(
+            v_stage,
+            dst_indices=dst_tensor,
+            target_len=int(execution_spec.k_len),
+            head_major=input_head_major,
+        )
+    else:
+        k_stage = _pad_stage_token_tensor(
+            k_stage,
+            target_len=int(execution_spec.k_len),
+            head_major=input_head_major,
+        )
+        v_stage = _pad_stage_token_tensor(
+            v_stage,
+            target_len=int(execution_spec.k_len),
+            head_major=input_head_major,
+        )
     if input_head_major:
         q_flex = q_stage.unsqueeze(0).contiguous()
         k_flex = k_stage.unsqueeze(0).contiguous()
@@ -1060,6 +1482,189 @@ def _run_stage_attention(
         out_tokens[:logical_q_len].contiguous(),
         lse_tokens[:logical_q_len].contiguous(),
     )
+
+
+def _pad_stage_lse_tensor(
+    tensor: torch.Tensor,
+    *,
+    target_len: int,
+    fill_value: float = 0.0,
+) -> torch.Tensor:
+    current_len = int(tensor.shape[1])
+    if current_len == target_len:
+        return tensor
+    if current_len > target_len:
+        raise RuntimeError(
+            f"Cannot shrink stage LSE tensor from {current_len} to {target_len} rows"
+        )
+    pad = torch.full(
+        (tensor.shape[0], target_len - current_len),
+        fill_value,
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    return torch.cat((tensor, pad), dim=1)
+
+
+def _stage_lse_tensor(
+    *,
+    lse_flat: torch.Tensor,
+    state: ArtContextParallelState,
+    stage_plan: StagePlan,
+) -> torch.Tensor:
+    if stage_plan.q_len == 0:
+        return lse_flat.new_empty((lse_flat.shape[0], 0))
+    if _ranges_cover_full_length(
+        stage_plan.owner_local_q_ranges,
+        length=int(lse_flat.shape[1]),
+    ):
+        return lse_flat
+    q_index = _range_index_tensor(
+        stage_plan.owner_local_q_ranges,
+        device=lse_flat.device,
+        range_index_cache=state.execution_cache.range_indices,
+    )
+    return torch.index_select(lse_flat, 1, q_index)
+
+
+def _run_stage_attention_backward(
+    *,
+    q_stage: torch.Tensor,
+    k_stage: torch.Tensor,
+    v_stage: torch.Tensor,
+    out_stage: torch.Tensor,
+    lse_stage: torch.Tensor,
+    grad_out_stage: torch.Tensor,
+    grad_lse_stage: torch.Tensor | None,
+    stage_plan: StagePlan,
+    state: ArtContextParallelState,
+    kernel: FlexAttentionKernel,
+    scale: float,
+    enable_gqa: bool,
+    sliding_window: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    sparse_block_size = _stage_sparse_block_size(q_stage, v_stage)
+    resolved_block_size = normalize_sparse_block_size(sparse_block_size)
+    execution_spec = _resolve_stage_execution_spec(
+        stage_plan=stage_plan,
+        state=state,
+        block_size=resolved_block_size,
+    )
+    block_mask = _get_prepared_stage_block_mask(
+        stage_plan=stage_plan,
+        state=state,
+        device=q_stage.device,
+        execution_spec=execution_spec,
+        block_size=resolved_block_size,
+        sliding_window=sliding_window,
+    )
+    _validate_stage_block_alignment(
+        q_len=int(execution_spec.q_len),
+        k_len=int(execution_spec.k_len),
+        block_mask=block_mask,
+    )
+    logical_q_len = _logical_stage_q_len(stage_plan)
+    logical_k_len = _logical_stage_k_len(stage_plan)
+    target_q_len = int(execution_spec.q_len)
+    target_k_len = int(execution_spec.k_len)
+
+    if out_stage.dtype != q_stage.dtype:
+        out_stage = out_stage.to(dtype=q_stage.dtype)
+    if grad_out_stage.dtype != q_stage.dtype:
+        grad_out_stage = grad_out_stage.to(dtype=q_stage.dtype)
+    if lse_stage.dtype != torch.float32:
+        lse_stage = lse_stage.to(dtype=torch.float32)
+    if grad_lse_stage is not None and grad_lse_stage.dtype != torch.float32:
+        grad_lse_stage = grad_lse_stage.to(dtype=torch.float32)
+
+    q_padded = _pad_stage_token_tensor(
+        q_stage, target_len=target_q_len, head_major=True
+    )
+    out_padded = _pad_stage_token_tensor(
+        out_stage, target_len=target_q_len, head_major=True
+    )
+    grad_out_padded = _pad_stage_token_tensor(
+        grad_out_stage, target_len=target_q_len, head_major=True
+    )
+    lse_padded = _pad_stage_lse_tensor(
+        lse_stage, target_len=target_q_len, fill_value=0.0
+    )
+    grad_lse_padded = (
+        None
+        if grad_lse_stage is None
+        else _pad_stage_lse_tensor(
+            grad_lse_stage, target_len=target_q_len, fill_value=0.0
+        )
+    )
+
+    dst_indices = execution_spec.k_align_dst_indices
+    dst_tensor: torch.Tensor | None = None
+    if dst_indices is not None and len(dst_indices) == int(k_stage.shape[1]):
+        dst_tensor = _k_align_dst_index_tensor(
+            state=state,
+            stage_index=int(stage_plan.stage_index),
+            block_size=resolved_block_size,
+            dst_indices=dst_indices,
+            device=k_stage.device,
+        )
+        k_padded = _scatter_aligned_stage_token_tensor(
+            k_stage,
+            dst_indices=dst_tensor,
+            target_len=target_k_len,
+            head_major=True,
+        )
+        v_padded = _scatter_aligned_stage_token_tensor(
+            v_stage,
+            dst_indices=dst_tensor,
+            target_len=target_k_len,
+            head_major=True,
+        )
+    else:
+        k_padded = _pad_stage_token_tensor(
+            k_stage, target_len=target_k_len, head_major=True
+        )
+        v_padded = _pad_stage_token_tensor(
+            v_stage, target_len=target_k_len, head_major=True
+        )
+
+    dq_flex, dk_flex, dv_flex = kernel.run_backward(
+        q_padded.unsqueeze(0).contiguous(),
+        k_padded.unsqueeze(0).contiguous(),
+        v_padded.unsqueeze(0).contiguous(),
+        out_padded.unsqueeze(0).contiguous(),
+        lse_padded.unsqueeze(0).contiguous(),
+        grad_out_padded.unsqueeze(0).contiguous(),
+        None if grad_lse_padded is None else grad_lse_padded.unsqueeze(0).contiguous(),
+        is_local_stage=bool(stage_plan.is_local_stage),
+        compile_key=execution_spec.compile_key,
+        block_mask=block_mask,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )
+
+    dq_tokens = dq_flex.squeeze(0)
+    dk_tokens = dk_flex.squeeze(0)
+    dv_tokens = dv_flex.squeeze(0)
+    dq_out = (
+        dq_tokens[:, :logical_q_len]
+        if target_q_len == logical_q_len
+        else dq_tokens[:, :logical_q_len].contiguous()
+    )
+    if dst_tensor is not None:
+        dk_out = torch.index_select(dk_tokens, 1, dst_tensor)
+        dv_out = torch.index_select(dv_tokens, 1, dst_tensor)
+    else:
+        dk_out = (
+            dk_tokens[:, :logical_k_len]
+            if target_k_len == logical_k_len
+            else dk_tokens[:, :logical_k_len].contiguous()
+        )
+        dv_out = (
+            dv_tokens[:, :logical_k_len]
+            if target_k_len == logical_k_len
+            else dv_tokens[:, :logical_k_len].contiguous()
+        )
+    return dq_out, dk_out, dv_out
 
 
 def _range_index_tensor(
@@ -1482,9 +2087,12 @@ def _merge_stage_output_grads_from_tape(
     if not replay_records:
         return [], []
     accum_dtype = _accum_output_dtype(grad_output_flat.dtype)
+    # Partial-row tape reversal writes into these accumulators. Own their storage
+    # even when dtype/layout conversion would otherwise alias upstream gradients.
     grad_accum_out = grad_output_flat.to(
         dtype=accum_dtype,
         memory_format=torch.contiguous_format,
+        copy=True,
     )
     if grad_lse_flat is None:
         grad_accum_lse = torch.zeros(
@@ -1496,6 +2104,7 @@ def _merge_stage_output_grads_from_tape(
         grad_accum_lse = grad_lse_flat.to(
             dtype=accum_dtype,
             memory_format=torch.contiguous_format,
+            copy=True,
         )
     stage_out_grads: list[torch.Tensor] = []
     stage_lse_grads: list[torch.Tensor] = []
@@ -2033,12 +2642,9 @@ def _sanitize_nested_stage_input_grad(
     if grad is None:
         return None
     # Nested autograd.grad can hand back view-backed stage input grads tied to
-    # raw compiled flex backward storage. Clone away from that base lineage and
-    # synchronize before first downstream use.
-    cloned = grad.detach().clone()
-    if cloned.is_cuda:
-        torch.cuda.current_stream(device=cloned.device).synchronize()
-    return cloned
+    # raw compiled flex backward storage. Clone away from that base lineage on
+    # the active stream without blocking the host on a CPU-GPU synchronize.
+    return grad.detach().clone()
 
 
 def _zero_stage_grads_like(
@@ -2114,8 +2720,9 @@ def _run_context_parallel_backward(
         grad_lse_flat=grad_accum_lse,
     )
     if stage_out_grads and stage_out_grads[0].is_cuda:
-        # Nested FLASH flex backward consumes these external grad_outputs on an
-        # internal stream; complete the merge-backward producers before the handoff.
+        # Nested FLASH flex backward consumes these external grad_outputs across
+        # compiled/autograd boundaries; complete the merge-backward producers
+        # once per layer before launching stage backward kernels.
         torch.cuda.current_stream(stage_out_grads[0].device).synchronize()
     grad_by_stage_index: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     for record, stage_out_grad, stage_lse_grad in zip(
@@ -2350,10 +2957,45 @@ class ArtContextParallelFn(torch.autograd.Function):
         ctx.triton_num_stages_2_head_dims = tuple(
             int(dim) for dim in triton_num_stages_2_head_dims
         )
+        ctx.has_softmax_offset = softmax_offset is not None
+
+        if _can_use_compact_direct_backward(
+            query=query,
+            key=key,
+            value=value,
+            state=state,
+            compile_enabled=bool(compile_enabled),
+            sliding_window=sliding_window,
+        ):
+            ctx.use_direct_backward = True
+            ctx.replay_records = None
+            output, compact_accum_out, accum_lse = (
+                _run_context_parallel_forward_compact(
+                    query=query,
+                    key=key,
+                    value=value,
+                    state=state,
+                    scale=float(scale),
+                    enable_gqa=bool(enable_gqa),
+                    compile_enabled=bool(compile_enabled),
+                    sliding_window=sliding_window,
+                    triton_num_stages_2_head_dims=ctx.triton_num_stages_2_head_dims,
+                    softmax_offset=softmax_offset,
+                )
+            )
+            if softmax_offset is not None:
+                assert compact_accum_out is not None
+                ctx.save_for_backward(
+                    query, key, value, softmax_offset, compact_accum_out, accum_lse
+                )
+            else:
+                ctx.save_for_backward(query, key, value, output, accum_lse)
+            return output
+
+        ctx.use_direct_backward = False
         tensors_to_save = [query, key, value]
         if softmax_offset is not None:
             tensors_to_save.append(softmax_offset)
-        ctx.has_softmax_offset = softmax_offset is not None
         with torch.enable_grad():
             query_record = query.detach().requires_grad_(bool(query.requires_grad))
             key_record = key.detach().requires_grad_(bool(key.requires_grad))
@@ -2383,6 +3025,30 @@ class ArtContextParallelFn(torch.autograd.Function):
         (grad_output,) = cast(tuple[torch.Tensor], grad_outputs)
         saved_tensors = ctx.saved_tensors
         query, key, value = saved_tensors[:3]
+        if bool(getattr(ctx, "use_direct_backward", False)):
+            if bool(ctx.has_softmax_offset):
+                softmax_offset = saved_tensors[3]
+                saved_out, accum_lse = saved_tensors[4:6]
+            else:
+                softmax_offset = None
+                saved_out, accum_lse = saved_tensors[3:5]
+            dq, dk, dv, grad_softmax_offset = _run_context_parallel_backward_direct(
+                grad_output=grad_output,
+                query=query,
+                key=key,
+                value=value,
+                saved_out=saved_out,
+                accum_lse=accum_lse,
+                state=ctx.state,
+                scale=ctx.scale,
+                enable_gqa=ctx.enable_gqa,
+                compile_enabled=ctx.compile_enabled,
+                sliding_window=ctx.sliding_window,
+                triton_num_stages_2_head_dims=ctx.triton_num_stages_2_head_dims,
+                softmax_offset=softmax_offset,
+            )
+            return dq, dk, dv, grad_softmax_offset, None, None, None, None, None, None
+
         if bool(ctx.has_softmax_offset):
             softmax_offset = saved_tensors[3]
             replay_accum_out, replay_accum_lse = saved_tensors[4:6]
@@ -2410,6 +3076,461 @@ class ArtContextParallelFn(torch.autograd.Function):
         finally:
             ctx.replay_records = None
         return dq, dk, dv, grad_softmax_offset, None, None, None, None, None, None
+
+
+def _can_use_compact_direct_backward(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    state: ArtContextParallelState,
+    compile_enabled: bool,
+    sliding_window: int | None,
+) -> bool:
+    if not (
+        compile_enabled
+        and query.is_cuda
+        and key.is_cuda
+        and value.is_cuda
+        and query.dtype == key.dtype == value.dtype
+    ):
+        return False
+    if (
+        _run_context_parallel_forward_recorded is not _DEFAULT_RUN_CP_FORWARD_RECORDED
+        or _run_stage_attention is not _DEFAULT_RUN_STAGE_ATTENTION
+        or FlexAttentionKernel is not _DEFAULT_FLEX_ATTENTION_KERNEL
+        or sparse_compiled_flex_attention is not _DEFAULT_SPARSE_COMPILED_FLEX_ATTENTION
+        or short_deterministic_flash_sparse_compiled_flex_attention
+        is not _DEFAULT_SHORT_DET_SPARSE_COMPILED_FLEX_ATTENTION
+    ):
+        return False
+    block_size = normalize_sparse_block_size(
+        flash_sparse_block_size_for_head_dim(
+            head_dim=int(query.shape[-1]),
+            head_dim_v=int(value.shape[-1]),
+            device=query.device,
+        )
+    )
+    cache = state.execution_cache.block_masks
+    for stage_plan in state.rank_plan.stage_plans:
+        if stage_plan.q_len <= 0 or stage_plan.k_len <= 0 or not stage_plan.slices:
+            continue
+        execution_spec = _resolve_stage_execution_spec(
+            stage_plan=stage_plan,
+            state=state,
+            block_size=block_size,
+        )
+        cache_key = _stage_block_mask_cache_key(
+            stage_plan=stage_plan,
+            execution_spec=execution_spec,
+            block_size=block_size,
+            sliding_window=sliding_window,
+            device=query.device,
+        )
+        block_mask = cache.get(cache_key)
+        if block_mask is None:
+            return False
+        if getattr(block_mask.mask_mod, "_art_interval_mask_buffers", None) is None:
+            return False
+    return True
+
+
+def _run_context_parallel_forward_compact(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    state: ArtContextParallelState,
+    scale: float,
+    enable_gqa: bool,
+    compile_enabled: bool,
+    sliding_window: int | None,
+    triton_num_stages_2_head_dims: tuple[int, ...],
+    softmax_offset: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Forward pass storing only compact output + final FP32 LSE (zero replay_records)."""
+    kernel = FlexAttentionKernel(
+        compile_enabled=compile_enabled,
+        triton_num_stages_2_head_dims=triton_num_stages_2_head_dims,
+    )
+    with torch.no_grad():
+        q_flat, k_flat, v_flat = _flatten_qkv(
+            query=query,
+            key=key,
+            value=value,
+            state=state,
+        )
+        accum_out, accum_lse, _ = _forward_stage_records(
+            q_flat=q_flat,
+            k_flat=k_flat,
+            v_flat=v_flat,
+            state=state,
+            kernel=kernel,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            sliding_window=sliding_window,
+            record_for_backward=False,
+        )
+        output_accum = _apply_softmax_offset(accum_out, accum_lse, softmax_offset)
+        output = unflatten_valid_sequence_head_major(
+            output_accum.to(dtype=query.dtype),
+            valid_lengths=state.rank_plan.local_valid_lengths,
+            seq_len=query.shape[0],
+        )
+        compact_accum_out = (
+            None
+            if softmax_offset is None
+            else accum_out.to(dtype=query.dtype).contiguous()
+        )
+        compact_lse = accum_lse.to(dtype=torch.float32).contiguous()
+    return output, compact_accum_out, compact_lse
+
+
+def _run_context_parallel_backward_direct(
+    *,
+    grad_output: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    saved_out: torch.Tensor,
+    accum_lse: torch.Tensor,
+    state: ArtContextParallelState,
+    scale: float,
+    enable_gqa: bool,
+    compile_enabled: bool,
+    sliding_window: int | None,
+    triton_num_stages_2_head_dims: tuple[int, ...],
+    softmax_offset: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Direct Ring-Attention context-parallel backward using global (O_final, L_final)."""
+    grad_output_flat = flatten_valid_sequence_head_major(
+        grad_output,
+        state.rank_plan.local_valid_lengths,
+    )
+    if softmax_offset is None:
+        out_flat = flatten_valid_sequence_head_major(
+            saved_out,
+            state.rank_plan.local_valid_lengths,
+        )
+        grad_accum_out = grad_output_flat
+        grad_accum_lse: torch.Tensor | None = None
+        grad_softmax_offset: torch.Tensor | None = None
+    else:
+        out_flat = saved_out
+        grad_accum_out_fp32, grad_accum_lse, grad_softmax_offset = (
+            _softmax_offset_backward_values(
+                grad_output=grad_output_flat,
+                accum_out=out_flat,
+                accum_lse=accum_lse,
+                softmax_offset=softmax_offset,
+            )
+        )
+        grad_accum_out = grad_accum_out_fp32.to(dtype=query.dtype)
+
+    if not (query.requires_grad or key.requires_grad or value.requires_grad):
+        return None, None, None, grad_softmax_offset
+
+    kernel = FlexAttentionKernel(
+        compile_enabled=compile_enabled,
+        triton_num_stages_2_head_dims=triton_num_stages_2_head_dims,
+    )
+    comm_async_enabled = _distributed_cp_comm_enabled(state)
+    q_flat, k_flat, v_flat = _flatten_qkv(
+        query=query,
+        key=key,
+        value=value,
+        state=state,
+    )
+    prepare_range_head_major_kernels(out_flat)
+    prepare_range_head_major_kernels(grad_accum_out)
+
+    ordered_stages = _ordered_stage_plans(state.rank_plan.stage_plans)
+    local_stage = next(
+        (stage for stage in ordered_stages if stage.is_local_stage), None
+    )
+    remote_stages = [stage for stage in ordered_stages if not stage.is_local_stage]
+    wave_pipeline_enabled = _remote_comm_launch_enabled(
+        state=state,
+        remote_stages=remote_stages,
+    )
+
+    # Launch all remote KV fetches upfront in global wave order so NVLink
+    # transfers overlap completely with local stage backward compute.
+    remote_fetch_works_by_stage_index: dict[int, Any] = {}
+    if wave_pipeline_enabled:
+        for stage_plan in remote_stages:
+            remote_fetch_works_by_stage_index[int(stage_plan.stage_index)] = (
+                _COMMUNICATOR.launch_kv_fetch(
+                    k_local=k_flat,
+                    v_local=v_flat,
+                    plan=cast(Any, stage_plan.kv_fetch_plan),
+                    group=state.cp_group,
+                    async_op=True,
+                    range_meta_cache=state.execution_cache.range_meta,
+                    label=(
+                        f"bwd.kv_fetch.wave{stage_plan.wave_index}."
+                        f"stage{stage_plan.stage_index}.src{stage_plan.source_rank}"
+                    ),
+                    input_layout="head_major",
+                    output_layout="head_major",
+                )
+            )
+
+    grad_accum_dtype = q_flat.dtype
+    dq_flat = torch.zeros(q_flat.shape, device=q_flat.device, dtype=grad_accum_dtype)
+    dk_flat = torch.zeros(k_flat.shape, device=k_flat.device, dtype=grad_accum_dtype)
+    dv_flat = torch.zeros(v_flat.shape, device=v_flat.device, dtype=grad_accum_dtype)
+    reduce_works: list[Any] = []
+
+    needs_remote_reduce = any(
+        not stage_plan.is_local_stage for stage_plan in state.rank_plan.stage_plans
+    )
+    if needs_remote_reduce and not comm_async_enabled:
+        raise RuntimeError(
+            "ART context parallel backward remote reductions require distributed async per-stage "
+            "dKV reduce."
+        )
+    if not any(
+        (not stage_plan.is_local_stage) and _stage_requires_reduce(stage_plan)
+        for stage_plan in state.rank_plan.stage_plans
+    ) and (
+        sum(state.rank_plan.remote_dkv_reduce_plan.send_splits) > 0
+        or sum(state.rank_plan.remote_dkv_reduce_plan.recv_splits) > 0
+    ):
+        empty = k_flat.new_empty((k_flat.shape[0], 0, k_flat.shape[2]))
+        reduce_works.append(
+            _COMMUNICATOR.launch_dkv_reduce(
+                dk_remote=empty,
+                dv_remote=empty,
+                plan=state.rank_plan.remote_dkv_reduce_plan,
+                group=state.cp_group,
+                async_op=comm_async_enabled,
+                dk_local=dk_flat,
+                dv_local=dv_flat,
+                range_meta_cache=state.execution_cache.range_meta,
+                label="dkv_reduce.global",
+                input_layout="head_major",
+            )
+        )
+
+    # Local stage has no collective; run it first to hide remote KV fetches.
+    if (
+        local_stage is not None
+        and local_stage.q_len > 0
+        and local_stage.k_len > 0
+        and local_stage.slices
+    ):
+        q_stage = _stage_query_tensor(
+            q_flat=q_flat, state=state, stage_plan=local_stage
+        )
+        k_stage, v_stage = _stage_local_kv_tensors(
+            k_flat=k_flat, v_flat=v_flat, state=state, stage_plan=local_stage
+        )
+        out_stage = _stage_query_tensor(
+            q_flat=out_flat, state=state, stage_plan=local_stage
+        )
+        grad_out_stage = _stage_query_tensor(
+            q_flat=grad_accum_out, state=state, stage_plan=local_stage
+        )
+        lse_stage = _stage_lse_tensor(
+            lse_flat=accum_lse, state=state, stage_plan=local_stage
+        )
+        grad_lse_stage = (
+            None
+            if grad_accum_lse is None
+            else _stage_lse_tensor(
+                lse_flat=grad_accum_lse, state=state, stage_plan=local_stage
+            )
+        )
+        dq_stage, dk_stage, dv_stage = _run_stage_attention_backward(
+            q_stage=q_stage,
+            k_stage=k_stage,
+            v_stage=v_stage,
+            out_stage=out_stage,
+            lse_stage=lse_stage,
+            grad_out_stage=grad_out_stage,
+            grad_lse_stage=grad_lse_stage,
+            stage_plan=local_stage,
+            state=state,
+            kernel=kernel,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            sliding_window=sliding_window,
+        )
+        _scatter_stage_grad(
+            target=dq_flat,
+            grad=dq_stage,
+            ranges=local_stage.owner_local_q_ranges,
+            state=state,
+            head_major=True,
+        )
+        _scatter_stage_grad(
+            target=dk_flat,
+            grad=dk_stage,
+            ranges=local_stage.owner_local_k_ranges,
+            state=state,
+            head_major=True,
+        )
+        _scatter_stage_grad(
+            target=dv_flat,
+            grad=dv_stage,
+            ranges=local_stage.owner_local_k_ranges,
+            state=state,
+            head_major=True,
+        )
+        del (
+            q_stage,
+            k_stage,
+            v_stage,
+            out_stage,
+            grad_out_stage,
+            lse_stage,
+            grad_lse_stage,
+            dq_stage,
+            dk_stage,
+            dv_stage,
+        )
+
+    # Remote stages MUST launch dkv_reduce collectives in global backward order.
+    for stage_index in state.rank_plan.backward_stage_indices:
+        stage_plan = state.rank_plan.stage_plans[int(stage_index)]
+        if stage_plan.is_local_stage:
+            continue
+        stage_idx_int = int(stage_plan.stage_index)
+        if stage_plan.q_len <= 0 or stage_plan.k_len <= 0 or not stage_plan.slices:
+            empty = k_flat.new_empty((k_flat.shape[0], 0, k_flat.shape[2]))
+            reduce_works.append(
+                _COMMUNICATOR.launch_dkv_reduce(
+                    dk_remote=empty,
+                    dv_remote=empty,
+                    plan=cast(DkvReducePlan, stage_plan.dkv_reduce_plan),
+                    group=state.cp_group,
+                    async_op=comm_async_enabled,
+                    dk_local=dk_flat,
+                    dv_local=dv_flat,
+                    range_meta_cache=state.execution_cache.range_meta,
+                    label=(
+                        f"dkv_reduce.stage{stage_plan.stage_index}."
+                        f"src{stage_plan.source_rank}"
+                    ),
+                    input_layout="head_major",
+                )
+            )
+            continue
+
+        fetch_work = remote_fetch_works_by_stage_index.pop(stage_idx_int, None)
+        k_stage, v_stage, _ = _stage_remote_kv_tensors(
+            stage_plan=stage_plan,
+            fetch_work=fetch_work,
+        )
+        del fetch_work
+        q_stage = _stage_query_tensor(q_flat=q_flat, state=state, stage_plan=stage_plan)
+        out_stage = _stage_query_tensor(
+            q_flat=out_flat, state=state, stage_plan=stage_plan
+        )
+        grad_out_stage = _stage_query_tensor(
+            q_flat=grad_accum_out, state=state, stage_plan=stage_plan
+        )
+        lse_stage = _stage_lse_tensor(
+            lse_flat=accum_lse, state=state, stage_plan=stage_plan
+        )
+        grad_lse_stage = (
+            None
+            if grad_accum_lse is None
+            else _stage_lse_tensor(
+                lse_flat=grad_accum_lse, state=state, stage_plan=stage_plan
+            )
+        )
+        dq_stage, dk_stage, dv_stage = _run_stage_attention_backward(
+            q_stage=q_stage,
+            k_stage=k_stage,
+            v_stage=v_stage,
+            out_stage=out_stage,
+            lse_stage=lse_stage,
+            grad_out_stage=grad_out_stage,
+            grad_lse_stage=grad_lse_stage,
+            stage_plan=stage_plan,
+            state=state,
+            kernel=kernel,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            sliding_window=sliding_window,
+        )
+        _scatter_stage_grad(
+            target=dq_flat,
+            grad=dq_stage,
+            ranges=stage_plan.owner_local_q_ranges,
+            state=state,
+            head_major=True,
+        )
+        reduce_works.append(
+            _COMMUNICATOR.launch_dkv_reduce(
+                dk_remote=dk_stage.contiguous(),
+                dv_remote=dv_stage.contiguous(),
+                plan=cast(DkvReducePlan, stage_plan.dkv_reduce_plan),
+                group=state.cp_group,
+                async_op=comm_async_enabled,
+                dk_local=dk_flat,
+                dv_local=dv_flat,
+                range_meta_cache=state.execution_cache.range_meta,
+                label=(
+                    f"dkv_reduce.stage{stage_plan.stage_index}."
+                    f"src{stage_plan.source_rank}"
+                ),
+                input_layout="head_major",
+            )
+        )
+        del (
+            q_stage,
+            k_stage,
+            v_stage,
+            out_stage,
+            grad_out_stage,
+            lse_stage,
+            grad_lse_stage,
+            dq_stage,
+            dk_stage,
+            dv_stage,
+        )
+
+    _drain_launched_remote_fetch_works(
+        fetch_works_by_stage_index=remote_fetch_works_by_stage_index
+    )
+    for work in reduce_works:
+        work.wait_post_process()
+
+    return (
+        unflatten_valid_sequence_head_major(
+            dq_flat.to(dtype=query.dtype),
+            valid_lengths=state.rank_plan.local_valid_lengths,
+            seq_len=query.shape[0],
+        ),
+        unflatten_valid_sequence_head_major(
+            dk_flat.to(dtype=key.dtype),
+            valid_lengths=state.rank_plan.local_valid_lengths,
+            seq_len=key.shape[0],
+        ),
+        unflatten_valid_sequence_head_major(
+            dv_flat.to(dtype=value.dtype),
+            valid_lengths=state.rank_plan.local_valid_lengths,
+            seq_len=value.shape[0],
+        ),
+        grad_softmax_offset,
+    )
+
+
+_DEFAULT_FLEX_ATTENTION_KERNEL = FlexAttentionKernel
+_DEFAULT_RUN_STAGE_ATTENTION = _run_stage_attention
+_DEFAULT_RUN_CP_FORWARD_RECORDED = _run_context_parallel_forward_recorded
+_DEFAULT_SPARSE_COMPILED_FLEX_ATTENTION = sparse_compiled_flex_attention
+_DEFAULT_SHORT_DET_SPARSE_COMPILED_FLEX_ATTENTION = (
+    short_deterministic_flash_sparse_compiled_flex_attention
+)
 
 
 def run_context_parallel(

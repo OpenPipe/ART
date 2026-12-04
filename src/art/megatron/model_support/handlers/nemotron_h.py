@@ -567,9 +567,9 @@ class NemotronHHandler(DefaultMoeHandler):
         _patch_bridge_padding(model_bridge)
 
     def configure_provider_for_runtime(self, provider: Any) -> None:
-        if type(provider).__name__ != "MambaModelProvider":
+        if type(provider).__name__ != "HybridModelProvider":
             raise TypeError(
-                f"Nemotron-H requires MambaModelProvider, got {type(provider).__name__}"
+                f"Nemotron-H requires HybridModelProvider, got {type(provider).__name__}"
             )
         if getattr(provider, "virtual_pipeline_model_parallel_size", None) is not None:
             raise ValueError("Nemotron-H does not support virtual pipeline parallelism")

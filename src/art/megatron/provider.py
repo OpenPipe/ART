@@ -56,6 +56,7 @@ _BOOL_ENV_FIELDS = (
         "ART_MEGATRON_FINE_GRAINED_ACTIVATION_OFFLOADING",
     ),
     ("moe_shared_expert_overlap", "ART_MEGATRON_MOE_SHARED_EXPERT_OVERLAP"),
+    ("fp32_residual_connection", "ART_MEGATRON_FP32_RESIDUAL_CONNECTION"),
 )
 _INT_ENV_FIELDS = (
     ("tensor_model_parallel_size", "ART_MEGATRON_TENSOR_MODEL_PARALLEL_SIZE"),
@@ -201,7 +202,9 @@ class _ProviderRuntimeEnv(BaseModel):
     recompute_method: Literal["uniform", "block"] | None = None
     recompute_num_layers: int | None = None
     recompute_modules: list[str] | None = None
+    art_selective_recompute_policy: str | None = None
     moe_shared_expert_overlap: bool | None = None
+    fp32_residual_connection: bool | None = None
     moe_router_dtype: Literal["fp32", "fp64"] | None = None
 
     @classmethod
@@ -246,6 +249,13 @@ class _ProviderRuntimeEnv(BaseModel):
         _set_if_found(
             values, "expert_tensor_parallel_size", _env_expert_tensor_parallel_size(env)
         )
+        _set_if_found(
+            values,
+            "art_selective_recompute_policy",
+            _env_selective_recompute_policy(
+                env, "ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY"
+            ),
+        )
         return cls(**values)
 
     def is_set(self, field_name: str) -> bool:
@@ -285,6 +295,19 @@ def _env_optional_str(
     if value.lower() in _NONE_ENV_VALUES:
         return True, None
     return True, value
+
+
+def _env_selective_recompute_policy(
+    env: Mapping[str, str],
+    name: str,
+) -> tuple[bool, str | None]:
+    found, value = _env_optional_str(env, name)
+    if not found or value is None:
+        return found, None
+    from art.megatron.selective_recompute import parse_selective_recompute_policy
+
+    parsed = parse_selective_recompute_policy(value)
+    return True, None if parsed is None else parsed.raw
 
 
 def _env_optional_int(
@@ -572,7 +595,9 @@ def _apply_runtime_env_overrides(
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_method")
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_num_layers")
     _apply_provider_attr_if_set(provider, runtime_env, "recompute_modules")
+    _apply_provider_attr_if_set(provider, runtime_env, "art_selective_recompute_policy")
     _apply_provider_attr_if_value(provider, runtime_env, "moe_shared_expert_overlap")
+    _apply_provider_attr_if_value(provider, runtime_env, "fp32_residual_connection")
     _apply_provider_attr_if_set(provider, runtime_env, "moe_router_dtype")
     _enforce_ep_overlap_recompute_contract(provider)
     _normalize_recompute_settings(provider)
@@ -612,30 +637,34 @@ def _enforce_ep_overlap_recompute_contract(provider: GPTModelProvider) -> None:
 
 def _install_art_training_flex_attention(provider: GPTModelProvider) -> None:
     _register_art_flex_attention_mapping_types()
-    if hasattr(provider, "mamba_stack_spec"):
-        base_stack_spec = provider.mamba_stack_spec
+    if hasattr(provider, "hybrid_stack_spec"):
+        from megatron.bridge.models.hybrid.hybrid_provider import (
+            get_default_hybrid_stack_spec,
+        )
 
-        def _flex_attention_mamba_stack_spec(config: Any) -> object:
+        base_stack_spec = provider.hybrid_stack_spec or get_default_hybrid_stack_spec
+
+        def _flex_attention_hybrid_stack_spec(config: Any) -> object:
             module_spec_type = _optional_module_spec_type()
             if module_spec_type is not None and isinstance(
                 base_stack_spec, module_spec_type
             ):
                 stack_spec = copy.deepcopy(base_stack_spec)
             elif inspect.signature(base_stack_spec).parameters:
-                stack_spec = base_stack_spec(config)
+                stack_spec = copy.deepcopy(base_stack_spec(config))
             else:
-                stack_spec = base_stack_spec()
+                stack_spec = copy.deepcopy(base_stack_spec())
             attention_layer = stack_spec.submodules.attention_layer
             patch_art_flex_attention(attention_layer, config)
             return stack_spec
 
-        provider.mamba_stack_spec = cast(Any, _flex_attention_mamba_stack_spec)
+        provider.hybrid_stack_spec = cast(Any, _flex_attention_hybrid_stack_spec)
         return
 
     if not hasattr(provider, "transformer_layer_spec"):
         raise TypeError(
             f"Unsupported Megatron provider type {type(provider).__name__}: expected "
-            "transformer_layer_spec or mamba_stack_spec"
+            "transformer_layer_spec or hybrid_stack_spec"
         )
     base_layer_spec = provider.transformer_layer_spec
 

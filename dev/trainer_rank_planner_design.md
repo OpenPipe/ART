@@ -241,10 +241,12 @@ table withholds Qwen3-4B × TP1 × CP4 (version 1's 15% worst observed cell is t
 less harmful fallback than the table's 35%; its 7 real-data CP4 cells are too
 few to certify a re-ranker).
 
-The tables and re-rankers were calibrated on training forwards (forward +
-backward). Groups that run without gradients keep the version-1 score and are
-cached under their own identity (`_PlannerFacts.grad_enabled`) until
-forward-only execution is validated separately.
+The training tables and re-rankers were calibrated on training forwards
+(forward + backward). Groups that run without gradients (`grad_enabled=False`)
+select a dedicated calibrated `forward_only` table when one is certified for
+the execution class (`CalibratedTable.grad_enabled=False`), and otherwise keep
+the version-1 fallback; both are cached under their own identity
+(`_PlannerFacts.grad_enabled` and `coefficient_version`).
 
 Fourth calibrated class (2026-09-04/05): Qwen3-30B-A3B (attention + MoE, hidden
 2,048, 128 experts top-8; `attn-moe-h2048-h200-bf16`) on H200 bf16 over the same
@@ -526,6 +528,57 @@ exchanged different layouts. Warm-up completion is now decided from the
 gathered world-wide compile statuses; both cells were re-measured cleanly
 and folded into the certificate as held-out cells (shipped-table regret 0%
 and 2.8%; the training cells and therefore the table are unchanged).
+
+### Post-#1198/#1204 GDN recalibration, CP=8 admission, and forward-only tables (2026-11-30)
+
+After #1198 and #1204 accelerated context-parallel GDN state transitions,
+`GDN_MOE_H2048_TABLE` (`Qwen3.5/3.6-35B-A3B`) became roughly 2.6× stale on
+per-level depth cost: it charged `gdn_level = 8,553,228` (~8.55 ms per GDN
+layer per level, ~287 ms/level on CP=4), whereas live H200 iso-token depth
+sweeps (`D=1..32` at 16,384 packed tokens) measured ~240 ms for the initial
+`D=1 -> D=2` state-handoff transition and ~92 ms/level (~3.1 ms/GDN-layer/level)
+for deeper levels — plus a pronounced MoE launch/weight-load floor below
+`TOKEN_FLOOR_PER_RANK = 8,192` tokens per rank (~7–14 µs/tok below 8k/rank vs
+~32–45 µs/tok above 8k/rank). Two pure-integer, `O(segments)` basis terms were
+added to `TERM_FUNCTIONS` in `_planner_cost.py` — `gdn_first_level` (one-time
+`D >= 2` activation per GDN layer) and `token_above_8k_per_rank` (compute-bound
+token work above the 8k/rank floor per layer) — while untouched tables retain
+their exact 10-term dictionaries.
+
+In addition, two previously uncalibrated production domains fell back to
+version 1 (which under-prices GDN depth ~10× on 35B and ~7× on 27B):
+1. **`CP=8` (`8×H200`)** for both `Qwen3.5/3.6-35B-A3B` (`TP1×CP8×EP8`) and
+   `Qwen3.5/3.8-27B` (`TP1×CP8`).
+2. **`forward_only` (`grad_enabled=False`)**, which previously hard-coded
+   `COEFFICIENT_VERSION_FALLBACK` in `_micro_batch_planner.py`.
+
+`CalibratedTable` now carries `grad_enabled: bool = True`, and `select_scoring`
+/ `TrainerRank` select both the training table and (when certified) the
+forward-only table, failing closed to version 1 on uncalibrated classes and on
+CPU-only (`device_capability=None`) forward-only planning. All four GDN H200
+tables were calibrated from clean solo `repeat=6` measurements on H200 bf16
+(with unchanged `CP=1`/`TP=2` shapes carried from the prior certificates) and
+certified via `dev/trainer_rank_cost_fit.py`:
+
+| table | grad | shapes | cells | pairwise | p95 regret | max regret | held-out max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gdn-moe-h2048-h200-bf16` | train | `tp1cp1`, `tp1cp2ep2`, `tp1cp4ep2`, `tp1cp4ep4`, `tp1cp8ep8`, `tp2cp1`, `tp2cp1ep2` | 56 | 97.0% | 1.07% | 2.67% | 2.20% |
+| `gdn-moe-h2048-h200-bf16-fwd` | no_grad | `tp1cp2ep2`, `tp1cp4ep2`, `tp1cp4ep4`, `tp1cp8ep8` | 35 | 95.0% | 2.77% | 4.22% | 0.00% |
+| `dense-gdn-h5120-h200-bf16` | train | `tp1cp1`, `tp1cp2`, `tp1cp4`, `tp1cp8`, `tp2cp1` | 64 | 97.4% | 3.95% | 4.63% | 4.20% |
+| `dense-gdn-h5120-h200-bf16-fwd` | no_grad | `tp1cp2`, `tp1cp4`, `tp1cp8` | 23 | 97.3% | 1.00% | 1.39% | 1.39% |
+
+Paired alternating-round (`repeat=5`) live H200 before-vs-after verification
+(pre-change production selection vs post-change production selection):
+- `Qwen3.6-35B-A3B TP1×CP4×EP4`: `R=1.0x_unique` identical `D=1` (0% regression);
+  train gains `+7.5%` (`cal-bal5`), `+23.3%` (`cal-agent16`), `+11.8%`
+  (`cal-agent16_2k`), `+13.2%` (`cal-agent32`); `forward_only` gains `+7.3%` to
+  `+34.7%` across flat GRPO, heterogeneous, and multi-turn agentic workloads.
+- `Qwen3.6-35B-A3B TP1×CP8×EP8`: every non-flat workload gains `+10.3%` to
+  `+51.4%` throughput in training (`cal-agent32` `-33.9%` wall time) and
+  `+10.8%` to `+35.6%` in `forward_only`.
+- `Qwen3.8-27B TP1×CP8`: `R=1.0x_unique` and `cal-grpo-g4x4` unchanged; deep
+  sharing workloads gain `+2.7%` to `+8.9%` in training and `+8.8%` to `+16.5%`
+  in `forward_only`.
 
 ## GDN planner: dense work follows the GDN layout (2026-09-09)
 

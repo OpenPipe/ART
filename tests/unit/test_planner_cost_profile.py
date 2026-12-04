@@ -33,6 +33,8 @@ from art.trainer_rank._prefix_tree_planner import (
 
 H200_MEMORY_BYTES = 143 * 1024**3
 H100_MEMORY_BYTES = 80 * 1024**3
+B200_MEMORY_BYTES = 180 * 1024**3
+B300_MEMORY_BYTES = 268 * 1024**3
 
 
 def _selection(
@@ -42,6 +44,7 @@ def _selection(
     param_dtype: str = "torch.bfloat16",
     geometry: ModelGeometry = QWEN35_4B_GEOMETRY,
     shape: ParallelShape = ParallelShape(tp=1, cp=4),
+    grad_enabled: bool = True,
 ):
     """The measured configuration, with one fact overridden at a time."""
 
@@ -51,6 +54,7 @@ def _selection(
         param_dtype=param_dtype,
         geometry=geometry,
         shape=shape,
+        grad_enabled=grad_enabled,
     )
 
 
@@ -216,8 +220,9 @@ def test_dense_gdn_h5120_class_admits_its_four_measured_shapes() -> None:
     for shape in DENSE_GDN_H5120_TABLE.shapes:
         selection = _selection(geometry=QWEN35_27B_GEOMETRY, shape=shape)
         assert selection.table_id == DENSE_GDN_H5120_TABLE.table_id, shape
-    # CP4 is scored directly for this GDN class; TP2 x CP2 keeps version 1.
+    # CP4 and CP8 are scored directly for this GDN class; TP2 x CP2 keeps version 1.
     assert ParallelShape(tp=1, cp=4) in DENSE_GDN_H5120_TABLE.shapes
+    assert ParallelShape(tp=1, cp=8) in DENSE_GDN_H5120_TABLE.shapes
     assert _selection(
         geometry=QWEN35_27B_GEOMETRY, shape=ParallelShape(tp=2, cp=2)
     ).version == (COEFFICIENT_VERSION_FALLBACK)
@@ -305,9 +310,87 @@ def test_geometry_is_read_from_the_megatron_config() -> None:
 
 
 def test_device_class_memory_buckets() -> None:
+    assert DeviceClass.for_device((10, 3), B300_MEMORY_BYTES).memory_class == "hbm-288g"
+    assert DeviceClass.for_device((10, 0), B200_MEMORY_BYTES).memory_class == "hbm-192g"
     assert DeviceClass.for_device((9, 0), H200_MEMORY_BYTES).memory_class == "hbm-141g"
     assert DeviceClass.for_device((9, 0), H100_MEMORY_BYTES).memory_class == "hbm-80g"
     assert DeviceClass.for_device((9, 0), None).memory_class is None
+
+
+def test_b200_and_b300_hardware_classes_transfer_calibrated_tables() -> None:
+    from art.trainer_rank._planner_cost import (
+        B200_CLASS,
+        B300_CLASS,
+        DENSE_GDN_H5120_TABLE,
+        GDN_MOE_H2048_GEOMETRY,
+        GDN_MOE_H2048_TABLE,
+        QWEN35_27B_GEOMETRY,
+    )
+
+    assert B200_CLASS == DeviceClass(capability=(10, 0), memory_class="hbm-192g")
+    assert B300_CLASS == DeviceClass(capability=(10, 3), memory_class="hbm-288g")
+
+    for cap, mem, suffix in (
+        ((10, 0), B200_MEMORY_BYTES, "b200"),
+        ((10, 3), B300_MEMORY_BYTES, "b300"),
+        ((10, 0), None, "b200"),
+        ((10, 3), None, "b300"),
+    ):
+        sel_27b = _selection(
+            device_capability=cap,
+            device_memory_bytes=mem,
+            geometry=QWEN35_27B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4),
+        )
+        assert sel_27b.version == COEFFICIENT_VERSION
+        assert sel_27b.table_id == f"{DENSE_GDN_H5120_TABLE.table_id}:{suffix}"
+        assert sel_27b.coefficients is DENSE_GDN_H5120_TABLE.coefficients_milli_us
+
+        sel_35b = _selection(
+            device_capability=cap,
+            device_memory_bytes=mem,
+            geometry=GDN_MOE_H2048_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4, ep=4),
+        )
+        assert sel_35b.version == COEFFICIENT_VERSION
+        assert sel_35b.table_id == f"{GDN_MOE_H2048_TABLE.table_id}:{suffix}"
+        assert sel_35b.coefficients is GDN_MOE_H2048_TABLE.coefficients_milli_us
+
+    # Mismatched memory bucket, wrong dtype, SM120, withheld pair, or unmeasured shape
+    # must still fail closed to the version-1 fallback.
+    assert (
+        _selection(
+            device_capability=(10, 0), device_memory_bytes=H100_MEMORY_BYTES
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3), device_memory_bytes=B200_MEMORY_BYTES
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(device_capability=(12, 0), device_memory_bytes=96 * 1024**3).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3),
+            device_memory_bytes=B300_MEMORY_BYTES,
+            param_dtype="torch.float16",
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            device_capability=(10, 3),
+            device_memory_bytes=B300_MEMORY_BYTES,
+            geometry=QWEN3_4B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4),
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
 
 
 def _tree():
@@ -365,6 +448,7 @@ def test_moe_class_is_admitted_only_at_its_measured_shapes() -> None:
         selection = _selection(geometry=GDN_MOE_H2048_GEOMETRY, shape=shape)
         assert selection.table_id == GDN_MOE_H2048_TABLE.table_id, shape
     assert ParallelShape(tp=1, cp=4, ep=4) in GDN_MOE_H2048_TABLE.shapes
+    assert ParallelShape(tp=1, cp=8, ep=8) in GDN_MOE_H2048_TABLE.shapes
     # Unmeasured shapes (TP2 x CP2, EP1 at CP8, expert TP) and the dense table's
     # shapes with this geometry under a different dtype fall back.
     for shape in (
@@ -387,3 +471,113 @@ def test_moe_class_is_admitted_only_at_its_measured_shapes() -> None:
     assert _selection(
         geometry=QWEN35_4B_GEOMETRY, shape=ParallelShape(tp=1, cp=4, ep=4)
     ).version == (COEFFICIENT_VERSION_FALLBACK)
+
+
+def test_forward_only_calibrated_tables_are_selected_for_no_grad() -> None:
+    from art.trainer_rank._planner_cost import (
+        DENSE_GDN_H5120_FORWARD_ONLY_TABLE,
+        DENSE_GDN_H5120_TABLE,
+        GDN_MOE_H2048_FORWARD_ONLY_TABLE,
+        GDN_MOE_H2048_GEOMETRY,
+        GDN_MOE_H2048_TABLE,
+        QWEN35_27B_GEOMETRY,
+    )
+
+    for shape in GDN_MOE_H2048_FORWARD_ONLY_TABLE.shapes:
+        fwd = _selection(
+            geometry=GDN_MOE_H2048_GEOMETRY, shape=shape, grad_enabled=False
+        )
+        train = _selection(
+            geometry=GDN_MOE_H2048_GEOMETRY, shape=shape, grad_enabled=True
+        )
+        assert fwd.version == COEFFICIENT_VERSION
+        assert fwd.table_id == GDN_MOE_H2048_FORWARD_ONLY_TABLE.table_id
+        assert (
+            fwd.coefficients is GDN_MOE_H2048_FORWARD_ONLY_TABLE.coefficients_milli_us
+        )
+        assert train.table_id == GDN_MOE_H2048_TABLE.table_id
+        assert fwd.table_id != train.table_id
+
+    for shape in DENSE_GDN_H5120_FORWARD_ONLY_TABLE.shapes:
+        fwd = _selection(geometry=QWEN35_27B_GEOMETRY, shape=shape, grad_enabled=False)
+        train = _selection(geometry=QWEN35_27B_GEOMETRY, shape=shape, grad_enabled=True)
+        assert fwd.version == COEFFICIENT_VERSION
+        assert fwd.table_id == DENSE_GDN_H5120_FORWARD_ONLY_TABLE.table_id
+        assert (
+            fwd.coefficients is DENSE_GDN_H5120_FORWARD_ONLY_TABLE.coefficients_milli_us
+        )
+        assert train.table_id == DENSE_GDN_H5120_TABLE.table_id
+        assert fwd.table_id != train.table_id
+
+    # Unmeasured forward-only geometries, shapes, devices, and dtypes fail closed.
+    assert (
+        _selection(
+            geometry=QWEN35_4B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4),
+            grad_enabled=False,
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            geometry=GDN_MOE_H2048_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=1),
+            grad_enabled=False,
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            geometry=GDN_MOE_H2048_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4, ep=4),
+            device_memory_bytes=H100_MEMORY_BYTES,
+            grad_enabled=False,
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        _selection(
+            geometry=QWEN35_27B_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=8),
+            param_dtype="torch.float16",
+            grad_enabled=False,
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+    assert (
+        select_scoring(
+            device_capability=None,
+            device_memory_bytes=None,
+            param_dtype="torch.bfloat16",
+            geometry=GDN_MOE_H2048_GEOMETRY,
+            shape=ParallelShape(tp=1, cp=4, ep=4),
+            grad_enabled=False,
+        ).version
+        == COEFFICIENT_VERSION_FALLBACK
+    )
+
+
+def test_gdn_first_level_and_token_floor_terms_behave_as_defined() -> None:
+    from art.trainer_rank._planner_cost import (
+        TERM_FUNCTIONS,
+        TOKEN_FLOOR_PER_RANK,
+        WORK_PER_US,
+        LayoutFeatures,
+        ScoringFacts,
+    )
+
+    facts = ScoringFacts(cp_size=4, tp_size=1, layers=40, gdn_layers=30)
+    d1_low = LayoutFeatures(packed_tokens=20_000, segment_count=4, max_depth=1)
+    d2_low = LayoutFeatures(packed_tokens=20_000, segment_count=5, max_depth=2)
+    d5_high = LayoutFeatures(
+        packed_tokens=TOKEN_FLOOR_PER_RANK * 4 + 4_000, segment_count=10, max_depth=5
+    )
+
+    assert TERM_FUNCTIONS["gdn_first_level"](d1_low, facts) == 0
+    assert TERM_FUNCTIONS["gdn_first_level"](d2_low, facts) == 30 * WORK_PER_US
+    assert TERM_FUNCTIONS["gdn_first_level"](d5_high, facts) == 30 * WORK_PER_US
+
+    assert TERM_FUNCTIONS["token_above_8k_per_rank"](d1_low, facts) == 0
+    assert TERM_FUNCTIONS["token_above_8k_per_rank"](d5_high, facts) == (
+        4_000 * 40 * WORK_PER_US // 4
+    )

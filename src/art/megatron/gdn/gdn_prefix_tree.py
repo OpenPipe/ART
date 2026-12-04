@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, NamedTuple, cast
 
@@ -9,6 +10,46 @@ import torch
 
 from art.megatron.context_parallel.layout_index import TokenLayoutIndex
 from art.megatron.prefix_tree import parse_prefix_tree
+
+if __package__:
+    from .hld_planner import (
+        GdnBucketSnapshotPlan,
+        GdnHldGlobalPlan,
+        GdnHldPathSpec,
+        GdnHldSnapshotSpec,
+        build_gdn_hld_global_execution_decision,
+        decompose_gdn_prefix_tree_hld,
+        materialize_gdn_hld_rank_buckets,
+        move_snapshot_plan_to_device,
+    )
+else:
+    import importlib.util as _importlib_util
+    from pathlib import Path as _Path
+    import sys as _sys
+
+    _hld_mod_name = "_art_gdn_hld_planner_standalone"
+    _hld_mod = _sys.modules.get(_hld_mod_name)
+    if _hld_mod is None:
+        _hld_spec = _importlib_util.spec_from_file_location(
+            _hld_mod_name,
+            _Path(__file__).with_name("hld_planner.py"),
+        )
+        if _hld_spec is None or _hld_spec.loader is None:
+            raise RuntimeError("Failed to load standalone hld_planner module")
+        _hld_mod = _importlib_util.module_from_spec(_hld_spec)
+        _sys.modules[_hld_mod_name] = _hld_mod
+        _hld_spec.loader.exec_module(_hld_mod)
+    setattr(_hld_mod, "_STANDALONE_GPT_MODULE", _sys.modules[__name__])
+    GdnBucketSnapshotPlan = _hld_mod.GdnBucketSnapshotPlan
+    GdnHldGlobalPlan = _hld_mod.GdnHldGlobalPlan
+    GdnHldPathSpec = _hld_mod.GdnHldPathSpec
+    GdnHldSnapshotSpec = _hld_mod.GdnHldSnapshotSpec
+    build_gdn_hld_global_execution_decision = (
+        _hld_mod.build_gdn_hld_global_execution_decision
+    )
+    decompose_gdn_prefix_tree_hld = _hld_mod.decompose_gdn_prefix_tree_hld
+    materialize_gdn_hld_rank_buckets = _hld_mod.materialize_gdn_hld_rank_buckets
+    move_snapshot_plan_to_device = _hld_mod.move_snapshot_plan_to_device
 
 GdnSegmentKind = Literal["prefix", "completion"]
 # FLA's public chunk_gated_delta_rule hard-codes 64-token WY chunks.
@@ -129,6 +170,7 @@ class GdnSegmentBucketPlan:
     parent_indices_cpu: torch.Tensor | None = None
     needs_final_state: bool = True
     output_mask: torch.Tensor | None = None
+    snapshot_plan: GdnBucketSnapshotPlan | None = None
 
     @property
     def segment_count(self) -> int:
@@ -374,6 +416,12 @@ class GdnGlobalExecutionDecision(BaseModel):
     segments_by_rank_depth: tuple[tuple[tuple[GdnSegmentSpec, ...], ...], ...]
     chain_segments_by_depth: tuple[tuple[GdnSegmentSpec, ...], ...]
     cross_rank_token_count: int
+    hld_plan: GdnHldGlobalPlan | None = None
+
+
+GdnGlobalExecutionDecision.model_rebuild(
+    _types_namespace={"GdnSegmentSpec": GdnSegmentSpec}
+)
 
 
 @dataclass(frozen=True)
@@ -397,7 +445,9 @@ class _GdnChainSearchMetadata(NamedTuple):
     children_by_node: tuple[tuple[int, ...], ...]
     root_indices: tuple[int, ...]
     subtree_token_counts: tuple[int, ...]
-    subtree_indices_by_node: tuple[tuple[int, ...], ...]
+    preorder_indices: tuple[int, ...]
+    subtree_start_by_node: tuple[int, ...]
+    subtree_end_by_node: tuple[int, ...]
     subtree_attention_counts: tuple[tuple[int, ...], ...]
     segment_keys: tuple[GdnSegmentDecisionKey, ...]
     segment_lengths: tuple[int, ...]
@@ -409,18 +459,35 @@ class _GdnLocalRuntimeEstimate(NamedTuple):
     rank_work: tuple[int, ...]
     rank_bucket_counts: tuple[int, ...]
     rank_segment_counts: tuple[int, ...]
+    rank_work_by_depth: tuple[tuple[int, ...], ...] = ()
+    rank_bucket_counts_by_depth: tuple[tuple[int, ...], ...] = ()
+    rank_segment_counts_by_depth: tuple[tuple[int, ...], ...] = ()
 
 
 class _GdnChainRuntimeEstimate(NamedTuple):
     rank_work: tuple[int, ...]
     bucket_count: int
     segment_count: int
+    rank_work_by_depth: tuple[tuple[int, ...], ...] = ()
 
 
 def _tokens_from_rank_ranges(
     ranges: tuple[tuple[int, int, int], ...],
 ) -> tuple[int, ...]:
     return tuple(token for start, end, _ in ranges for token in range(start, end))
+
+
+def _rank_ranges_in_packed_order(
+    ranges: list[tuple[int, int]],
+) -> tuple[tuple[int, int, int], ...]:
+    # Placement visits roots by attention home. Assign local offsets in global
+    # token order so a fused adapter occupies a single run on each rank.
+    result: list[tuple[int, int, int]] = []
+    offset = 0
+    for start, end in sorted(ranges):
+        result.append((start, end, offset))
+        offset += end - start
+    return tuple(result)
 
 
 def build_gdn_rank_execution_plan(
@@ -487,6 +554,19 @@ def build_gdn_global_execution_decision(
         cp_size=cp_size,
         attention_layout_index=attention_layout_index,
     )
+    depth_count = max(spec.tree_depths, default=0) + 1
+    if depth_count > 2:
+        hld_decision = build_gdn_hld_global_execution_decision(
+            spec,
+            cp_size=cp_size,
+            source_layout=source_layout,
+            attention_layout_index=attention_layout_index,
+            segment_attention_counts=segment_attention_counts,
+            planner_config=planner_config,
+            require_epoch_reduction=True,
+        )
+        if hld_decision is not None:
+            return hld_decision
     chain_segment_keys = _select_chain_segment_keys(
         spec,
         cp_size=cp_size,
@@ -495,7 +575,6 @@ def build_gdn_global_execution_decision(
         planner_config=planner_config,
     )
 
-    depth_count = max(spec.tree_depths, default=0) + 1
     rank_loads = [0] * cp_size
     owner_by_node = [-1] * len(spec.tree_segments)
     chained_nodes = [False] * len(spec.tree_segments)
@@ -503,7 +582,7 @@ def build_gdn_global_execution_decision(
     for parent_index in spec.tree_parent_indices:
         if parent_index >= 0:
             tree_has_children[parent_index] = True
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]] = [[] for _ in range(cp_size)]
+    gdn_ranges_by_rank: list[list[tuple[int, int]]] = [[] for _ in range(cp_size)]
     segments_by_rank_depth: list[list[list[GdnSegmentSpec]]] = [
         [[] for _ in range(depth_count)] for _ in range(cp_size)
     ]
@@ -537,6 +616,7 @@ def build_gdn_global_execution_decision(
             rank_loads,
             segment_attention_counts=segment_attention_counts,
             planner_config=planner_config,
+            target_rank_load=target_rank_load,
         )
         for segment in segments:
             owner_by_node[segment.family_index] = owner
@@ -553,9 +633,17 @@ def build_gdn_global_execution_decision(
             )
 
     subtree_token_counts = [segment.length for segment in spec.tree_segments]
+    subtree_attention_counts = [
+        list(segment_attention_counts[_segment_key(segment)])
+        for segment in spec.tree_segments
+    ]
     for node_index in reversed(range(len(spec.tree_segments))):
         for child_index in children_by_node[node_index]:
             subtree_token_counts[node_index] += subtree_token_counts[child_index]
+            parent_counts = subtree_attention_counts[node_index]
+            child_counts = subtree_attention_counts[child_index]
+            for rank in range(len(parent_counts)):
+                parent_counts[rank] += child_counts[rank]
     chain_nodes = [
         _segment_key(segment) in chain_segment_keys for segment in spec.tree_segments
     ]
@@ -570,8 +658,16 @@ def build_gdn_global_execution_decision(
     target_rank_load = spec.real_token_count / max(1, cp_size)
     max_local_group_tokens = max(1, int(target_rank_load))
 
-    def assign_tree(node_index: int) -> None:
-        nonlocal cross_rank_token_count
+    ordered_roots = _order_roots_round_robin_by_attention_home(
+        root_indices,
+        subtree_attention_counts=tuple(
+            tuple(counts) for counts in subtree_attention_counts
+        ),
+        cp_size=cp_size,
+    )
+    stack: list[int] = list(reversed(ordered_roots))
+    while stack:
+        node_index = stack.pop()
         segment = spec.tree_segments[node_index]
         if chain_nodes[node_index]:
             chained_nodes[segment.family_index] = True
@@ -585,29 +681,21 @@ def build_gdn_global_execution_decision(
                 spec,
                 attention_layout_index=attention_layout_index,
             )
-            for child_index in children_by_node[node_index]:
-                assign_tree(child_index)
-            return
+            stack.extend(reversed(children_by_node[node_index]))
+            continue
 
         if (
             not subtree_has_chained_node[node_index]
             and subtree_token_counts[node_index] <= max_local_group_tokens
         ):
             assign_local_group(subtree_indices(node_index))
-            return
+            continue
 
         assign_local_group((node_index,))
-        for child_index in children_by_node[node_index]:
-            assign_tree(child_index)
+        stack.extend(reversed(children_by_node[node_index]))
 
-    for root_index in root_indices:
-        assign_tree(root_index)
-
-    gdn_ranges_by_rank_by_position = tuple(
-        tuple(ranges) for ranges in gdn_ranges_by_rank
-    )
-    gdn_ranges_by_rank_by_source = tuple(
-        tuple(sorted(ranges)) for ranges in gdn_ranges_by_rank
+    packed_ranges = tuple(
+        _rank_ranges_in_packed_order(ranges) for ranges in gdn_ranges_by_rank
     )
 
     return GdnGlobalExecutionDecision(
@@ -618,14 +706,15 @@ def build_gdn_global_execution_decision(
         owner_by_node=tuple(owner_by_node),
         chained_nodes=tuple(chained_nodes),
         tree_has_children=tuple(tree_has_children),
-        gdn_ranges_by_rank_by_position=gdn_ranges_by_rank_by_position,
-        gdn_ranges_by_rank_by_source=gdn_ranges_by_rank_by_source,
+        gdn_ranges_by_rank_by_position=packed_ranges,
+        gdn_ranges_by_rank_by_source=packed_ranges,
         segments_by_rank_depth=tuple(
-            tuple(tuple(segments) for segments in rank_depths)
+            tuple(tuple(sorted(segments, key=_segment_key)) for segments in rank_depths)
             for rank_depths in segments_by_rank_depth
         ),
         chain_segments_by_depth=tuple(
-            tuple(segments) for segments in chain_segments_by_depth
+            tuple(sorted(segments, key=_segment_key))
+            for segments in chain_segments_by_depth
         ),
         cross_rank_token_count=cross_rank_token_count,
     )
@@ -676,53 +765,88 @@ def materialize_gdn_rank_execution_plan(
         cross_rank_token_count=decision.cross_rank_token_count,
     )
     local_token_ranges = gdn_ranges_by_rank_by_source[cp_rank]
-    if cp_size == 1:
-        tree_segment_buckets_by_depth = _build_chunk_aligned_cp1_tree_buckets(
-            spec,
-            decision.tree_has_children,
+    if decision.hld_plan is not None:
+        (
+            tree_segment_buckets_by_depth,
+            tree_chain_buckets_by_depth,
+            tree_state_exchanges_by_depth,
+        ) = materialize_gdn_hld_rank_buckets(
+            decision.hld_plan,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
             device=device,
-            planner_config=planner_config,
         )
     else:
-        tree_segment_buckets_by_depth = tuple(
-            _build_tree_bucket_plans(
-                decision.segments_by_rank_depth[cp_rank][depth],
-                spec.tree_parent_indices,
+        local_range_positions = {
+            (start, end): position for start, end, position in local_token_ranges
+        }
+        local_range_ends = tuple(token_end for _, token_end, _ in local_token_ranges)
+        if cp_size == 1:
+            tree_segment_buckets_by_depth = _build_chunk_aligned_cp1_tree_buckets(
+                spec,
                 decision.tree_has_children,
-                local_token_ranges=local_token_ranges,
-                sequence_length=spec.sequence_length,
                 device=device,
+                planner_config=planner_config,
             )
-            for depth in range(depth_count)
-        )
-    tree_chain_buckets_by_depth = (
-        tuple(
-            _build_tree_bucket_plans(
-                decision.chain_segments_by_depth[depth],
-                spec.tree_parent_indices,
-                decision.tree_has_children,
-                local_token_ranges=local_token_ranges,
-                sequence_length=spec.sequence_length,
-                device=device,
-                token_ranges_by_rank=tuple(
-                    tuple(ranges) for ranges in gdn_ranges_by_rank_by_source
-                ),
-                split_by_final_state=False,
+        else:
+            tree_segment_buckets_by_depth = tuple(
+                _build_tree_bucket_plans(
+                    decision.segments_by_rank_depth[cp_rank][depth],
+                    spec.tree_parent_indices,
+                    decision.tree_has_children,
+                    local_token_ranges=local_token_ranges,
+                    sequence_length=spec.sequence_length,
+                    device=device,
+                    local_range_positions=local_range_positions,
+                    local_range_ends=local_range_ends,
+                )
+                for depth in range(depth_count)
             )
-            for depth in range(depth_count)
+        token_ranges_by_rank = (
+            tuple(tuple(ranges) for ranges in gdn_ranges_by_rank_by_source)
+            if cp_size > 1
+            else None
         )
-        if cp_size > 1
-        else tuple(() for _ in range(depth_count))
-    )
-    tree_state_exchanges_by_depth = _build_tree_state_exchanges_by_depth(
-        spec,
-        owner_by_node=decision.owner_by_node,
-        chained_nodes=decision.chained_nodes,
-        cp_rank=cp_rank,
-        cp_size=cp_size,
-        depth_count=depth_count,
-        device=device,
-    )
+        rank_ranges_and_ends = (
+            tuple(
+                (
+                    tuple((start, end) for start, end, _position in rank_ranges),
+                    tuple(end for _start, end, _position in rank_ranges),
+                )
+                for rank_ranges in token_ranges_by_rank
+            )
+            if token_ranges_by_rank is not None
+            else None
+        )
+        tree_chain_buckets_by_depth = (
+            tuple(
+                _build_tree_bucket_plans(
+                    decision.chain_segments_by_depth[depth],
+                    spec.tree_parent_indices,
+                    decision.tree_has_children,
+                    local_token_ranges=local_token_ranges,
+                    sequence_length=spec.sequence_length,
+                    device=device,
+                    token_ranges_by_rank=token_ranges_by_rank,
+                    split_by_final_state=False,
+                    local_range_positions=local_range_positions,
+                    local_range_ends=local_range_ends,
+                    rank_ranges_and_ends=rank_ranges_and_ends,
+                )
+                for depth in range(depth_count)
+            )
+            if cp_size > 1
+            else tuple(() for _ in range(depth_count))
+        )
+        tree_state_exchanges_by_depth = _build_tree_state_exchanges_by_depth(
+            spec,
+            owner_by_node=decision.owner_by_node,
+            chained_nodes=decision.chained_nodes,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            depth_count=depth_count,
+            device=device,
+        )
     if cp_size == 1:
         valid_lengths = torch.tensor(
             spec.valid_lengths, device=device, dtype=torch.long
@@ -825,6 +949,7 @@ def _move_bucket_plans(
                 if bucket.output_mask is not None
                 else None
             ),
+            snapshot_plan=move_snapshot_plan_to_device(bucket.snapshot_plan, device),
         )
         for bucket in buckets
     )
@@ -933,12 +1058,44 @@ def _can_chain_tree_segment(
     return segment.length >= cp_size and segment.length // FLA_CHUNK_SIZE >= cp_size
 
 
+def _order_roots_round_robin_by_attention_home(
+    root_indices: Sequence[int],
+    *,
+    subtree_attention_counts: Sequence[tuple[int, ...]],
+    cp_size: int,
+) -> tuple[int, ...]:
+    """Interleave independent roots across their primary attention CP rank.
+
+    When attention distributes independent trees across CP ranks (e.g. rank 0
+    owns datums 0..2, rank 1 owns 3..5, ...), flat index order places all of
+    rank 0's trees first and greedily spills them onto ranks 1..3 before those
+    ranks' own local trees are visited. Interleaving one root per attention
+    home rank keeps every rank's local trees co-located with zero cross-rank
+    layout exchange while preserving rebalancing when attention is skewed.
+    """
+    if cp_size <= 1 or len(root_indices) <= 1:
+        return tuple(root_indices)
+    buckets: list[list[int]] = [[] for _ in range(cp_size)]
+    for root_index in root_indices:
+        counts = subtree_attention_counts[root_index]
+        home_rank = max(range(cp_size), key=lambda rank: (counts[rank], -rank))
+        buckets[home_rank].append(root_index)
+    ordered: list[int] = []
+    max_bucket_len = max((len(bucket) for bucket in buckets), default=0)
+    for slot in range(max_bucket_len):
+        for rank in range(cp_size):
+            if slot < len(buckets[rank]):
+                ordered.append(buckets[rank][slot])
+    return tuple(ordered)
+
+
 def _best_segment_owner(
     segments: tuple[GdnSegmentSpec, ...],
     rank_loads: list[int],
     *,
     segment_attention_counts: dict[tuple[int, int, int], tuple[int, ...]],
     planner_config: GdnPlannerConfig,
+    target_rank_load: float = 0.0,
 ) -> int:
     segment_length = sum(segment.length for segment in segments)
     if len(segments) == 1:
@@ -956,6 +1113,7 @@ def _best_segment_owner(
         on_rank_tokens,
         rank_loads,
         planner_config=planner_config,
+        target_rank_load=target_rank_load,
     )
 
 
@@ -965,6 +1123,7 @@ def _best_search_owner(
     rank_loads: list[int],
     *,
     planner_config: GdnPlannerConfig,
+    target_rank_load: float = 0.0,
 ) -> int:
     best: tuple[float, float, int, int, int] | None = None
     for rank, tokens in enumerate(on_rank_tokens):
@@ -975,9 +1134,12 @@ def _best_search_owner(
         # more layout exchange; on the paired validation those owner-only
         # changes were noise at the median with a +14% outlier, while every
         # measured gain came from the chain decisions, which do price it.
-        rank_runtime_ms = max(
-            load / planner_config.runtime_local_recurrent_tokens_per_ms
-            for load in projected_loads
+        # Floor the projected max load by `target_rank_load` (matching HLD's
+        # pigeonhole bound) so early attention-local trees stay on their home
+        # rank up to fair share instead of spilling prematurely to remote ranks.
+        effective_max_load = max(float(target_rank_load), float(max(projected_loads)))
+        rank_runtime_ms = (
+            effective_max_load / planner_config.runtime_local_recurrent_tokens_per_ms
         )
         cross_rank_tokens = segment_length - int(tokens)
         exchange_runtime_ms = _predict_layout_exchange_runtime_ms(
@@ -1135,34 +1297,43 @@ def _build_chain_search_metadata(
         segment_attention_counts[key] for key in segment_keys
     )
     subtree_token_counts = list(segment_lengths)
-    subtree_indices_by_node: list[tuple[int, ...]] = [
-        (node_index,) for node_index in range(len(spec.tree_segments))
-    ]
     subtree_attention_counts = [
-        tuple(counts) for counts in segment_attention_counts_by_node
+        list(counts) for counts in segment_attention_counts_by_node
     ]
     for node_index in reversed(range(len(spec.tree_segments))):
         for child_index in children_by_node[node_index]:
             subtree_token_counts[node_index] += subtree_token_counts[child_index]
-            subtree_indices_by_node[node_index] = (
-                *subtree_indices_by_node[node_index],
-                *subtree_indices_by_node[child_index],
-            )
-            subtree_attention_counts[node_index] = tuple(
-                parent + child
-                for parent, child in zip(
-                    subtree_attention_counts[node_index],
-                    subtree_attention_counts[child_index],
-                    strict=True,
-                )
-            )
+            parent_counts = subtree_attention_counts[node_index]
+            child_counts = subtree_attention_counts[child_index]
+            for rank in range(len(parent_counts)):
+                parent_counts[rank] += child_counts[rank]
+    preorder_indices: list[int] = []
+    subtree_start_by_node = [0] * len(spec.tree_segments)
+    subtree_end_by_node = [0] * len(spec.tree_segments)
+    euler_stack: list[tuple[int, bool]] = [
+        (root_index, False) for root_index in reversed(root_indices)
+    ]
+    while euler_stack:
+        node_index, exiting = euler_stack.pop()
+        if exiting:
+            subtree_end_by_node[node_index] = len(preorder_indices)
+            continue
+        subtree_start_by_node[node_index] = len(preorder_indices)
+        preorder_indices.append(node_index)
+        euler_stack.append((node_index, True))
+        for child_index in reversed(children_by_node[node_index]):
+            euler_stack.append((child_index, False))
     return _GdnChainSearchMetadata(
         depth_count=max(spec.tree_depths, default=0) + 1,
         children_by_node=tuple(tuple(children) for children in children_by_node),
         root_indices=tuple(root_indices),
         subtree_token_counts=tuple(subtree_token_counts),
-        subtree_indices_by_node=tuple(subtree_indices_by_node),
-        subtree_attention_counts=tuple(subtree_attention_counts),
+        preorder_indices=tuple(preorder_indices),
+        subtree_start_by_node=tuple(subtree_start_by_node),
+        subtree_end_by_node=tuple(subtree_end_by_node),
+        subtree_attention_counts=tuple(
+            tuple(counts) for counts in subtree_attention_counts
+        ),
         segment_keys=segment_keys,
         segment_lengths=segment_lengths,
         segment_depths=segment_depths,
@@ -1213,6 +1384,7 @@ def _score_chain_segment_keys(
             on_rank_tokens,
             rank_loads,
             planner_config=planner_config,
+            target_rank_load=target_rank_load,
         )
         rank_loads[owner] += segment_length
         cross_rank_token_count += segment_length - on_rank_tokens[owner]
@@ -1232,34 +1404,38 @@ def _score_chain_segment_keys(
         for rank, token_count in enumerate(chain_rank_counts_by_key[key]):
             rank_loads[rank] += token_count
 
-    def assign_tree(node_index: int) -> None:
+    ordered_roots = _order_roots_round_robin_by_attention_home(
+        search_metadata.root_indices,
+        subtree_attention_counts=search_metadata.subtree_attention_counts,
+        cp_size=cp_size,
+    )
+    stack: list[int] = list(reversed(ordered_roots))
+    while stack:
+        node_index = stack.pop()
         segment = spec.tree_segments[node_index]
         if chain_nodes[node_index]:
             add_chain_segment(segment)
-            for child_index in search_metadata.children_by_node[node_index]:
-                assign_tree(child_index)
-            return
+            stack.extend(reversed(search_metadata.children_by_node[node_index]))
+            continue
         if (
             not subtree_has_chained_node[node_index]
             and search_metadata.subtree_token_counts[node_index]
             <= max_local_group_tokens
         ):
+            start = search_metadata.subtree_start_by_node[node_index]
+            end = search_metadata.subtree_end_by_node[node_index]
             add_local_group(
-                search_metadata.subtree_indices_by_node[node_index],
+                search_metadata.preorder_indices[start:end],
                 search_metadata.subtree_token_counts[node_index],
                 search_metadata.subtree_attention_counts[node_index],
             )
-            return
+            continue
         add_local_group(
             (node_index,),
             search_metadata.segment_lengths[node_index],
             search_metadata.segment_attention_counts[node_index],
         )
-        for child_index in search_metadata.children_by_node[node_index]:
-            assign_tree(child_index)
-
-    for root_index in search_metadata.root_indices:
-        assign_tree(root_index)
+        stack.extend(reversed(search_metadata.children_by_node[node_index]))
 
     local_runtime = _estimate_local_runtime_from_lengths(
         tuple(
@@ -1271,36 +1447,49 @@ def _score_chain_segment_keys(
         tuple(tuple(depth_counts) for depth_counts in chain_rank_counts_by_depth),
         cp_size=cp_size,
     )
-    parent_state_exchange_count = _count_parent_state_exchanges(
+    parent_state_exchanges_by_depth = _count_parent_state_exchanges_by_depth(
         spec,
         owner_by_node=tuple(owner_by_node),
         chain_nodes=tuple(chain_nodes),
+        depth_count=search_metadata.depth_count,
     )
     return _predict_gdn_plan_runtime_ms(
         local_runtime,
         chain_runtime,
         cross_rank_token_count=cross_rank_token_count,
-        parent_state_exchange_count=parent_state_exchange_count,
+        parent_state_exchange_count=sum(parent_state_exchanges_by_depth),
         planner_config=planner_config,
         rank_token_counts=tuple(rank_loads),
+        parent_state_exchanges_by_depth=parent_state_exchanges_by_depth,
     )
 
 
 def _estimate_local_runtime_from_lengths(
     local_lengths_by_rank_depth: tuple[tuple[tuple[int, ...], ...], ...],
 ) -> _GdnLocalRuntimeEstimate:
+    rank_count = len(local_lengths_by_rank_depth)
+    depth_count = max(
+        (len(lengths_by_depth) for lengths_by_depth in local_lengths_by_rank_depth),
+        default=0,
+    )
     rank_work: list[int] = []
     rank_bucket_counts: list[int] = []
     rank_segment_counts: list[int] = []
-    for lengths_by_depth in local_lengths_by_rank_depth:
+    work_by_depth = [[0] * rank_count for _ in range(depth_count)]
+    buckets_by_depth = [[0] * rank_count for _ in range(depth_count)]
+    segments_by_depth = [[0] * rank_count for _ in range(depth_count)]
+    for rank, lengths_by_depth in enumerate(local_lengths_by_rank_depth):
         work = 0
         bucket_count = 0
         segment_count = 0
-        for lengths in lengths_by_depth:
+        for depth, lengths in enumerate(lengths_by_depth):
             bucket_work, depth_bucket_count = _padded_work_from_lengths(lengths)
             work += bucket_work
             bucket_count += depth_bucket_count
             segment_count += len(lengths)
+            work_by_depth[depth][rank] = bucket_work
+            buckets_by_depth[depth][rank] = depth_bucket_count
+            segments_by_depth[depth][rank] = len(lengths)
         rank_work.append(work)
         rank_bucket_counts.append(bucket_count)
         rank_segment_counts.append(segment_count)
@@ -1308,6 +1497,9 @@ def _estimate_local_runtime_from_lengths(
         rank_work=tuple(rank_work),
         rank_bucket_counts=tuple(rank_bucket_counts),
         rank_segment_counts=tuple(rank_segment_counts),
+        rank_work_by_depth=tuple(tuple(row) for row in work_by_depth),
+        rank_bucket_counts_by_depth=tuple(tuple(row) for row in buckets_by_depth),
+        rank_segment_counts_by_depth=tuple(tuple(row) for row in segments_by_depth),
     )
 
 
@@ -1317,20 +1509,27 @@ def _estimate_chain_runtime_from_counts(
     cp_size: int,
 ) -> _GdnChainRuntimeEstimate:
     rank_work = [0] * cp_size
+    work_by_depth: list[tuple[int, ...]] = []
     bucket_count = 0
     segment_count = 0
     for rank_counts_by_segment in chain_rank_counts_by_depth:
         if not rank_counts_by_segment:
+            work_by_depth.append((0,) * cp_size)
             continue
         bucket_count += 1
         segment_count += len(rank_counts_by_segment)
+        depth_work = [0] * cp_size
         for rank in range(cp_size):
             lengths = tuple(counts[rank] for counts in rank_counts_by_segment)
-            rank_work[rank] += max(lengths, default=0) * len(lengths)
+            padded = max(lengths, default=0) * len(lengths)
+            depth_work[rank] = padded
+            rank_work[rank] += padded
+        work_by_depth.append(tuple(depth_work))
     return _GdnChainRuntimeEstimate(
         rank_work=tuple(rank_work),
         bucket_count=bucket_count,
         segment_count=segment_count,
+        rank_work_by_depth=tuple(work_by_depth),
     )
 
 
@@ -1342,6 +1541,7 @@ def _predict_gdn_plan_runtime_ms(
     parent_state_exchange_count: int,
     planner_config: GdnPlannerConfig,
     rank_token_counts: tuple[int, ...] = (),
+    parent_state_exchanges_by_depth: tuple[int, ...] = (),
 ) -> float:
     """Predict exposed fwd+bwd runtime for a GDN CP plan in milliseconds.
 
@@ -1349,42 +1549,131 @@ def _predict_gdn_plan_runtime_ms(
     the critical per-rank recurrent path separately from exposed communication
     and chain-summary work, so chain/local decisions compare predicted wall time
     rather than abstract balance or token-count penalties.
+
+    When cross-rank state exchanges or CP chain collectives separate tree
+    depths, ``_run_tree_depth_buckets`` synchronizes across CP ranks between
+    those depths, so recurrent work across synchronized epochs adds sequentially
+    rather than overlapping across ranks.
     """
 
-    rank_runtime_ms = 0.0
     rank_count = max(
         len(local_runtime.rank_work),
         len(chain_runtime.rank_work),
     )
-    for rank in range(rank_count):
-        local_work = (
-            local_runtime.rank_work[rank] if rank < len(local_runtime.rank_work) else 0
-        )
-        local_bucket_count = (
-            local_runtime.rank_bucket_counts[rank]
-            if rank < len(local_runtime.rank_bucket_counts)
-            else 0
-        )
-        local_segment_count = (
-            local_runtime.rank_segment_counts[rank]
-            if rank < len(local_runtime.rank_segment_counts)
-            else 0
-        )
-        chain_work = (
-            chain_runtime.rank_work[rank] if rank < len(chain_runtime.rank_work) else 0
-        )
-        owned_tokens = rank_token_counts[rank] if rank < len(rank_token_counts) else 0
-        rank_runtime_ms = max(
-            rank_runtime_ms,
-            _predict_local_rank_runtime_ms(
-                local_work,
-                bucket_count=local_bucket_count,
-                segment_count=local_segment_count,
-                planner_config=planner_config,
+    depth_count = max(
+        len(local_runtime.rank_work_by_depth),
+        len(chain_runtime.rank_work_by_depth),
+    )
+    has_chain_at_depth = tuple(
+        depth < len(chain_runtime.rank_work_by_depth)
+        and any(work > 0 for work in chain_runtime.rank_work_by_depth[depth])
+        for depth in range(depth_count)
+    )
+    has_depth_barrier = tuple(
+        depth > 0
+        and (
+            (
+                depth < len(parent_state_exchanges_by_depth)
+                and parent_state_exchanges_by_depth[depth] > 0
             )
-            + chain_work / planner_config.runtime_chain_recurrent_tokens_per_ms
-            + owned_tokens / planner_config.runtime_dense_tokens_per_ms,
+            or has_chain_at_depth[depth - 1]
+            or has_chain_at_depth[depth]
         )
+        for depth in range(depth_count)
+    )
+    if depth_count > 1 and any(has_depth_barrier):
+        epoch_rank_ms = [0.0] * rank_count
+        recurrent_runtime_ms = 0.0
+        for depth in range(depth_count):
+            if has_depth_barrier[depth]:
+                recurrent_runtime_ms += max(epoch_rank_ms, default=0.0)
+                epoch_rank_ms = [0.0] * rank_count
+            local_depth_work = (
+                local_runtime.rank_work_by_depth[depth]
+                if depth < len(local_runtime.rank_work_by_depth)
+                else ()
+            )
+            local_depth_buckets = (
+                local_runtime.rank_bucket_counts_by_depth[depth]
+                if depth < len(local_runtime.rank_bucket_counts_by_depth)
+                else ()
+            )
+            local_depth_segments = (
+                local_runtime.rank_segment_counts_by_depth[depth]
+                if depth < len(local_runtime.rank_segment_counts_by_depth)
+                else ()
+            )
+            chain_depth_work = (
+                chain_runtime.rank_work_by_depth[depth]
+                if depth < len(chain_runtime.rank_work_by_depth)
+                else ()
+            )
+            for rank in range(rank_count):
+                epoch_rank_ms[rank] += (
+                    _predict_local_rank_runtime_ms(
+                        local_depth_work[rank] if rank < len(local_depth_work) else 0,
+                        bucket_count=(
+                            local_depth_buckets[rank]
+                            if rank < len(local_depth_buckets)
+                            else 0
+                        ),
+                        segment_count=(
+                            local_depth_segments[rank]
+                            if rank < len(local_depth_segments)
+                            else 0
+                        ),
+                        planner_config=planner_config,
+                    )
+                    + (chain_depth_work[rank] if rank < len(chain_depth_work) else 0)
+                    / planner_config.runtime_chain_recurrent_tokens_per_ms
+                )
+        recurrent_runtime_ms += max(epoch_rank_ms, default=0.0)
+        dense_runtime_ms = max(
+            (
+                (rank_token_counts[rank] if rank < len(rank_token_counts) else 0)
+                / planner_config.runtime_dense_tokens_per_ms
+                for rank in range(rank_count)
+            ),
+            default=0.0,
+        )
+        rank_runtime_ms = recurrent_runtime_ms + dense_runtime_ms
+    else:
+        rank_runtime_ms = 0.0
+        for rank in range(rank_count):
+            local_work = (
+                local_runtime.rank_work[rank]
+                if rank < len(local_runtime.rank_work)
+                else 0
+            )
+            local_bucket_count = (
+                local_runtime.rank_bucket_counts[rank]
+                if rank < len(local_runtime.rank_bucket_counts)
+                else 0
+            )
+            local_segment_count = (
+                local_runtime.rank_segment_counts[rank]
+                if rank < len(local_runtime.rank_segment_counts)
+                else 0
+            )
+            chain_work = (
+                chain_runtime.rank_work[rank]
+                if rank < len(chain_runtime.rank_work)
+                else 0
+            )
+            owned_tokens = (
+                rank_token_counts[rank] if rank < len(rank_token_counts) else 0
+            )
+            rank_runtime_ms = max(
+                rank_runtime_ms,
+                _predict_local_rank_runtime_ms(
+                    local_work,
+                    bucket_count=local_bucket_count,
+                    segment_count=local_segment_count,
+                    planner_config=planner_config,
+                )
+                + chain_work / planner_config.runtime_chain_recurrent_tokens_per_ms
+                + owned_tokens / planner_config.runtime_dense_tokens_per_ms,
+            )
     return (
         rank_runtime_ms
         + _predict_chain_exposed_runtime_ms(
@@ -1484,13 +1773,14 @@ def _padded_work_from_lengths(lengths: tuple[int, ...]) -> tuple[int, int]:
     return max(real_lengths) * len(real_lengths), 1
 
 
-def _count_parent_state_exchanges(
+def _count_parent_state_exchanges_by_depth(
     spec: GdnPackedExecutionSpec,
     *,
     owner_by_node: tuple[int, ...],
     chain_nodes: tuple[bool, ...],
-) -> int:
-    exchange_count = 0
+    depth_count: int,
+) -> tuple[int, ...]:
+    exchanges_by_depth = [0] * max(0, int(depth_count))
     for child_index, parent_index in enumerate(spec.tree_parent_indices):
         if parent_index < 0 or chain_nodes[parent_index]:
             continue
@@ -1498,8 +1788,26 @@ def _count_parent_state_exchanges(
         if parent_owner < 0:
             continue
         if chain_nodes[child_index] or owner_by_node[child_index] != parent_owner:
-            exchange_count += 1
-    return exchange_count
+            depth = spec.tree_depths[child_index]
+            if 0 <= depth < len(exchanges_by_depth):
+                exchanges_by_depth[depth] += 1
+    return tuple(exchanges_by_depth)
+
+
+def _count_parent_state_exchanges(
+    spec: GdnPackedExecutionSpec,
+    *,
+    owner_by_node: tuple[int, ...],
+    chain_nodes: tuple[bool, ...],
+) -> int:
+    return sum(
+        _count_parent_state_exchanges_by_depth(
+            spec,
+            owner_by_node=owner_by_node,
+            chain_nodes=chain_nodes,
+            depth_count=max(spec.tree_depths, default=0) + 1,
+        )
+    )
 
 
 def _chain_beam_neighbor_groups(
@@ -1855,7 +2163,7 @@ def _segment_key(segment: GdnSegmentSpec) -> tuple[int, int, int]:
 
 
 def _append_chain_segment(
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]],
+    gdn_ranges_by_rank: list[list[tuple[int, int]]],
     rank_loads: list[int],
     segment: GdnSegmentSpec,
     spec: GdnPackedExecutionSpec,
@@ -1876,8 +2184,7 @@ def _append_chain_segment(
                 f"segment={segment.kind}:{segment.family_index} "
                 f"length={segment.length} cp_size={len(gdn_ranges_by_rank)}"
             )
-        position_start = rank_loads[rank]
-        gdn_ranges_by_rank[rank].append((shard_start, shard_end, position_start))
+        gdn_ranges_by_rank[rank].append((shard_start, shard_end))
         rank_loads[rank] += shard_length
     return cross_rank_tokens
 
@@ -1990,7 +2297,7 @@ def _attention_contiguous_chain_shards(
 
 
 def _append_local_segment(
-    gdn_ranges_by_rank: list[list[tuple[int, int, int]]],
+    gdn_ranges_by_rank: list[list[tuple[int, int]]],
     rank_loads: list[int],
     rank: int,
     segment: GdnSegmentSpec,
@@ -1999,10 +2306,7 @@ def _append_local_segment(
     segment_attention_counts: dict[tuple[int, int, int], tuple[int, ...]],
 ) -> int:
     token_start = _segment_token_start(segment, spec.sequence_length)
-    position_start = rank_loads[rank]
-    gdn_ranges_by_rank[rank].append(
-        (token_start, token_start + segment.length, position_start)
-    )
+    gdn_ranges_by_rank[rank].append((token_start, token_start + segment.length))
     rank_loads[rank] += segment.length
     return segment.length - segment_attention_counts[_segment_key(segment)][rank]
 
@@ -2021,6 +2325,12 @@ def _build_tree_bucket_plans(
     device: torch.device | str,
     token_ranges_by_rank: tuple[tuple[tuple[int, int, int], ...], ...] | None = None,
     split_by_final_state: bool = True,
+    local_range_positions: dict[tuple[int, int], int] | None = None,
+    local_range_ends: tuple[int, ...] | None = None,
+    rank_ranges_and_ends: tuple[
+        tuple[tuple[tuple[int, int], ...], tuple[int, ...]], ...
+    ]
+    | None = None,
 ) -> tuple[GdnSegmentBucketPlan, ...]:
     segment_buckets = (
         _batch_tree_segments_by_padded_work(
@@ -2041,6 +2351,9 @@ def _build_tree_bucket_plans(
                     sequence_length=sequence_length,
                     device=device,
                     token_ranges_by_rank=token_ranges_by_rank,
+                    local_range_positions=local_range_positions,
+                    local_range_ends=local_range_ends,
+                    rank_ranges_and_ends=rank_ranges_and_ends,
                 )
             ),
             bucket,
@@ -2255,10 +2568,18 @@ def _build_position_bucket_plan(
     sequence_length: int,
     device: torch.device | str,
     token_ranges_by_rank: tuple[tuple[tuple[int, int, int], ...], ...] | None = None,
+    local_range_positions: dict[tuple[int, int], int] | None = None,
+    local_range_ends: tuple[int, ...] | None = None,
+    rank_ranges_and_ends: tuple[
+        tuple[tuple[tuple[int, int], ...], tuple[int, ...]], ...
+    ]
+    | None = None,
 ) -> GdnSegmentBucketPlan:
-    range_positions = {
-        (start, end): position for start, end, position in local_token_ranges
-    }
+    range_positions = (
+        local_range_positions
+        if local_range_positions is not None
+        else {(start, end): position for start, end, position in local_token_ranges}
+    )
     starts: list[int] = []
     lengths: list[int] = []
     for segment in segments:
@@ -2287,18 +2608,23 @@ def _build_position_bucket_plan(
                 segments,
                 token_ranges_by_rank,
                 sequence_length=sequence_length,
+                rank_ranges_and_ends=rank_ranges_and_ends,
             ),
             device=device,
         )
 
     local_positions_by_segment: list[torch.Tensor] = []
-    local_range_ends = tuple(token_end for _, token_end, _ in local_token_ranges)
+    resolved_range_ends = (
+        local_range_ends
+        if local_range_ends is not None
+        else tuple(token_end for _, token_end, _ in local_token_ranges)
+    )
     for segment in segments:
         positions = _local_positions_for_segment(
             segment,
             sequence_length=sequence_length,
             local_token_ranges=local_token_ranges,
-            local_range_ends=local_range_ends,
+            local_range_ends=resolved_range_ends,
         )
         if not int(positions.numel()):
             raise ValueError(
@@ -2324,6 +2650,7 @@ def _build_position_bucket_plan(
             segments,
             token_ranges_by_rank,
             sequence_length=sequence_length,
+            rank_ranges_and_ends=rank_ranges_and_ends,
         ),
         device=device,
     )
@@ -2334,23 +2661,37 @@ def _bucket_lengths_by_rank_cpu(
     token_ranges_by_rank: tuple[tuple[tuple[int, int, int], ...], ...] | None,
     *,
     sequence_length: int,
+    rank_ranges_and_ends: tuple[
+        tuple[tuple[tuple[int, int], ...], tuple[int, ...]], ...
+    ]
+    | None = None,
 ) -> torch.Tensor | None:
     if token_ranges_by_rank is None:
         return None
-    lengths_by_rank = []
-    for rank_ranges_with_positions in token_ranges_by_rank:
-        rank_ranges = tuple(
-            (start, end) for start, end, _position in rank_ranges_with_positions
+    resolved_ranks = (
+        rank_ranges_and_ends
+        if rank_ranges_and_ends is not None
+        else tuple(
+            (
+                ordered := tuple(
+                    sorted(
+                        (start, end)
+                        for start, end, _position in rank_ranges_with_positions
+                    )
+                ),
+                tuple(end for _start, end in ordered),
+            )
+            for rank_ranges_with_positions in token_ranges_by_rank
         )
+    )
+    lengths_by_rank = []
+    for rank_ranges, rank_ends in resolved_ranks:
         rank_lengths = []
         for segment in segments:
             start = _segment_token_start(segment, sequence_length)
             end = start + segment.length
             rank_lengths.append(
-                sum(
-                    max(0, min(end, range_end) - max(start, range_start))
-                    for range_start, range_end in rank_ranges
-                )
+                _range_overlap_count(start, end, rank_ranges, rank_ends)
             )
         lengths_by_rank.append(rank_lengths)
     return torch.tensor(lengths_by_rank, dtype=torch.long)

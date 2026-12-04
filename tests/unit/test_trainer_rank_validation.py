@@ -564,8 +564,17 @@ def test_hybridep_validates_topology_for_empty_forward(
 ) -> None:
     runtime = _runtime()
     runtime.provider.expert_model_parallel_size = 4
+    # Isolate the empty-forward DP gate on an assumed contained EP4/CP4 cohort.
+    # Constructor membership checks have separate tests with real Gloo groups.
+    monkeypatch.setattr(
+        TrainerRank,
+        "_topology",
+        lambda self: SimpleNamespace(dp=dp, tp=1, cp=4, pp=1),
+    )
+    monkeypatch.setattr(
+        TrainerRank, "_expert_admission_scope_error", lambda self, cohort: None
+    )
     trainer = TrainerRank(runtime)
-    monkeypatch.setattr(trainer, "_topology", lambda: SimpleNamespace(dp=dp, cp=4))
 
     if dp > 1:
         with pytest.raises(NotImplementedError, match="DP=1"):
@@ -602,6 +611,40 @@ def test_no_grad_groups_keep_the_fallback_score_and_their_own_cache_key() -> Non
         rows, grad_enabled=False
     )
     assert trainer._layout_cache_key(rows, grad_enabled=False) == (
+        trainer._layout_cache_key(rows, grad_enabled=False)
+    )
+
+
+def test_calibrated_no_grad_groups_use_forward_only_table_and_distinct_cache_key() -> (
+    None
+):
+    """When a runtime has a certified forward-only table, no_grad groups use it
+    instead of falling back to version 1 and keep a distinct layout cache key."""
+
+    from art.trainer_rank._planner_cost import (
+        COEFFICIENT_VERSION,
+        GDN_MOE_H2048_FORWARD_ONLY_TABLE,
+        GDN_MOE_H2048_TABLE,
+    )
+
+    trainer = TrainerRank(_runtime())
+    trainer._coefficient_version = COEFFICIENT_VERSION
+    trainer._coefficient_table = GDN_MOE_H2048_TABLE.table_id
+    trainer._planner_coefficients = GDN_MOE_H2048_TABLE.coefficients_milli_us
+    trainer._forward_only_coefficient_version = COEFFICIENT_VERSION
+    trainer._forward_only_coefficient_table = GDN_MOE_H2048_FORWARD_ONLY_TABLE.table_id
+    trainer._forward_only_planner_coefficients = (
+        GDN_MOE_H2048_FORWARD_ONLY_TABLE.coefficients_milli_us
+    )
+
+    training = trainer._planner_topology_facts(grad_enabled=True)
+    inference = trainer._planner_topology_facts(grad_enabled=False)
+    assert training.coefficient_version == COEFFICIENT_VERSION
+    assert inference.coefficient_version == COEFFICIENT_VERSION
+    assert training.coefficient_table == GDN_MOE_H2048_TABLE.table_id
+    assert inference.coefficient_table == GDN_MOE_H2048_FORWARD_ONLY_TABLE.table_id
+    rows = (torch.arange(9), torch.arange(5))
+    assert trainer._layout_cache_key(rows, grad_enabled=True) != (
         trainer._layout_cache_key(rows, grad_enabled=False)
     )
 
@@ -3808,10 +3851,11 @@ def test_forward_micro_batches_rejects_mismatched_replicated_counts(
 
     monkeypatch.setattr(trainer_rank.dist, "is_available", lambda: True)
     monkeypatch.setattr(trainer_rank.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(trainer_rank.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(trainer_rank.dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(trainer_rank.dist, "all_reduce", lambda *_args, **_kwargs: None)
 
-    def gather(output, value):
+    def gather(output, value, *, group=None):
+        assert group is None
         output[:] = [value, (value[0] + 1, value[1])]
 
     monkeypatch.setattr(trainer_rank.dist, "all_gather_object", gather)

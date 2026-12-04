@@ -24,6 +24,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
@@ -453,16 +454,32 @@ _gather_lora_sequence_parallel_region = _compile_disabled_collective(
 )
 
 
-def _column_parallel_lora_input(x: torch.Tensor, linear: Any) -> torch.Tensor:
+_copy_lora_tensor_model_parallel_region = _compile_disabled_collective(
+    copy_to_tensor_model_parallel_region
+)
+
+
+def _column_parallel_lora_input(
+    x: torch.Tensor, linear: Any, *, returned_norm: bool = False
+) -> torch.Tensor:
+    """Reduce adapter cotangents separately from TE's base linear cotangent."""
     if _linear_disables_tensor_parallel_comm(linear):
         return x
-    if (
-        bool(getattr(linear, "sequence_parallel", False))
-        and int(getattr(linear, "tp_size", 1)) > 1
-    ):
+    tp_size = int(getattr(linear, "tp_size", 1))
+    if tp_size <= 1:
+        return x
+    group = getattr(linear, "tp_group", None)
+    if group is None or group.size() != tp_size:
+        raise RuntimeError(
+            "Returned-norm LoRA requires the linear's initialized TP group"
+        )
+    if bool(getattr(linear, "sequence_parallel", False)):
         # Torch 2.11 compiled autograd drops the gather's input-gradient edge.
-        return _gather_lora_sequence_parallel_region(x)
-    return x
+        return _gather_lora_sequence_parallel_region(
+            x, group=group, tensor_parallel_output_grad=True
+        )
+    # TE reduces only the base cotangent before adding the adapter branch.
+    return _copy_lora_tensor_model_parallel_region(x, group=group)
 
 
 def _set_lora_parallel_metadata(
@@ -560,6 +577,50 @@ def _copy_lora_param_metadata(
     setattr(target, "_art_dynamic_lora_slot", True)
 
 
+def _same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when ``a`` and ``b`` alias the exact same strided tensor view."""
+    if a is b:
+        return True
+    if (
+        type(a) not in (torch.Tensor, torch.nn.Parameter)
+        or type(b) not in (torch.Tensor, torch.nn.Parameter)
+        or a.layout != torch.strided
+        or b.layout != torch.strided
+        or a.is_meta
+        or b.is_meta
+        or a.shape != b.shape
+        or a.dtype != b.dtype
+        or a.device != b.device
+        or a.stride() != b.stride()
+        or a.is_conj() != b.is_conj()
+        or a.is_neg() != b.is_neg()
+    ):
+        return False
+    return a.numel() == 0 or a.data_ptr() == b.data_ptr()
+
+
+def _all_shared_weights_equal(
+    first: torch.Tensor, others: Sequence[torch.Tensor]
+) -> bool:
+    distinct = [weight for weight in others if not _same_tensor_view(first, weight)]
+    if not distinct:
+        return True
+    if (
+        len(distinct) > 1
+        and first.device.type != "cpu"
+        and not first.is_meta
+        and all(
+            weight.shape == first.shape
+            and weight.dtype == first.dtype
+            and weight.device == first.device
+            for weight in distinct
+        )
+    ):
+        # One batched comparison avoids N synchronous device->host stalls.
+        return bool(torch.stack(distinct).eq(first).all().item())
+    return all(torch.equal(first, weight) for weight in distinct)
+
+
 class LoRASlot(torch.nn.Module):
     def __init__(
         self,
@@ -571,12 +632,16 @@ class LoRASlot(torch.nn.Module):
         a_template: torch.nn.Parameter,
         b_template: torch.nn.Parameter,
         requires_grad: bool,
+        clone_a: bool = True,
+        clone_b: bool = True,
     ) -> None:
         super().__init__()
         self.ref = ref
         self.alpha = float(alpha)
-        self.A_T = torch.nn.Parameter(a_t.detach().clone(), requires_grad=requires_grad)
-        self.B_T = torch.nn.Parameter(b_t.detach().clone(), requires_grad=requires_grad)
+        a_data = a_t.detach().clone() if clone_a else a_t.detach()
+        b_data = b_t.detach().clone() if clone_b else b_t.detach()
+        self.A_T = torch.nn.Parameter(a_data, requires_grad=requires_grad)
+        self.B_T = torch.nn.Parameter(b_data, requires_grad=requires_grad)
         _copy_lora_param_metadata(a_template, self.A_T)
         _copy_lora_param_metadata(b_template, self.B_T)
 
@@ -612,6 +677,7 @@ class LoRA(torch.nn.Module):
                 "num_local_experts must be positive and requires an '{expert}' "
                 "adapter_model_prefix when greater than one"
             )
+        # These setters also cache the booleans forward reads (see below).
         self.adapter_model_prefix = adapter_model_prefix
         self.lora_layout = lora_layout or LoraLayout()
         self.expert_layout = self.lora_layout.expert if is_expert else "per_expert"
@@ -669,13 +735,44 @@ class LoRA(torch.nn.Module):
         self._expert_layout: tuple[int | None, ...] = ()
         self.reset_lora_parameters()
 
+    # Forward reads only cached booleans. Reading the export prefix there would
+    # make Dynamo guard on its full value and compile a graph for every layer.
+    # The setters keep each cache in step with later reassignment.
+    @property
+    def adapter_model_prefix(self) -> str:
+        return self._adapter_model_prefix
+
+    @adapter_model_prefix.setter
+    def adapter_model_prefix(self, value: str) -> None:
+        self._adapter_model_prefix = value
+        self._is_expert = "{expert}" in value
+
+    @property
+    def lora_layout(self) -> LoraLayout:
+        return self._lora_layout
+
+    @lora_layout.setter
+    def lora_layout(self, value: LoraLayout) -> None:
+        self._lora_layout = value
+        self._shared_outer_kernel = bool(value.shared_outer_kernel)
+
+    @property
+    def shared_factor(self) -> str | None:
+        return self._shared_factor
+
+    @shared_factor.setter
+    def shared_factor(self, value: str | None) -> None:
+        self._shared_factor = value
+        self._shared_a = value == "A"
+        self._shared_b = value == "B"
+
     @property
     def num_local_experts(self) -> int:
-        return self._num_local_experts if self.is_expert else 1
+        return self._num_local_experts if self._is_expert else 1
 
     @property
     def is_expert(self) -> bool:
-        return "{expert}" in self.adapter_model_prefix
+        return self._is_expert
 
     @property
     def expert_ids(self) -> tuple[int | None, ...]:
@@ -750,14 +847,58 @@ class LoRA(torch.nn.Module):
         self._broadcast_if_replicated(self.A_T)
         self._broadcast_if_replicated(self.B_T)
 
-    def _expected_weight_keys(self, suffix: str) -> list[str]:
-        if self.is_expert:
-            return [
-                f"{self.adapter_model_prefix.format(expert=expert)}.{suffix}.weight"
-                for expert in self.expert_ids
+    def _expected_weight_keys_tuple(self, suffix: str) -> tuple[str, ...]:
+        prefix = self._adapter_model_prefix
+        expert_ids = (
+            (
+                self._expert_ids
+                if isinstance(self._expert_ids, tuple)
+                else tuple(self._expert_ids)
+            )
+            if self._is_expert
+            else ()
+        )
+        cache = getattr(self, "_expected_weight_keys_cache", None)
+        if cache is None or cache[0] != prefix or cache[1] != expert_ids:
+            cache = (prefix, expert_ids, {})
+            self._expected_weight_keys_cache = cache
+        cached = cache[2].get(suffix)
+        if cached is not None:
+            return cached
+        if self._is_expert:
+            keys = tuple(
+                f"{prefix.format(expert=expert)}.{suffix}.weight"
+                for expert in expert_ids
                 if expert is not None
-            ]
-        return [f"{self.adapter_model_prefix}.{suffix}.weight"]
+            )
+        else:
+            keys = (f"{prefix}.{suffix}.weight",)
+        cache[2][suffix] = keys
+        return keys
+
+    def _expected_weight_keys(self, suffix: str) -> list[str]:
+        return list(self._expected_weight_keys_tuple(suffix))
+
+    def _is_fresh_slot_tensor(
+        self,
+        assembled: torch.Tensor,
+        localized: torch.Tensor,
+        *,
+        into: torch.nn.Parameter,
+        suffix: str,
+    ) -> bool:
+        if localized.numel() == 0 or localized.is_meta:
+            return False
+        if (
+            self.is_expert
+            and self.shared_factor != suffix.removeprefix("lora_")
+            and not getattr(into, "lora_tp_sharded", False)
+        ):
+            return True
+        return (
+            localized.untyped_storage().data_ptr()
+            != assembled.untyped_storage().data_ptr()
+        )
 
     def load_lora_slot(
         self,
@@ -772,8 +913,15 @@ class LoRA(torch.nn.Module):
         weights = self._adapter_weights(adapter_model, require=False)
         if weights is None:
             return False
-        a_t = self._localized_weight(weights[0], into=self.A_T)
-        b_t = self._localized_weight(weights[1], into=self.B_T)
+        a_weight, b_weight = weights
+        a_t = self._localized_weight(a_weight, into=self.A_T)
+        b_t = self._localized_weight(b_weight, into=self.B_T)
+        a_fresh = self._is_fresh_slot_tensor(
+            a_weight, a_t, into=self.A_T, suffix="lora_A"
+        )
+        b_fresh = self._is_fresh_slot_tensor(
+            b_weight, b_t, into=self.B_T, suffix="lora_B"
+        )
         slot_key = self._slot_keys.get(ref)
         if slot_key is None:
             slot_key = self._next_slot_key()
@@ -791,6 +939,8 @@ class LoRA(torch.nn.Module):
             a_template=self.A_T,
             b_template=self.B_T,
             requires_grad=requires_grad,
+            clone_a=not a_fresh,
+            clone_b=not b_fresh,
         )
         return True
 
@@ -860,15 +1010,15 @@ class LoRA(torch.nn.Module):
         *,
         require: bool,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        all_keys = [
-            key
-            for suffix in ("lora_A", "lora_B")
-            for key in self._expected_weight_keys(suffix)
-        ]
-        if not all_keys:
+        keys_a = self._expected_weight_keys_tuple("lora_A")
+        keys_b = self._expected_weight_keys_tuple("lora_B")
+        if not keys_a and not keys_b:
             return torch.zeros_like(self.A_T), torch.zeros_like(self.B_T)
-        missing = [key for key in all_keys if key not in adapter_model]
-        if len(missing) == len(all_keys) and not require:
+        missing = [
+            key for keys in (keys_a, keys_b) for key in keys if key not in adapter_model
+        ]
+        total_keys = len(keys_a) + len(keys_b)
+        if len(missing) == total_keys and not require:
             return None
         if missing:
             state = "Missing" if require else "Incomplete"
@@ -887,17 +1037,21 @@ class LoRA(torch.nn.Module):
         *,
         suffix: str,
     ) -> torch.Tensor:
-        keys = self._expected_weight_keys(suffix)
+        keys = self._expected_weight_keys_tuple(suffix)
         if self.is_expert:
-            loaded = [adapter_model[key].T for key in keys]
-            first = loaded[0]
+            raw = [adapter_model[key] for key in keys]
+            raw_first = raw[0]
             if self.shared_factor == suffix.removeprefix("lora_"):
-                if any(not torch.equal(first, weight) for weight in loaded[1:]):
+                if not _all_shared_weights_equal(raw_first, raw[1:]):
                     raise ValueError(
                         f"{self.adapter_model_prefix}: cannot load independent {suffix} "
                         "weights into a shared-outer factor"
                     )
-                return first.unsqueeze(0)
+                return raw_first.T.unsqueeze(0)
+            loaded = [weight.T for weight in raw]
+            if len(loaded) == len(self.expert_ids):
+                return torch.stack(loaded)
+            first = loaded[0]
             real_weights = iter(loaded)
             return torch.stack(
                 [
@@ -1076,10 +1230,17 @@ class LoRA(torch.nn.Module):
         active = self._active_lora_storage()
         return None if active is None else self._expert_views(*active)
 
+    @torch.compiler.disable
     def _active_lora_storage(
         self,
     ) -> tuple[torch.Tensor, torch.Tensor, float] | None:
-        """Return stored factors without an expanded-view autograd chain."""
+        """Return stored factors without an expanded-view autograd chain.
+
+        Disabled for TorchDynamo tracing so reading ``_CURRENT_LORA_SLOT`` inside
+        compiled ``TransformerLayer`` frames never guards on ``ref.name`` or
+        triggers per-slot-name recompiles, while keeping the surrounding LoRA
+        matmuls compiled.
+        """
         ref = _CURRENT_LORA_SLOT.get()
         if ref is None:
             return self.A_T, self.B_T, self.scale
@@ -1097,9 +1258,9 @@ class LoRA(torch.nn.Module):
         # QuACK. The compact caller bypasses the views entirely: slicing an
         # expanded view back to one expert still allocates an E-sized gradient
         # in SliceBackward before ExpandBackward sums it.
-        if self.shared_factor == "A":
+        if self._shared_a:
             a_t = a_t.expand(self.num_local_experts, -1, -1)
-        elif self.shared_factor == "B":
+        elif self._shared_b:
             b_t = b_t.expand(self.num_local_experts, -1, -1)
         return a_t, b_t, scale
 
@@ -1137,7 +1298,7 @@ class LoRA(torch.nn.Module):
                     factors,
                     expert_plan,
                     out_features=self.out_features,
-                    shared_outer_kernel=self.lora_layout.shared_outer_kernel,
+                    shared_outer_kernel=self._shared_outer_kernel,
                 )
         if segments is not None:
             if self.is_expert or tokens_per_expert is not None:
@@ -1149,8 +1310,8 @@ class LoRA(torch.nn.Module):
             )
         compact_experts = (
             tokens_per_expert is not None
-            and self.shared_factor is not None
-            and self.lora_layout.shared_outer_kernel
+            and (self._shared_a or self._shared_b)
+            and self._shared_outer_kernel
         )
         active = (
             self._active_lora_storage()
@@ -1174,7 +1335,7 @@ class LoRA(torch.nn.Module):
                     b_t,
                     bsz,
                     scale=scale,
-                    shared_factor=self.shared_factor,
+                    shared_factor="A" if self._shared_a else "B",
                 )
             if x.shape[0] == 0:
                 return x.new_zeros((*x.shape[:-1], self.out_features))
@@ -1511,13 +1672,14 @@ def _parallel_lora(
         grad_sync_domain=grad_sync_domain,
         grad_sync_op=GRAD_SYNC_OP_SUM if row_layout else GRAD_SYNC_OP_NONE,
     )
+    weight_dtype = getattr(linear, "compute_dtype", None) or weight.dtype
     return lora_cls(
         adapter_model_prefix=adapter_model_prefix,
         in_features=getattr(linear, "in_features", None) or linear.input_size,
         out_features=out_features,
         rank=rank,
         alpha=alpha,
-        dtype=weight.dtype,
+        dtype=weight_dtype,
         device=weight.device,
         num_local_experts=num_local_experts,
         **({"lora_layout": lora_layout} if lora_layout is not None else {}),
@@ -1635,7 +1797,7 @@ class SelfAttentionLinearQKVLoRA(torch.nn.Module):
         super().__init__()
         self.provider = provider
         linear_qkv.return_layernorm_output = True
-        linear_qkv.return_layernorm_output_gathered = True
+        linear_qkv.return_layernorm_output_gathered = False
         self.linear_qkv = linear_qkv
         assert self.provider.kv_channels is not None
         assert self.provider.num_query_groups is not None
@@ -1804,6 +1966,9 @@ class SelfAttentionLinearQKVLoRA(torch.nn.Module):
         assert isinstance(linear_output, torch.Tensor)
         assert isinstance(layernorm_output, torch.Tensor)
         assert isinstance(bias, (torch.Tensor, type(None)))
+        layernorm_output = _column_parallel_lora_input(
+            layernorm_output, self.linear_qkv, returned_norm=True
+        )
 
         query_and_gate = self._qkv_lora_output(
             self.q_proj_lora,
@@ -1867,7 +2032,7 @@ class GatedDeltaNetInProjLoRA(torch.nn.Module):
     ) -> None:
         super().__init__()
         in_proj.return_layernorm_output = True
-        in_proj.return_layernorm_output_gathered = True
+        in_proj.return_layernorm_output_gathered = False
         self.in_proj = in_proj
         self.num_value_heads_per_partition = (
             gated_delta_net.num_value_heads // ps.get_tensor_model_parallel_world_size()
@@ -1936,6 +2101,9 @@ class GatedDeltaNetInProjLoRA(torch.nn.Module):
         assert isinstance(linear_output, torch.Tensor)
         assert isinstance(layernorm_output, torch.Tensor)
         assert isinstance(bias, (torch.Tensor, type(None)))
+        layernorm_output = _column_parallel_lora_input(
+            layernorm_output, self.in_proj, returned_norm=True
+        )
 
         qkv = (
             torch.cat(
@@ -1995,7 +2163,7 @@ class ComponentwiseColumnParallelLinearLoRA(torch.nn.Module):
             )
         if isinstance(in_proj, TELayerNormColumnParallelLinear):
             in_proj.return_layernorm_output = True
-            in_proj.return_layernorm_output_gathered = True
+            in_proj.return_layernorm_output_gathered = False
         self.in_proj = in_proj
         self.lora = _parallel_lora(
             adapter_model_prefix=adapter_model_prefix,
@@ -2015,6 +2183,9 @@ class ComponentwiseColumnParallelLinearLoRA(torch.nn.Module):
         base_output, bias = self.in_proj(x)
         if isinstance(base_output, tuple):
             base, lora_input = base_output
+            lora_input = _column_parallel_lora_input(
+                lora_input, self.in_proj, returned_norm=True
+            )
         else:
             base = base_output
             lora_input = _column_parallel_lora_input(x, self.in_proj)
@@ -2181,7 +2352,7 @@ class SharedExpertsLinearFC1LoRA(torch.nn.Module):
         super().__init__()
         if isinstance(linear_fc1, TELayerNormColumnParallelLinear):
             linear_fc1.return_layernorm_output = True
-            linear_fc1.return_layernorm_output_gathered = True
+            linear_fc1.return_layernorm_output_gathered = False
         self.linear_fc1 = linear_fc1
         self.out_features = int(cast(torch.Tensor, linear_fc1.weight).shape[0])
         self.non_gated = bool(non_gated)
@@ -2209,23 +2380,31 @@ class SharedExpertsLinearFC1LoRA(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         if int(x.numel()) == 0:
-            zero = x.sum() * 0.0
             weight = getattr(self.linear_fc1, "weight", None)
+            out_dtype = weight.dtype if isinstance(weight, torch.Tensor) else x.dtype
+            zero = x.sum().to(dtype=out_dtype) * 0.0
             if isinstance(weight, torch.Tensor):
-                zero = zero + weight.to(dtype=x.dtype).sum() * 0.0
+                zero = zero + weight.to(dtype=out_dtype).sum() * 0.0
+            ln_weight = getattr(self.linear_fc1, "layer_norm_weight", None)
+            if isinstance(ln_weight, torch.Tensor):
+                zero = zero + ln_weight.to(dtype=out_dtype).sum() * 0.0
             loras = (
                 (self.up_lora,) if self.non_gated else (self.gate_lora, self.up_lora)
             )
+            lora_x = x.to(dtype=out_dtype)
             for lora in loras:
                 if _CURRENT_LORA_SEGMENTS.get() is not None:
-                    zero = zero + lora(x).sum() * 0.0
+                    zero = zero + lora(lora_x).to(dtype=out_dtype).sum() * 0.0
                 else:
-                    zero = zero + lora.A_T.to(dtype=x.dtype).sum() * 0.0
-                    zero = zero + lora.B_T.to(dtype=x.dtype).sum() * 0.0
+                    zero = zero + lora.A_T.to(dtype=out_dtype).sum() * 0.0
+                    zero = zero + lora.B_T.to(dtype=out_dtype).sum() * 0.0
             return zero.expand(*x.shape[:-1], self.out_features).clone(), None
         base_output, bias_out = self.linear_fc1(x)
         if isinstance(base_output, tuple):
             base_out, lora_input = base_output
+            lora_input = _column_parallel_lora_input(
+                lora_input, self.linear_fc1, returned_norm=True
+            )
         else:
             base_out = base_output
             lora_input = _column_parallel_lora_input(x, self.linear_fc1)
@@ -2613,11 +2792,10 @@ def apply_lora_adapters(
     target_modules = _configured_lora_target_modules(provider, spec)
     rank = _configured_lora_rank(provider, handler)
     layout = lora_layout or LoraLayout()
-    if layout != LoraLayout() and not handler.key.startswith("qwen3_5_"):
+    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key == "glm53"
+    if layout != LoraLayout() and not supports_lora_layout:
         raise ValueError(f"LoRA layout {layout} is unsupported by {handler.key}")
-    layout_kwargs = (
-        {"lora_layout": layout} if handler.key.startswith("qwen3_5_") else {}
-    )
+    layout_kwargs = {"lora_layout": layout} if supports_lora_layout else {}
     handler.apply_lora_adapters(
         model,
         provider,

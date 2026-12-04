@@ -25,10 +25,12 @@ _FULL_LAYERS = {
     "Qwen/Qwen3.5-4B": 32,
     "Qwen/Qwen3-4B": 36,
     "Qwen/Qwen3.5-35B-A3B": 40,
+    "Qwen/Qwen3.6-35B-A3B": 40,
     "Qwen/Qwen3-8B": 36,
     "Qwen/Qwen3-1.7B": 28,
     "Qwen/Qwen3-14B": 40,
     "Qwen/Qwen3.5-27B": 64,
+    "Qwen/Qwen3.8-27B": 64,
     "Qwen/Qwen3-30B-A3B": 48,
 }
 _ELLAVOX_GROUPS = range(8)

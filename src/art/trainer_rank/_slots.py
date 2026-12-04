@@ -15,7 +15,16 @@ also lets the circular import resolve lazily.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from collections.abc import (
+    Set as AbstractSet,
+)
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import deepcopy
@@ -602,8 +611,14 @@ def _load_checkpoint_slot(
 ) -> int:
     if self._slot_stack:
         raise RuntimeError("Cannot load a checkpoint while one is pushed")
-    adapter_model = self._prepare_adapter_model(
-        name, adapter_model, canonicalized=_prepared
+    prepared_model: dict[str, torch.Tensor] = (
+        (
+            cast("dict[str, torch.Tensor]", adapter_model)
+            if isinstance(adapter_model, dict)
+            else dict(adapter_model)
+        )
+        if _prepared
+        else self._prepare_adapter_model(name, adapter_model)
     )
     from art.megatron.lora import load_lora_slot_into_model
 
@@ -613,7 +628,7 @@ def _load_checkpoint_slot(
     return load_lora_slot_into_model(
         self.runtime.model,
         ref,
-        adapter_model,
+        prepared_model,
         alpha=alpha,
         requires_grad=True,
     )
@@ -628,22 +643,20 @@ def _iter_slot_parameters(
 
 
 def _validate_checkpoint_consistency(
-    self: TrainerRank, name: str, loaded_sites: int, expected_keys: set[str]
+    self: TrainerRank,
+    name: str,
+    loaded_sites: int,
+    expected_keys: AbstractSet[str],
 ) -> tuple[torch.nn.Parameter, ...]:
     params = tuple(self._iter_slot_parameters(self._slot_ref(name)))
-    local_keys = {
-        key for group in self._local_parameter_key_groups(name) for key in group
-    }
-    gathered = (
-        [local_keys]
-        if not (_impl.dist.is_available() and _impl.dist.is_initialized())
-        else [None] * _impl.dist.get_world_size()
+    local_keys: set[str] = set()
+    for key_group in self._local_parameter_key_groups(name):
+        local_keys.update(key_group)
+    distributed = _impl.dist.is_available() and _impl.dist.is_initialized()
+    covered = self._gather_distributed_key_union(
+        local_keys,
+        group=self._checkpoint_group() if distributed else None,
     )
-    if _impl.dist.is_available() and _impl.dist.is_initialized():
-        _impl.dist.all_gather_object(
-            gathered, local_keys, group=self._checkpoint_group()
-        )
-    covered = set().union(*(keys for keys in gathered if keys is not None))
     if loaded_sites < 1 or covered != expected_keys:
         raise _impl.TrainerRankSlotStateError(
             f"Checkpoint {name!r} has inconsistent distributed coverage"

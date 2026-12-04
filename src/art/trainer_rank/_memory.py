@@ -13,16 +13,17 @@ also lets the circular import resolve lazily.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import wraps
 import hashlib
 import math
 from types import MethodType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from art.trainer_rank import _impl
+from art.trainer_rank import _impl, _memory_model
 
 if TYPE_CHECKING:
     import torch
@@ -32,10 +33,660 @@ if TYPE_CHECKING:
     from art.trainer_rank._impl import AdapterSelection, AnyForwardInput, TrainerRank
 
 
+@dataclass
+class _PlanningInventory:
+    rank: TrainerRank
+    slot_shapes: dict[LoRASlotRef | None, tuple[tuple[int, ...], ...]] = field(
+        default_factory=dict
+    )
+    pending_gradients: dict[tuple[LoRASlotRef, ...], tuple[int, ...]] = field(
+        default_factory=dict
+    )
+
+
+_PLANNING_INVENTORY: ContextVar[_PlanningInventory | None] = ContextVar(
+    "trainer_rank_planning_inventory", default=None
+)
+_InventoryFunction = TypeVar("_InventoryFunction", bound=Callable[..., Any])
+
+
+def _with_planning_inventory(function: _InventoryFunction) -> _InventoryFunction:
+    """Share model walks across one pure width search, never across execution.
+
+    Candidate widths change token geometry, not slot shapes or which gradients
+    already exist. A recovery retry gets a fresh inventory, as does the next
+    wave after caller backward. Context-local ownership keeps nested ranks and
+    the speculative layout-planning thread independent.
+    """
+
+    @wraps(function)
+    def wrapped(self: TrainerRank, *args: Any, **kwargs: Any) -> Any:
+        token = _PLANNING_INVENTORY.set(_PlanningInventory(self))
+        try:
+            return function(self, *args, **kwargs)
+        finally:
+            _PLANNING_INVENTORY.reset(token)
+
+    return cast(_InventoryFunction, wrapped)
+
+
 @dataclass(frozen=True)
 class _ScopedMemorySignature(_impl._MemorySignature):
     checkpoint_partition: tuple[int, tuple[int, int, int]] | None = None
     bounded_forward_peak: bool = False
+    bounded_caller_peak: bool = False
+
+
+_CPWorkload = tuple[str, tuple[tuple[int, ...], ...]]
+_CPCallerPeak = tuple[int, int, str, tuple[tuple[int, ...], ...]]
+
+_FIXED_SLOPE_PROFILES: ContextVar[bool] = ContextVar(
+    "art_fixed_slope_profiles", default=False
+)
+
+
+@contextmanager
+def fixed_slope_memory_profiles(enabled: bool = True) -> Iterator[None]:
+    """Collect fresh v2 profiles; existing v2 profiles retain their model outside this scope."""
+    token = _FIXED_SLOPE_PROFILES.set(enabled)
+    try:
+        yield
+    finally:
+        _FIXED_SLOPE_PROFILES.reset(token)
+
+
+def _fixed_slope_enabled(profile: _impl._MemoryProfile | None) -> bool:
+    return _FIXED_SLOPE_PROFILES.get() or (
+        profile is not None
+        and profile.peak_model_version == _memory_model._MEMORY_PROFILE_VERSION
+    )
+
+
+def _unanchored(profile: _impl._MemoryProfile | None) -> bool:
+    if isinstance(profile, _CallerMemoryProfile):
+        points = _rate_points(
+            profile, profile.rate_floor_tokens or _memory_model._MEMORY_SLOPE_MIN_TOKENS
+        )
+    else:
+        points = (
+            profile.rate_observations
+            if profile is not None and profile.profile_format_version >= 3
+            else profile.compute_observations
+            if profile is not None
+            else ()
+        )
+    return (
+        profile is None
+        or not points
+        or points[-1][0] < _memory_model._MEMORY_SLOPE_MIN_TOKENS
+    )
+
+
+_MEMORY_DEFERRED_BYTES = 1 << 62
+
+
+def _rate_floor_tokens(signature: _impl._MemorySignature) -> int:
+    # Global pre-shard rows: 64 rows per CP rank, capped so every 8K anchor
+    # qualifies. Neither a local shard nor its ownership vector sets this floor.
+    return min(
+        64 * max(1, signature.topology[2]), _memory_model._MEMORY_SLOPE_MIN_TOKENS
+    )
+
+
+def _rate_points(profile: _impl._MemoryProfile, floor: int):
+    if profile.peak_model_version != 2:
+        return ()
+    if profile.profile_format_version >= 3:
+        points = tuple(
+            point for point in profile.rate_observations or () if point[0] >= floor
+        )
+    else:
+        # Earlier v2 hulls may have discarded a qualifying intermediate rate in
+        # favor of a tiny peak. Only definitely anchored observations seed the
+        # new rate channel; never reuse their max-merged scalar rate.
+        points = tuple(
+            point for point in profile.compute_observations if point[0] >= 8192
+        )
+    if isinstance(profile, _CallerMemoryProfile):
+        # Restored forward-only extents cannot qualify a backward rate. The
+        # longest completed extent survives coverage-curve compaction.
+        extent = max((n for n, _ in profile.caller_compute_peaks), default=0)
+        points = tuple(point for point in points if point[0] <= extent)
+    return points
+
+
+def _absolute_floor(profile: _impl._MemoryProfile, floor: int) -> int:
+    caller_floor = 0
+    if isinstance(profile, _CallerMemoryProfile):
+        extent = max((n for n, _ in profile.caller_compute_peaks), default=0)
+        points = (
+            profile.rate_observations or ()
+            if profile.profile_format_version >= 3
+            else profile.compute_observations
+        )
+        # Old caches may contain forward-only rate evidence. Retain its peak
+        # as an absolute bound when removing the unqualified token rate.
+        caller_floor = max((peak for n, peak in points if n > extent), default=0)
+    return max(
+        profile.absolute_compute_floor,
+        caller_floor,
+        # Earlier caller records keep incomplete readings only in this floor.
+        # Preserve that bound on upgrade without turning it into a token rate.
+        profile.compute_peak_floor
+        if isinstance(profile, _CallerMemoryProfile)
+        and profile.profile_format_version < 3
+        else 0,
+        max((peak for n, peak in profile.compute_observations if n < floor), default=0),
+    )
+
+
+def _trusted_extent(profile: _impl._MemoryProfile) -> int:
+    if profile.profile_format_version >= 4:
+        extent = max(profile.eligible_packed_tokens, profile.subfloor_packed_tokens)
+    elif profile.profile_format_version == 3:
+        # Old peak hulls have already lost some sub-floor token extents. Do not
+        # infer a replicated learning decision from rank-local peak pruning.
+        extent = max((n for n, _ in profile.rate_observations or ()), default=0)
+    else:
+        extent = profile.packed_tokens
+    if isinstance(profile, _CallerMemoryProfile):
+        extent = min(
+            extent, max((n for n, _ in profile.caller_compute_peaks), default=0)
+        )
+    return extent
+
+
+_RETAINED_POINT_BUDGET = 64
+
+
+def _merge_retained_peaks(*observations: Iterable[tuple[int, int]]):
+    """Bounded monotone concave majorant of all retained observations.
+
+    Round token positions DOWN onto a fixed power-of-two grid. A monotone
+    majorant at that earlier position also bounds the original observation.
+    Prefix MAX plus the upper hull bounds every intervening prefix floor;
+    queries round linear interpolation UP. There are at most 64 grid points,
+    even for arbitrary Python integers (the final bucket is saturated).
+    Hull vertices are sufficient constraints, so union/refit is associative.
+    """
+    peaks: dict[int, int] = {}
+    for rows in observations:
+        for n, peak in rows:
+            if type(n) is not int or n <= 0 or type(peak) is not int or peak < 0:
+                raise ValueError("invalid retained memory observation")
+            bucket = 1 << min(n.bit_length() - 1, _RETAINED_POINT_BUDGET - 1)
+            peaks[bucket] = max(peaks.get(bucket, 0), peak)
+    result = []
+    maximum = 0
+    for n, peak in sorted(peaks.items()):
+        maximum = max(maximum, peak)
+        result.append((n, maximum))
+    return _memory_model.merge_points(result)
+
+
+def _retained_floor_peak(points: tuple[tuple[int, int], ...], tokens: int) -> int:
+    if not points or tokens < points[0][0]:
+        return 0
+    if tokens >= points[-1][0]:
+        return points[-1][1]
+    low, high = 0, len(points) - 1
+    while high - low > 1:
+        middle = (low + high) // 2
+        if points[middle][0] <= tokens:
+            low = middle
+        else:
+            high = middle
+    left, right = points[low], points[high]
+    span = right[0] - left[0]
+    return left[1] + ((right[1] - left[1]) * (tokens - left[0]) + span - 1) // span
+
+
+def _retained_rate_extent(profile: _impl._MemoryProfile) -> int:
+    if profile.profile_format_version >= 3:
+        # Older v2 evidence has no independent retained-rate extent. Disable
+        # that discount until a new qualified retained observation supplies it.
+        return min(
+            profile.retained_rate_tokens,
+            max(
+                (n for n, _ in _rate_points(profile, profile.rate_floor_tokens)),
+                default=0,
+            ),
+        )
+    return profile.packed_tokens
+
+
+def _retained_floor_points(profile: _impl._MemoryProfile):
+    if profile.profile_format_version == 3 and profile.absolute_compute_floor:
+        # This encoding did not persist retained extents. Its entire untrusted
+        # compute peak may have remained live; preserve that bound on upgrade.
+        return ((1, profile.absolute_compute_floor),)
+    return profile.retained_compute_peaks
+
+
+def _profile_scope(signature: _impl._MemorySignature):
+    return (
+        getattr(signature, "checkpoint_partition", None),
+        getattr(signature, "bounded_forward_peak", False),
+        getattr(signature, "bounded_caller_peak", False),
+    )
+
+
+@dataclass(frozen=True)
+class _MemoryRateReference:
+    source: str
+    rate: tuple[int, int]
+    fixed: int
+    minimum: int
+    extent: int
+
+
+def _borrow_covers(
+    profile: _impl._MemoryProfile,
+    tokens: int | float | None,
+    cp: int,
+    workload: _CPWorkload | None,
+) -> bool:
+    if not isinstance(profile, _CallerMemoryProfile):
+        return True
+    if tokens is None:
+        return False
+    if cp > 1:
+        return profile.covering_cp_peak(tokens, workload) is not None
+    return any(tokens <= n for n, _ in profile.caller_compute_peaks)
+
+
+def _rate_reference(
+    self: TrainerRank,
+    signature: _impl._MemorySignature,
+    profile: _impl._MemoryProfile | None,
+    *,
+    packed_tokens: int | float | None = None,
+    caller_cp_workload: _CPWorkload | None = None,
+) -> _MemoryRateReference | None:
+    from fractions import Fraction
+
+    floor = _rate_floor_tokens(signature)
+
+    def reference(source, profiles):
+        points = [(p, _rate_points(p, floor)) for p in profiles]
+        points = [(p, rows) for p, rows in points if rows]
+        if not points:
+            return None
+        if source != "signature":
+            minimum = max(rows[0][0] for _, rows in points)
+            # Losing a covering contributor must not select a cheaper bound.
+            # Unknown caller coverage defers rather than changing references.
+            if not all(
+                _borrow_covers(
+                    p,
+                    None if packed_tokens is None else max(packed_tokens, minimum),
+                    signature.topology[2],
+                    caller_cp_workload,
+                )
+                for p, _ in points
+            ):
+                return None
+        # An anchored profile already bounds all shorter observations via its
+        # fitted fixed term plus its longest qualified rate (compute_slope).
+        # Using shorter ladder rungs (e.g. 512 tokens) as the borrowed slope
+        # would spread fixed CUDA workspace across 512 tokens and inflate
+        # borrowed predictions by 5x-7x. Unanchored profiles have no fitted
+        # slope yet and retain the steepest qualified point.
+        rate = max(
+            (
+                rows[-1]
+                if rows[-1][0] >= _memory_model._MEMORY_SLOPE_MIN_TOKENS
+                else max(
+                    rows,
+                    key=lambda point: (Fraction(point[1], point[0]), point[0]),
+                )
+                for _, rows in points
+            ),
+            key=lambda point: (Fraction(point[1], point[0]), point[0]),
+        )
+        return _MemoryRateReference(
+            source,
+            (rate[1], rate[0]),
+            max(
+                max(p.fixed_compute_bytes, _absolute_floor(p, floor)) for p, _ in points
+            ),
+            max(rows[0][0] for _, rows in points),
+            max(rows[-1][0] for _, rows in points),
+        )
+
+    if profile is not None and (own := reference("signature", (profile,))):
+        return own
+    # A TrainerRank owns one model. Never cross its replica geometry, operation
+    # or planning regime. Root counterparts additionally match the base key.
+    compatible = [
+        (key, value)
+        for key, value in self._memory_profiles.items()
+        if key.topology == signature.topology
+        and key.planner_coefficients == signature.planner_coefficients
+        and key.grad_enabled == signature.grad_enabled
+        and key.grad_modes == signature.grad_modes
+        and key.slot_shapes == signature.slot_shapes
+        and key.slot_group_count == signature.slot_group_count
+        and value.peak_model_version == 2
+        and (not signature.grad_enabled or value.caller_plans > 0)
+    ]
+    # A bounded multi-column target training request (e.g. stable_reinforce's
+    # target:(9,)) has the same decoder activation slope per packed token as
+    # target:single; allow borrowing an anchored target:single calibration root
+    # when one-layer recompute applies and CP coverage can be verified.
+    bounded_target_root_fallback = (
+        signature.grad_enabled
+        and _impl._packed_priced(signature, self._one_layer_recompute())
+        and (signature.topology[2] == 1 or caller_cp_workload is not None)
+    )
+    roots = [
+        value
+        for key, value in compatible
+        if isinstance(key, _ScopedMemorySignature)
+        and (
+            (key.bounded_caller_peak and signature.grad_enabled)
+            or (key.bounded_forward_peak and not signature.grad_enabled)
+        )
+        and key.checkpoint_partition is None
+        and all(
+            (
+                getattr(key, name) == getattr(signature, name)
+                or (
+                    name == "request_mix"
+                    and bounded_target_root_fallback
+                    and key.request_mix == ("target:single",)
+                )
+            )
+            for name, field in _impl._MemorySignature.__dataclass_fields__.items()
+            if field.compare
+        )
+    ]
+    root_reference = reference("calibration_root", roots)
+    if root_reference is not None or any(
+        isinstance(root, _CallerMemoryProfile) for root in roots
+    ):
+        # A root remains the preferred source when its coverage expires. Falling
+        # through to a model anchor could make a larger request cheaper. This
+        # also covers old caller hulls that lost their completed rate points.
+        return root_reference
+    return reference(
+        "model_anchor",
+        [
+            p
+            for key, p in compatible
+            if not _unanchored(p) and _profile_scope(key) == _profile_scope(signature)
+        ],
+    )
+
+
+def _cold_extrapolation_factor(
+    profile: _impl._MemoryProfile | None, packed_tokens: int
+) -> float:
+    extent = 0 if profile is None else profile.packed_tokens
+    if isinstance(profile, _CallerMemoryProfile):
+        extent = max((n for n, _ in profile.caller_compute_peaks), default=0)
+    if _fixed_slope_enabled(profile) and packed_tokens > extent:
+        # Anchoring selects NEW's slope; it does not qualify extrapolation.
+        # The 8K-only boot option still needs the cold margin beyond its last
+        # observation (the supplied sweep otherwise under-predicts at 131K).
+        return _memory_model._MEMORY_COLD_EXTRAPOLATION_FACTOR
+    return 1.0
+
+
+def _profile_compute_peak(profile: _impl._MemoryProfile, tokens: int | float) -> float:
+    if profile.peak_model_version == _memory_model._MEMORY_PROFILE_VERSION:
+        points = profile.compute_observations
+        fixed, slope = profile.fixed_compute_bytes, profile.compute_slope
+        # A lone long anchor does not qualify downward extrapolation of fixed
+        # workspace. Price below the observed range at its smallest observation.
+        extent = (
+            profile.rate_observations
+            if profile.profile_format_version >= 3 and profile.rate_observations
+            else points
+        )
+        if extent:
+            tokens = max(tokens, extent[0][0])
+        return max(
+            _memory_model.predict(fixed, slope, tokens),
+            profile.legacy_bytes_per_token * tokens,
+        )
+    return profile.bytes_per_token * tokens
+
+
+def _merge_memory_profile_model_fields(
+    *profiles: _impl._MemoryProfile,
+) -> dict[str, Any]:
+    """Profile restore hook: union evidence, never max fitted coefficients."""
+    if all(p.peak_model_version == 1 for p in profiles):
+        return {}
+    observations = _memory_model.merge_points(
+        *(p.compute_observations for p in profiles)
+    )
+    extra: dict[str, Any] = {}
+    formats = [p for p in profiles if p.profile_format_version >= 3]
+    if formats:
+        floor = formats[0].rate_floor_tokens
+        if any(p.rate_floor_tokens != floor for p in formats):
+            raise ValueError("incompatible global memory rate floors")
+        rates = _memory_model.merge_points(*(_rate_points(p, floor) for p in profiles))
+        absolute = max(_absolute_floor(p, floor) for p in profiles)
+        extra = dict(
+            profile_format_version=5,
+            rate_floor_tokens=floor,
+            rate_observations=rates,
+            absolute_compute_floor=absolute,
+            eligible_packed_tokens=max((n for n, _ in rates), default=0),
+            subfloor_packed_tokens=max(p.subfloor_packed_tokens for p in profiles),
+            retained_rate_tokens=max(
+                min(p.retained_rate_tokens, _retained_rate_extent(p)) for p in profiles
+            ),
+            retained_compute_peaks=_merge_retained_peaks(
+                *(_retained_floor_points(p) for p in profiles)
+            ),
+        )
+        fixed, slope = _memory_model.fit_points(
+            observations, rate_points=rates, absolute_floor=absolute
+        )
+    else:
+        fixed, slope = _memory_model.fit_points(observations)
+    return dict(
+        peak_model_version=_memory_model._MEMORY_PROFILE_VERSION,
+        compute_observations=observations,
+        fixed_compute_bytes=fixed,
+        compute_slope=slope,
+        legacy_bytes_per_token=max(
+            max(
+                p.legacy_bytes_per_token,
+                p.bytes_per_token if p.peak_model_version == 1 else 0,
+            )
+            for p in profiles
+        ),
+        **extra,
+    )
+
+
+def _validate_memory_profile_model(profile: _impl._MemoryProfile) -> None:
+    """Validate the extra v2 fields after a persisted dataclass is decoded."""
+    if type(
+        profile.peak_model_version
+    ) is not int or profile.peak_model_version not in (1, 2):
+        raise ValueError("unsupported memory profile version")
+    if profile.peak_model_version == 1:
+        if (
+            profile.compute_observations
+            or profile.fixed_compute_bytes != 0
+            or profile.compute_slope != (0, 1)
+            or profile.legacy_bytes_per_token != 0
+            or profile.profile_format_version != 1
+            or profile.rate_floor_tokens != 0
+            or profile.rate_observations is not None
+            or profile.absolute_compute_floor != 0
+            or profile.eligible_packed_tokens != 0
+            or profile.subfloor_packed_tokens != 0
+            or profile.retained_rate_tokens != 0
+            or profile.retained_compute_peaks
+        ):
+            raise ValueError("unexpected fixed/slope fields in legacy profile")
+        return
+    points = profile.compute_observations
+    incomplete_caller = (
+        isinstance(profile, _CallerMemoryProfile)
+        and profile.profile_format_version == 2
+        and not profile.caller_compute_peaks
+        and not profile.caller_cp_peaks
+    )
+    if (not points and not incomplete_caller) or _memory_model.merge_points(
+        points
+    ) != points:
+        raise ValueError("invalid memory observation hull")
+    if profile.profile_format_version in (3, 4, 5):
+        floor, rates, absolute = (
+            profile.rate_floor_tokens,
+            profile.rate_observations,
+            profile.absolute_compute_floor,
+        )
+        if (
+            type(floor) is not int
+            or not 64 <= floor <= 8192
+            or floor % 64
+            or type(rates) is not tuple
+            or _memory_model.merge_points(rates) != rates
+            or any(n < floor for n, _ in rates)
+            or type(absolute) is not int
+            or absolute < 0
+            or absolute < max((peak for n, peak in points if n < floor), default=0)
+            or profile.packed_tokens < max((n for n, _ in rates), default=0)
+        ):
+            raise ValueError("invalid rate-qualified memory evidence")
+        fixed, slope = _memory_model.fit_points(
+            points, rate_points=rates, absolute_floor=absolute
+        )
+    elif (
+        profile.profile_format_version == 2
+        and profile.rate_floor_tokens == 0
+        and profile.rate_observations is None
+        and profile.absolute_compute_floor == 0
+    ):
+        fixed, slope = _memory_model.fit_points(points)
+    else:
+        raise ValueError("unsupported memory evidence format")
+    extents = (
+        profile.eligible_packed_tokens,
+        profile.subfloor_packed_tokens,
+        profile.retained_rate_tokens,
+    )
+    if profile.profile_format_version >= 4:
+        if (
+            any(
+                type(n) is not int or not 0 <= n <= profile.packed_tokens
+                for n in extents
+            )
+            or profile.eligible_packed_tokens
+            != max((n for n, _ in profile.rate_observations or ()), default=0)
+            or profile.subfloor_packed_tokens >= profile.rate_floor_tokens
+            or profile.retained_rate_tokens > profile.eligible_packed_tokens
+            or type(profile.retained_compute_peaks) is not tuple
+            or any(
+                type(n) is not int or n <= 0 or type(peak) is not int or peak < 0
+                for n, peak in profile.retained_compute_peaks
+            )
+            or any(
+                a[0] >= b[0] or a[1] > b[1]
+                for a, b in zip(
+                    profile.retained_compute_peaks, profile.retained_compute_peaks[1:]
+                )
+            )
+            or (
+                profile.profile_format_version == 5
+                and (
+                    len(profile.retained_compute_peaks) > _RETAINED_POINT_BUDGET
+                    or _merge_retained_peaks(profile.retained_compute_peaks)
+                    != profile.retained_compute_peaks
+                )
+            )
+            or any(n > profile.packed_tokens for n, _ in profile.retained_compute_peaks)
+        ):
+            raise ValueError("invalid independent memory extents or retained floors")
+    elif any(extents) or profile.retained_compute_peaks:
+        raise ValueError("unexpected independent memory evidence in old format")
+    if (
+        type(profile.fixed_compute_bytes) is not int
+        or profile.fixed_compute_bytes != fixed
+        or len(profile.compute_slope) != 2
+        or any(type(v) is not int for v in profile.compute_slope)
+        or profile.compute_slope != slope
+        or not math.isfinite(profile.legacy_bytes_per_token)
+        or profile.legacy_bytes_per_token < 0
+        or (points and profile.packed_tokens < points[-1][0])
+    ):
+        raise ValueError("invalid fixed/slope memory fit")
+
+
+@dataclass(frozen=True)
+class _CallerMemoryProfile(_impl._MemoryProfile):
+    caller_compute_peaks: tuple[tuple[int, int], ...] = ()
+    compute_peak_floor: int = 0
+    caller_cp_peaks: tuple[_CPCallerPeak, ...] = ()
+
+    def covering_cp_peak(
+        self, tokens: int | float, cp_workload: _CPWorkload | None
+    ) -> int | None:
+        if cp_workload is not None:
+            family, loads = cp_workload
+            for length, peak, measured_family, measured in self.caller_cp_peaks:
+                if (
+                    tokens <= length
+                    and family == measured_family
+                    and len(loads) == len(measured)
+                    and all(
+                        len(want) == len(have)
+                        and all(w <= h for w, h in zip(want, have, strict=True))
+                        for want, have in zip(loads, measured, strict=True)
+                    )
+                ):
+                    return peak
+        return None
+
+    def compute_peak(
+        self,
+        tokens: int | float,
+        *,
+        context_parallel: bool = False,
+        cp_workload: _CPWorkload | None = None,
+    ) -> float:
+        # CP peaks are rank-local. Require componentwise coverage on every
+        # rank, including workspace geometry; a max-rank comparison could reuse
+        # another rank's larger reading without ever measuring this rank's load.
+        if context_parallel:
+            if (peak := self.covering_cp_peak(tokens, cp_workload)) is not None:
+                return max(
+                    _profile_compute_peak(self, tokens)
+                    if self.peak_model_version == 2
+                    else peak,
+                    self.compute_peak_floor,
+                )
+        else:
+            # Preserve #1165's CP1 curve and arithmetic exactly.
+            for length, peak in self.caller_compute_peaks:
+                if tokens <= length:
+                    return max(
+                        _profile_compute_peak(self, tokens)
+                        if self.peak_model_version == 2
+                        else peak,
+                        self.compute_peak_floor,
+                    )
+        # No discounted extrapolation: even a higher short reload cannot erase
+        # earlier growth constraints beyond the measured caller extent.
+        if context_parallel and self.profile_format_version >= 3:
+            # Removing tiny-derived rates must not reopen an uncovered CP
+            # ownership/workspace class. Keep its existing collective refusal.
+            return max(_MEMORY_DEFERRED_BYTES, _profile_compute_peak(self, tokens))
+        return max(
+            self.bytes_per_token * tokens,
+            self.legacy_bytes_per_token * tokens,
+            _profile_compute_peak(self, tokens) if self.peak_model_version == 2 else 0,
+            self.compute_peak_floor,
+        )
 
 
 @dataclass(frozen=True)
@@ -43,6 +694,8 @@ class _BoundedMemoryProfile(_impl._MemoryProfile):
     forward_compute_peaks: tuple[tuple[int, int], ...] = ()
 
     def compute_peak(self, tokens: int | float) -> float:
+        if self.peak_model_version == _memory_model._MEMORY_PROFILE_VERSION:
+            return _profile_compute_peak(self, tokens)
         for length, peak in self.forward_compute_peaks:
             if tokens <= length:
                 return peak
@@ -63,6 +716,62 @@ class _BoundedMemoryProfile(_impl._MemoryProfile):
         if tokens <= horizon:
             return peak + rate * (tokens - longest)
         return (peak + rate * (horizon - longest)) * tokens / horizon
+
+
+@dataclass(frozen=True)
+class _CallerMemoryProfileV2(_impl._MemoryProfileV2, _CallerMemoryProfile):
+    pass
+
+
+@dataclass(frozen=True)
+class _BoundedMemoryProfileV2(_impl._MemoryProfileV2, _BoundedMemoryProfile):
+    pass
+
+
+def _memory_profile_from_values(values: dict[str, Any]) -> _impl._MemoryProfile:
+    """Decode the versioned state while preserving the legacy record classes."""
+    values = dict(values)
+    version = values.get("peak_model_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported memory profile version")
+    if version == 1:
+        # Accept earlier v1 encoders that explicitly emitted inert v2 defaults.
+        for name in (
+            "peak_model_version",
+            "compute_observations",
+            "fixed_compute_bytes",
+            "compute_slope",
+            "legacy_bytes_per_token",
+            "profile_format_version",
+            "rate_floor_tokens",
+            "rate_observations",
+            "absolute_compute_floor",
+            "eligible_packed_tokens",
+            "subfloor_packed_tokens",
+            "retained_rate_tokens",
+            "retained_compute_peaks",
+        ):
+            if name in values and values.pop(name) != getattr(
+                _impl._MemoryProfile, name
+            ):
+                raise ValueError("unexpected fixed/slope fields in legacy profile")
+    cls = _impl._MemoryProfileV2 if version == 2 else _impl._MemoryProfile
+    if "caller_compute_peaks" in values:
+        cls = _CallerMemoryProfileV2 if version == 2 else _CallerMemoryProfile
+    elif "forward_compute_peaks" in values:
+        cls = _BoundedMemoryProfileV2 if version == 2 else _BoundedMemoryProfile
+    profile = cls(**values)
+    _validate_memory_profile_model(profile)
+    if profile.profile_format_version == 4:
+        profile = replace(
+            profile,
+            profile_format_version=5,
+            retained_compute_peaks=_merge_retained_peaks(
+                profile.retained_compute_peaks
+            ),
+        )
+        _validate_memory_profile_model(profile)
+    return profile
 
 
 _BOUNDED_FORWARD_PEAKS: ContextVar[bool] = ContextVar(
@@ -220,7 +929,13 @@ def _split_memory_key(plan: _impl._SplitForwardPlan) -> bytes | None:
                 )
             )
             if isinstance(signature, _ScopedMemorySignature):
-                feed((signature.checkpoint_partition, signature.bounded_forward_peak))
+                feed(
+                    (
+                        signature.checkpoint_partition,
+                        signature.bounded_forward_peak,
+                        signature.bounded_caller_peak,
+                    )
+                )
             for g in p.groups:
                 slot = (
                     None
@@ -364,7 +1079,7 @@ def _head_vocabulary(self: TrainerRank) -> int:
         or head.output_size != self._padded_vocab_size
         or head.input_size != self._hidden_size
         or getattr(config, "params_dtype", None) is not _impl.torch.bfloat16
-        or getattr(config, "fp32_residual_connection", None) is not False
+        or type(getattr(config, "fp32_residual_connection", None)) is not bool
         or getattr(config, "fp8", None)
         or getattr(config, "fp4", None)
         or "forward" in vars(head)
@@ -694,7 +1409,11 @@ def _plan_hybridep_dimensions(
         return None
     from megatron.core.transformer.moe import fused_a2a
 
-    from art.megatron.train import _hybridep_token_capacity
+    from art.megatron.hybridep_capacity import resolve_hybridep_token_capacity
+    from art.megatron.train import (
+        _hybridep_max_supported_capacity,
+        _hybridep_token_capacity,
+    )
 
     topology = self._topology()
     sequence = max(
@@ -706,7 +1425,6 @@ def _plan_hybridep_dimensions(
         for group in plan.groups
     )
     rows = max(rows for rows, _ in self._plan_group_rows(plan))
-    capacity = max(_hybridep_token_capacity(sequence, int(topology.cp)), rows)
     current = fused_a2a._hybrid_ep_buffer
     held = (
         0
@@ -715,6 +1433,15 @@ def _plan_hybridep_dimensions(
     )
     etp = int(getattr(provider, "expert_tensor_parallel_size", 1) or 1)
     ranks = ep * etp
+    max_capacity = _hybridep_max_supported_capacity(
+        group_size=ranks,
+        current_buffer=current,
+    )
+    capacity = resolve_hybridep_token_capacity(
+        _hybridep_token_capacity(sequence, int(topology.cp)),
+        rows,
+        max_capacity=max_capacity,
+    )
     return (
         capacity,
         ranks,
@@ -823,6 +1550,16 @@ def _moe_workspace_bytes(
     )
 
 
+def _residual_dtype_size(self: TrainerRank) -> int:
+    try:
+        config = _impl._language_model(self.runtime.model[0]).decoder.config
+    except (AttributeError, IndexError, RuntimeError):
+        return self._param_dtype_size
+    if getattr(config, "fp32_residual_connection", False) is True:
+        return max(4, self._param_dtype_size)
+    return self._param_dtype_size
+
+
 def _checkpoint_layers(
     self: TrainerRank,
     group_rows: tuple[tuple[int, bool], ...],
@@ -867,7 +1604,6 @@ def _checkpoint_layers(
         "recompute_num_layers": 1,
         "distribute_saved_activations": False,
         "sequence_parallel": tp > 1,
-        "fp32_residual_connection": False,
         "cpu_offloading": False,
         "cuda_graph_impl": "none",
     }
@@ -882,6 +1618,7 @@ def _checkpoint_layers(
         or next(self.runtime.model[0].parameters()).dtype is not _impl.torch.bfloat16
         or pp != 1
         or (tp > 1 and not self._sequence_parallel_floor_covered(tp, cp))
+        or type(getattr(config, "fp32_residual_connection", None)) is not bool
         or any(
             type(getattr(config, name, None)) is not type(value)
             or getattr(config, name) != value
@@ -960,19 +1697,21 @@ def _checkpoint_floor_from_facts(
     gradient_rows = sum(rows for rows, grad in group_rows if grad)
     tp = self._topology_key()[1]
     dense_cp = _native_dense_cp(self)
+    residual_bytes = _residual_dtype_size(self)
     # Physical rows are padded to a multiple of TP; each rank saves its shard.
     retained = (
         sum(-(-rows // tp) for rows, grad in group_rows if grad)
         * layers
         * self._hidden_size
-        * 2
+        * residual_bytes
     )
     if gradient_rows:
         self._checkpoint_moe_bytes_per_token()
     refs = (None,) * len(group_rows) if slot_refs is None else slot_refs
+    no_grad_boundary_bytes = 3 * residual_bytes + self._param_dtype_size
     workspace = max(
         self._moe_workspace_bytes(rows, checkpoint_grad=grad, slot_ref=ref)
-        + (0 if grad else 4 * rows * self._hidden_size * 2)
+        + (0 if grad else rows * self._hidden_size * no_grad_boundary_bytes)
         for (rows, grad), ref in zip(group_rows, refs, strict=True)
     )
     if (tp > 1 or dense_cp) and gradient_rows:
@@ -1002,11 +1741,11 @@ def _checkpoint_floor_from_facts(
         if group_rows != ((shape[0], True),):
             raise ValueError("checkpoint shards require one complete gradient root")
         width = math.ceil(math.prod(shape) / degree)
-        retained = width * self._param_dtype_size * layers
+        retained = width * residual_bytes * layers
         # Recompute still runs the complete CP1 layer, beside the all-gather
         # buffer. Only the saved boundaries shrink; workspace does not.
         workspace = max(workspace, self._sequence_parallel_workspace_bytes(shape[0]))
-        workspace += width * degree * self._param_dtype_size
+        workspace += width * degree * residual_bytes
     return retained, workspace
 
 
@@ -1049,11 +1788,13 @@ def _sequence_parallel_workspace_bytes(self: TrainerRank, rows: int) -> int:
         4 * geometry.gdn_key_heads * geometry.gdn_key_head_dim
         + 8 * geometry.gdn_value_heads * geometry.gdn_value_head_dim
     )
+    residual_bytes = _residual_dtype_size(self)
     shard = -(-rows // tp) * hidden
     gaps = getattr(self, "_mixer_top_gaps", None) or (None, None)
     peak = (
         max(
-            rows * -(-width // tp) + (1 - (0 if gap is None else gap)) * shard
+            rows * -(-width // tp) * self._param_dtype_size
+            + (1 - (0 if gap is None else gap)) * shard * residual_bytes
             for present, width, gap in (
                 (attention_layers, attention, gaps[0]),
                 (bool(self._gdn_layers), gdn, gaps[1]),
@@ -1067,7 +1808,7 @@ def _sequence_parallel_workspace_bytes(self: TrainerRank, rows: int) -> int:
     gathered = rows * (2 * hidden + -(-stage // tp))
     sharded = -(-rows // tp) * -(-13 * hidden // 4)
     rotary = 2 * rows * geometry.kv_channels if attention_layers else 0
-    return (gathered + sharded + peak + rotary) * self._param_dtype_size
+    return (gathered + sharded + rotary) * self._param_dtype_size + peak
 
 
 def _sequence_parallel_lora_floor(
@@ -1162,13 +1903,14 @@ def _checkpoint_input_gradient_bytes(
     from art.megatron.context_parallel.checkpoint import current_checkpoint_partition
 
     partition = current_checkpoint_partition()
+    residual_bytes = _residual_dtype_size(self)
     if partition is not None and retained:
         # One full recomputed root's dX; its layer workspace is explicit.
-        return math.prod(partition[1]) * self._param_dtype_size
+        return math.prod(partition[1]) * residual_bytes
     if not retained or (tp == 1 and not dense_cp):
         return retained
     rows = max((rows for rows, grad in group_rows if grad), default=0)
-    return -(-rows // tp) * self._hidden_size * self._param_dtype_size
+    return -(-rows // tp) * self._hidden_size * residual_bytes
 
 
 def _gradient_slots(
@@ -1200,6 +1942,14 @@ def _pending_adapter_gradient_bytes(
     refs = tuple(dict.fromkeys(refs))
     if not refs or len(self.runtime.model) != 1:
         return ()
+    inventory = _PLANNING_INVENTORY.get()
+    cached = (
+        inventory.pending_gradients.get(refs)
+        if inventory is not None and inventory.rank is self
+        else None
+    )
+    if cached is not None:
+        return cached
     try:
         from art.megatron.lora import LoRA
     except ModuleNotFoundError as error:
@@ -1263,7 +2013,10 @@ def _pending_adapter_gradient_bytes(
             and getattr(param, "main_grad", None) is None
         ):
             sizes[layer_of[param_id]] += param.numel() * param.element_size()
-    return tuple(sizes) if any(sizes) else ()
+    result = tuple(sizes) if any(sizes) else ()
+    if inventory is not None and inventory.rank is self:
+        inventory.pending_gradients[refs] = result
+    return result
 
 
 def _checkpoint_gradient_groups(
@@ -1278,10 +2031,11 @@ def _checkpoint_gradient_groups(
     model (no name) has no adapter slot.
     """
     tp = self._topology_key()[1]
+    residual_bytes = _residual_dtype_size(self)
     return tuple(
         (
             ref if ref is not None and ref.name is not None else None,
-            (-(-rows // tp) * self._hidden_size * 2,) * self._num_layers,
+            (-(-rows // tp) * self._hidden_size * residual_bytes,) * self._num_layers,
         )
         for (rows, grad), ref in zip(
             group_rows, slot_refs or (None,) * len(group_rows), strict=True
@@ -1366,23 +2120,39 @@ def _retained_memory_bytes(
     profile = self._memory_profiles.get(signature)
     if profile is None or profile.retained_compute_bytes_per_token is None:
         return required
-    if packed_tokens > profile.packed_tokens * _impl._MEMORY_PROFILE_TRUST_GROWTH:
+    if (
+        packed_tokens
+        > _retained_rate_extent(profile) * _impl._MEMORY_PROFILE_TRUST_GROWTH
+    ):
         return required
+    grad_packed = _impl._packed_priced(signature, self._one_layer_recompute())
+    no_grad_packed = _impl._no_grad_packed_priced(signature)
+    ratio_trust = (
+        _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if no_grad_packed
+        else _impl._MEMORY_PROFILE_TRUST_GROWTH
+    )
     ratio = logical_tokens / max(1, packed_tokens)
-    if ratio > profile.logical_per_packed * _impl._MEMORY_PROFILE_TRUST_GROWTH:
+    if ratio > profile.logical_per_packed * ratio_trust:
         return required
     rate = profile.retained_compute_bytes_per_token
-    if _impl._packed_priced(signature, self._one_layer_recompute()):
+    if grad_packed:
         # Saved head indices, masks and caller saves stay live until
         # backward. The ratio window above bounds the sharing extrapolation.
         retained_compute = (
             rate * packed_tokens
-            + _impl._PACKED_PRICED_LOGICAL_ROW_BYTES * logical_tokens
+            + _impl._packed_priced_logical_row_bytes(signature) * logical_tokens
         )
+    elif no_grad_packed:
+        retained_compute = rate * packed_tokens
     else:
         retained_compute = rate * max(
             packed_tokens, logical_tokens / profile.logical_per_packed
         )
+    retained_compute = max(
+        retained_compute,
+        _retained_floor_peak(profile.retained_compute_peaks, packed_tokens),
+    )
     retained = output_bytes + max(checkpoint_retained_bytes, retained_compute)
     return min(required, int(retained * _impl._MEMORY_SAFETY_FACTOR))
 
@@ -1459,17 +2229,26 @@ def _estimate_flat_forward(
             head_requests = tuple(requests[index] for index in group_indices)
             lower = self._head_projection_rows(head_requests, lower_bound=True)
             upper = self._head_projection_rows(head_requests)
+            group_images = tuple(requests[index].images for index in group_indices)
+            has_group_images = any(group_images)
             if exact:
-                tree, layout = self._select_group_layout(
-                    tuple(
-                        requests[index]
-                        .input_tokens.reshape(-1)
-                        .to(dtype=_impl.torch.long)
-                        for index in group_indices
-                    ),
-                    memory_minimal=memory_minimal,
-                    grad_enabled=grad_enabled,
+                group_rows_input = tuple(
+                    requests[index].input_tokens.reshape(-1).to(dtype=_impl.torch.long)
+                    for index in group_indices
                 )
+                if has_group_images:
+                    tree, layout = self._select_group_layout(
+                        group_rows_input,
+                        memory_minimal=memory_minimal,
+                        grad_enabled=grad_enabled,
+                        images=group_images,
+                    )
+                else:
+                    tree, layout = self._select_group_layout(
+                        group_rows_input,
+                        memory_minimal=memory_minimal,
+                        grad_enabled=grad_enabled,
+                    )
                 physical_rows = self._physical_tokens(layout.packed_tokens)
                 packed_tokens += physical_rows
                 group_rows.append((physical_rows, grad_enabled))
@@ -1488,15 +2267,25 @@ def _estimate_flat_forward(
                     != self._head_projection_rows(head_requests, uncapped=True)
                 )
                 if lower != upper or spread:
-                    packed = _impl.materialize_prefix_tree_layout(
-                        tuple(
-                            request.input_tokens.reshape(-1).to(dtype=_impl.torch.long)
-                            for request in head_requests
-                        ),
-                        tree,
-                        layout,
-                        verify_shared_tokens=False,
+                    head_rows_input = tuple(
+                        request.input_tokens.reshape(-1).to(dtype=_impl.torch.long)
+                        for request in head_requests
                     )
+                    if has_group_images:
+                        packed = _impl.materialize_prefix_tree_layout(
+                            head_rows_input,
+                            tree,
+                            layout,
+                            verify_shared_tokens=False,
+                            images=group_images,
+                        )
+                    else:
+                        packed = _impl.materialize_prefix_tree_layout(
+                            head_rows_input,
+                            tree,
+                            layout,
+                            verify_shared_tokens=False,
+                        )
                     projected = self._head_projection_rows(
                         head_requests, positions=packed.positions_by_sequence
                     )
@@ -1514,10 +2303,23 @@ def _estimate_flat_forward(
             # Radix depth is bounded by the number of rows, so ``len(group)``
             # is an unlimited-sharing depth for this group; it is a bound for
             # estimation, not a sharing policy.
-            group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
-                (requests[index].input_tokens.reshape(-1) for index in group_indices),
-                max_depth=len(group_indices) if memory_minimal else 0,
-            )
+            if has_group_images:
+                group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
+                    (
+                        requests[index].input_tokens.reshape(-1)
+                        for index in group_indices
+                    ),
+                    max_depth=len(group_indices) if memory_minimal else 0,
+                    images=group_images,
+                )
+            else:
+                group_packed_tokens = _impl.estimate_prefix_tree_packed_tokens(
+                    (
+                        requests[index].input_tokens.reshape(-1)
+                        for index in group_indices
+                    ),
+                    max_depth=len(group_indices) if memory_minimal else 0,
+                )
             if group_packed_tokens is None:
                 return None
             physical_rows = self._physical_tokens(group_packed_tokens)
@@ -1552,6 +2354,199 @@ def _estimate_flat_forward(
         )
 
 
+def _target_single_anchor_extent(
+    self: TrainerRank, signature: _impl._MemorySignature
+) -> int:
+    """Trusted token extent of a compatible anchored ``target:single`` v2 profile
+    for bounded multi-column target mixes (``target:(K,)``, 2 <= K <= 16)."""
+    width = _impl._packed_priced_target_width(signature)
+    if width is None or width < 2:
+        return 0
+    if signature.grad_enabled:
+        if not _impl._packed_priced(signature, self._one_layer_recompute()):
+            return 0
+    elif not _impl._no_grad_packed_priced(signature):
+        return 0
+    extent = 0
+    scope = _profile_scope(signature)
+    for key, value in self._memory_profiles.items():
+        if (
+            key.request_mix != ("target:single",)
+            or key.topology != signature.topology
+            or key.planner_coefficients != signature.planner_coefficients
+            or key.grad_enabled != signature.grad_enabled
+            or key.grad_modes != signature.grad_modes
+            or key.slot_shapes != signature.slot_shapes
+            or key.slot_group_count != signature.slot_group_count
+            or value.peak_model_version != 2
+            or _unanchored(value)
+            or (signature.grad_enabled and value.caller_plans <= 0)
+        ):
+            continue
+        if _profile_scope(key) == scope or (
+            signature.grad_enabled
+            and signature.topology[2] == 1
+            and isinstance(key, _ScopedMemorySignature)
+            and key.bounded_caller_peak
+            and key.checkpoint_partition is None
+        ):
+            extent = max(extent, _trusted_extent(value))
+    return extent
+
+
+def _rate_learning_eligible(self: TrainerRank, plan: _impl._FlatForwardPlan) -> bool:
+    # Borrowed profiles generally qualify admission, never learning. Bounded
+    # multi-column target mixes (2 <= K <= 16) share identical decoder
+    # activation slopes with an anchored target:single v2 profile and may learn
+    # their own exact profile within that anchor's trust window.
+    profile = self._memory_profiles.get(plan.signature)
+    extent = 0 if profile is None else _trusted_extent(profile)
+    if _fixed_slope_enabled(profile):
+        extent = max(extent, _target_single_anchor_extent(self, plan.signature))
+    return plan.packed_tokens >= _rate_floor_tokens(plan.signature) and (
+        (profile is not None and not _unanchored(profile))
+        or plan.packed_tokens <= extent * _impl._MEMORY_PROFILE_TRUST_GROWTH
+    )
+
+
+def _is_device_fault(error: BaseException) -> bool:
+    """Recognize device failures across Torch versions and exception wrappers."""
+    device_types = tuple(
+        kind
+        for owner, names in (
+            (_impl.torch, ("OutOfMemoryError", "AcceleratorError")),
+            (
+                _impl.torch.cuda,
+                ("OutOfMemoryError", "CudaError", "DeferredCudaCallError"),
+            ),
+        )
+        for name in names
+        if isinstance(kind := getattr(owner, name, None), type)
+        and issubclass(kind, BaseException)
+    )
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, device_types) or type(current).__module__.startswith(
+            "torch.cuda"
+        ):
+            return True
+        if isinstance(current, RuntimeError):
+            try:
+                message = str(current).casefold()
+            except Exception:
+                return True  # An opaque runtime failure cannot certify a safe sample.
+            # Broad backend/device terms deliberately fail closed on ambiguous
+            # device errors, including older Torch RuntimeError encodings.
+            if not message.strip() or any(
+                term in message
+                for term in (
+                    "cuda",
+                    "cudnn",
+                    "cublas",
+                    "cufft",
+                    "cusolver",
+                    "cusparse",
+                    "curand",
+                    "nccl",
+                    "accelerator",
+                    "device",
+                    "out of memory",
+                    "out_of_memory",
+                    "illegal memory",
+                    "launch failure",
+                    "hip error",
+                    "hiperror",
+                    "rocblas",
+                    "miopen",
+                    "xpu error",
+                    "mps backend",
+                    "sycl",
+                    "metal error",
+                )
+            ):
+                return True
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        pending.extend(
+            nested
+            for nested in (current.__cause__, current.__context__)
+            if nested is not None
+        )
+    return False
+
+
+def _try_update_caller_memory_profile(
+    self: TrainerRank,
+    plan: _impl._AnyForwardPlan,
+    baseline: int | None,
+    interval: tuple[int, int] | None,
+    forward_peak: int,
+) -> bool:
+    """Discard non-device sample failures locally; propagate fatal device faults."""
+    try:
+        if isinstance(plan, _impl._FlatForwardPlan):
+            previous = self._memory_profiles.get(plan.signature)
+            reading = self._peak_reading
+            observation = self._planner_observation
+            had_peak = observation is not None and "peak" in observation
+            observed_peak = None if observation is None else observation.get("peak")
+            try:
+                self._update_peak_memory_profile(
+                    plan, baseline, caller_phase=True, interval=interval
+                )
+            except Exception:
+                if previous is None:
+                    self._memory_profiles.pop(plan.signature, None)
+                else:
+                    self._memory_profiles[plan.signature] = previous
+                self._peak_reading = reading
+                if observation is not None:
+                    if had_peak:
+                        observation["peak"] = observed_peak
+                    else:
+                        observation.pop("peak", None)
+                raise
+        elif baseline is not None:
+            # Split floors are capped at 1024 entries. Preserve this small map
+            # and its status even if a recorder fails after publishing a floor.
+            floors = self._split_memory_floors.copy()
+            status = self._split_memory_floor_status
+            try:
+                self._record_split_memory_floor(plan, baseline, forward_peak)
+            except Exception:
+                self._split_memory_floors.clear()
+                self._split_memory_floors.update(floors)
+                self._split_memory_floor_status = status
+                raise
+    except Exception as error:
+        if _is_device_fault(error):
+            # Device faults take the established cohort-death/restart path.
+            # A peer may desynchronize; the NCCL watchdog bounds that failure.
+            # Coordinated device recovery needs a CPU side channel, out of scope.
+            raise
+        if not self._caller_memory_sample_warning_logged:
+            self._caller_memory_sample_warning_logged = True
+            try:
+                _impl.logger.warning(
+                    "Skipped unavailable caller memory sample (%s); "
+                    "further sample warnings suppressed",
+                    type(error).__name__,
+                )
+            except Exception as warning_error:
+                if _is_device_fault(warning_error):
+                    self._caller_memory_sample_warning_logged = False
+                    raise
+                # Non-device logging failures are auxiliary too.
+        self._suppressed_caller_memory_samples += 1
+        return False
+    return True
+
+
 def _update_peak_memory_profile(
     self: TrainerRank,
     plan: _impl._FlatForwardPlan,
@@ -1564,11 +2559,15 @@ def _update_peak_memory_profile(
     if baseline is None:
         return
     peak = int(_impl.torch.cuda.max_memory_allocated(self.device))
+    resets = self.__dict__.get("_peak_resets", 0)
     observation = getattr(self, "_planner_observation", None)
     if observation is not None:
         observation["peak"] = max(observation["peak"], peak)
-    resets = self.__dict__.get("_peak_resets", 0)
     self._peak_reading = (resets, peak)
+    profile = self._memory_profiles.get(plan.signature)
+    rate_eligible = True
+    if _fixed_slope_enabled(profile):
+        rate_eligible = _rate_learning_eligible(self, plan)
     self._update_memory_profile(
         plan,
         max(0, peak - baseline),
@@ -1582,6 +2581,7 @@ def _update_peak_memory_profile(
         and interval is not None
         and interval[0] == resets
         and peak >= interval[1],
+        **({"rate_eligible": rate_eligible} if _fixed_slope_enabled(profile) else {}),
     )
 
 
@@ -1661,7 +2661,10 @@ def _memory_signature_from_requests(
         grad_enabled=any(modes),
         grad_modes=modes,
         slot_shapes=shapes if any(any(shape) for _, shape in shapes) else (),
-        short_requests=any(_impl._short_request(request) for request in requests),
+        short_requests=any(
+            _impl._short_request(request, no_grad=not any(modes))
+            for request in requests
+        ),
     )
     bounded = (
         _BOUNDED_FORWARD_PEAKS.get()
@@ -1684,11 +2687,36 @@ def _memory_signature_from_requests(
             else self._dense_fc1_adapted and bool(self._geometry.ffn_hidden_size)
         )
     )
-    if partition is not None or bounded:
+    # Single-root checkpointed MoE training has fixed head/adapter workspace.
+    # Keep its complete caller peaks separate by topology and from forward or
+    # multi-root profiles. CP observations use global TP-padded packed tokens,
+    # as admission does. CP ownership need not be monotone in global length:
+    # a shorter root can give a rank more model rows and different workspace.
+    # CP discounts require a covering global length AND per-rank ownership
+    # and workspace in the same attention/GDN family. Each rank uses its own
+    # complete peak; collective admission still checks every local fit.
+    caller_bounded = (
+        len(requests) == slot_group_count == 1
+        and requests[0].input_tokens.ndim == 1
+        and modes == (True,)
+        and _impl._request_mix_key(requests[0])
+        in ("target:single", "target:single+routes")
+        and topology[0] == topology[1] == topology[3] == 1
+        and topology[2] >= 1
+        and self._parallel_shape.cp == topology[2]
+        and self._parallel_shape.ep == self._parallel_shape.etp == 1
+        and self._moe_layers
+        and self._moe_memory_supported
+        and bool(
+            _checkpoint_layers(self, ((int(requests[0].input_tokens.numel()), True),))
+        )
+    )
+    if partition is not None or bounded or caller_bounded:
         return _ScopedMemorySignature(
             **vars(signature),
             checkpoint_partition=partition,
             bounded_forward_peak=bounded,
+            bounded_caller_peak=bool(caller_bounded),
         )
     return signature
 
@@ -1718,6 +2746,14 @@ def _slot_memory_shapes(
         # Generic/no-component planning must not import Megatron or walk
         # model owners just to construct its existing memory signature.
         return ()
+    inventory = _PLANNING_INVENTORY.get()
+    cached = (
+        inventory.slot_shapes.get(ref)
+        if inventory is not None and inventory.rank is self
+        else None
+    )
+    if cached is not None:
+        return cached
     from art.megatron.lora import LoRA
 
     shapes = []
@@ -1788,7 +2824,10 @@ def _slot_memory_shapes(
                 # Also catch frozen/inactive foreign factor owners. Never infer
                 # completeness from the number of recognized owners alone.
                 shapes.append((0,))
-    return tuple(shapes)
+    result = tuple(shapes)
+    if inventory is not None and inventory.rank is self:
+        inventory.slot_shapes[ref] = result
+    return result
 
 
 def _memory_check(
@@ -1810,7 +2849,19 @@ def _memory_check(
             head_workspace_bytes=self._plan_head_workspace_bytes(forward),
             checkpoint_floor=_impl._gdn_memory.plan_floor(self, forward),
             retained_tokens=self._plan_retained_tokens(forward),
-        ) + int(self._plan_hybridep_growth_bytes(forward) * _impl._MEMORY_SAFETY_FACTOR)
+            caller_cp_workload=getattr(forward, "caller_cp_workload", None),
+        )
+        growth = int(
+            self._plan_hybridep_growth_bytes(forward) * _impl._MEMORY_SAFETY_FACTOR
+        )
+        if growth:
+            growth = math.ceil(
+                growth
+                * _cold_extrapolation_factor(
+                    self._memory_profiles.get(forward.signature), forward.packed_tokens
+                )
+            )
+        required += growth
     return self._memory_check_required(required, sync_across_dp=sync_across_dp)
 
 
@@ -1839,11 +2890,15 @@ def _memory_check_required(
     details: dict[str, Any] | None = {} if decision is not None else None
     local_required, scope = required, "local"
     if _impl.dist.is_available() and _impl.dist.is_initialized():
-        group = None if sync_across_dp else self._forward_memory_group()
+        group = (
+            getattr(self, "_forward_replica_group", None)
+            if sync_across_dp
+            else self._forward_memory_group()
+        )
         scope = "world" if group is None else "tp_cp"
         values = _impl.torch.tensor(
             [float(required), 0.0, 0.0],
-            device=self.device if self.device.type == "cuda" else "cpu",
+            device=self._forward_collective_device() if sync_across_dp else self.device,
             dtype=_impl.torch.float64,
         )
         _impl.dist.all_reduce(values[0], op=_impl.dist.ReduceOp.MAX, group=group)
@@ -1934,13 +2989,24 @@ def _estimate_required_memory_bytes_from_values(
     retained_tokens: int | None = None,
     include_checkpoint_input_gradient: bool = True,
     checkpoint_memory: tuple[int, int] | None = None,
+    caller_cp_workload: _CPWorkload | None = None,
+    include_cold_extrapolation: bool = True,
 ) -> int:
     if packed_tokens <= 0:
         return output_bytes
     profiled = self._memory_profiles.get(signature)
+    # Under context parallelism each rank holds only its CP shard of the packed
+    # sequence, so scale the generic activation floor by per-rank physical rows
+    # when available (matching _moe_workspace_bytes below). Using global
+    # packed_tokens over-predicts by CP (e.g. 40 GiB raw / 44 GiB safe on 27B
+    # CP=8 even when the calibrated empirical peak is ~33 GiB).
+    static_rows = sum(rows for rows, _ in group_rows)
+    static_tokens = (
+        static_rows if signature.topology[2] > 1 and static_rows > 0 else packed_tokens
+    )
     activation_factor = max(4, min(16, self._num_layers // 4 + 4))
     static_compute = (
-        packed_tokens * self._hidden_size * self._param_dtype_size * activation_factor
+        static_tokens * self._hidden_size * self._param_dtype_size * activation_factor
     )
     no_grad_stage = 0
     if (
@@ -1963,13 +3029,12 @@ def _estimate_required_memory_bytes_from_values(
             (n for n, grad in group_rows if not grad),
             default=0 if signature.grad_enabled else packed_tokens,
         )
-        no_grad_stage = (
-            rows
+        residual_bytes = _residual_dtype_size(self)
+        no_grad_stage = rows * (
+            max(6, self._mlp_activation_factor)
+            * self._geometry.ffn_hidden_size
             * self._param_dtype_size
-            * (
-                max(6, self._mlp_activation_factor) * self._geometry.ffn_hidden_size
-                + 4 * self._hidden_size
-            )
+            + (3 * residual_bytes + self._param_dtype_size) * self._hidden_size
         )
     if signature.grad_enabled and self._recompute_granularity != "full":
         geometry = self._geometry
@@ -2096,8 +3161,14 @@ def _estimate_required_memory_bytes_from_values(
     # usual trust growth. Normalize before multiplying: cancelling packed
     # tokens through two float operations can otherwise make a larger warm
     # layout cheaper.
-    packed_priced = profiled is not None and _impl._packed_priced(
-        signature, self._one_layer_recompute()
+    grad_packed_priced = _impl._packed_priced(signature, self._one_layer_recompute())
+    no_grad_packed_priced = _impl._no_grad_packed_priced(signature)
+    sharing_trust = (
+        _impl._MEMORY_PROFILE_TRUST_GROWTH
+        if grad_packed_priced
+        else _impl._NO_GRAD_PACKED_PRICED_TRUST_GROWTH
+        if no_grad_packed_priced
+        else 1
     )
 
     def profiled_tokens(logical_per_packed: float) -> int | float:
@@ -2105,21 +3176,32 @@ def _estimate_required_memory_bytes_from_values(
             return packed_tokens
         return max(
             packed_tokens,
-            logical_tokens
-            / logical_per_packed
-            / (_impl._MEMORY_PROFILE_TRUST_GROWTH if packed_priced else 1),
+            logical_tokens / logical_per_packed / sharing_trust,
         )
+
+    packed_extra = (
+        _impl._packed_priced_logical_row_bytes(signature) * logical_tokens
+        # Branch states grow with segments, not packed rows;
+        # backward recomputes one layer at a time.
+        + gdn_segments * self._gdn_segment_layer_bytes()
+        if grad_packed_priced and logical_tokens is not None
+        else 0
+    )
 
     # The trust window limits calibration growth, not the empirical floor.
     # Dropping that floor beyond the window can admit a larger request that
     # was refused just inside it, even below a previously observed peak.
-    if profiled is None:
-        compute = static_compute
-    else:
-        profiled_bytes = profiled.bytes_per_token * profiled_tokens(
-            profiled.logical_per_packed
+    def empirical(profiled: _impl._MemoryProfile) -> int:
+        profiled_bytes = _profile_compute_peak(
+            profiled, profiled_tokens(profiled.logical_per_packed)
         )
-        if (
+        if isinstance(profiled, _CallerMemoryProfile):
+            profiled_bytes = profiled.compute_peak(
+                profiled_tokens(profiled.logical_per_packed),
+                context_parallel=signature.topology[2] > 1,
+                cp_workload=caller_cp_workload,
+            )
+        elif (
             isinstance(profiled, _BoundedMemoryProfile)
             and profiled.forward_compute_peaks
         ):
@@ -2127,7 +3209,8 @@ def _estimate_required_memory_bytes_from_values(
                 profiled_tokens(profiled.logical_per_packed)
             )
         elif (
-            profiled.warm_bytes_per_token is not None
+            profiled.peak_model_version == 1
+            and profiled.warm_bytes_per_token is not None
             and profiled.warm_packed_tokens is not None
             and profiled.warm_logical_per_packed is not None
         ):
@@ -2145,21 +3228,51 @@ def _estimate_required_memory_bytes_from_values(
                     profiled_tokens(profiled.warm_logical_per_packed),
                 ),
             )
-        compute = max(
-            static_compute,
-            int(
-                profiled_bytes
-                + (
-                    _impl._PACKED_PRICED_LOGICAL_ROW_BYTES * logical_tokens
-                    # Branch states grow with segments, not packed rows;
-                    # backward recomputes one layer at a time.
-                    + gdn_segments * self._gdn_segment_layer_bytes()
-                    if packed_priced and logical_tokens is not None
-                    else 0
-                )
-            ),
+        return int(profiled_bytes + packed_extra)
+
+    compute = (
+        static_compute if profiled is None else max(static_compute, empirical(profiled))
+    )
+    if _fixed_slope_enabled(profiled) and _unanchored(profiled):
+        floor = _rate_floor_tokens(signature)
+        tokens = profiled_tokens(
+            1.0 if profiled is None else profiled.logical_per_packed
         )
-    return int((output_bytes + compute) * _impl._MEMORY_SAFETY_FACTOR)
+        reference = _rate_reference(
+            self,
+            signature,
+            profiled,
+            packed_tokens=tokens,
+            caller_cp_workload=caller_cp_workload,
+        )
+        if reference is None:
+            if packed_tokens >= floor:
+                # Finite and exactly representable through the existing MAX/
+                # MIN collectives. Never price an unknown large wave fixed-only.
+                compute = max(compute, _MEMORY_DEFERRED_BYTES)
+        else:
+            fixed = 0 if profiled is None else _absolute_floor(profiled, floor)
+            if reference.source != "signature":
+                fixed += reference.fixed
+                tokens = max(tokens, reference.minimum)
+            compute = max(
+                compute,
+                int(
+                    fixed
+                    + _memory_model.predict(0, reference.rate, tokens)
+                    + packed_extra
+                ),
+            )
+    factor = (
+        _cold_extrapolation_factor(profiled, packed_tokens)
+        if include_cold_extrapolation
+        else 1.0
+    )
+    return (
+        math.ceil((output_bytes + compute) * _impl._MEMORY_SAFETY_FACTOR * factor)
+        if factor != 1
+        else int((output_bytes + compute) * _impl._MEMORY_SAFETY_FACTOR)
+    )
 
 
 def _gdn_segment_layer_bytes(self: TrainerRank) -> float:
@@ -2183,6 +3296,48 @@ def _gdn_segment_layer_bytes(self: TrainerRank) -> float:
     )
 
 
+_EXPANDABLE_REUSABLE_FACTOR = 0.95
+_EXPANDABLE_REUSABLE_CACHE_ENV = "ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE"
+
+
+def _is_expandable_segments_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when PyTorch's CUDA allocator config enables expandable_segments.
+
+    Matches PyTorch precedence (``PYTORCH_CUDA_ALLOC_CONF`` over
+    ``PYTORCH_ALLOC_CONF``) and honors the last ``expandable_segments:<bool>``
+    entry in a comma-separated list. Can be disabled via
+    ``ART_TRAINER_RANK_EXPANDABLE_REUSABLE_CACHE=0``.
+    """
+    source = _impl.os.environ if env is None else env
+    if source.get(_EXPANDABLE_REUSABLE_CACHE_ENV, "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+    raw = (
+        source["PYTORCH_CUDA_ALLOC_CONF"]
+        if "PYTORCH_CUDA_ALLOC_CONF" in source
+        else source.get("PYTORCH_ALLOC_CONF", "")
+    )
+    enabled = False
+    for token in str(raw).split(","):
+        item = token.strip()
+        if not item or ":" not in item:
+            continue
+        key, val = item.split(":", 1)
+        if key.strip().lower() == "expandable_segments":
+            enabled = val.strip().lower() in {"true", "1", "yes", "on"}
+    return enabled
+
+
+def _valid_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _available_memory_bytes(
     self: TrainerRank, sample: dict[str, Any] | None = None
 ) -> int:
@@ -2190,24 +3345,62 @@ def _available_memory_bytes(
         return 1 << 60
     free, total = _impl.torch.cuda.mem_get_info(self.device)
     allocator = _impl.torch.cuda.get_allocator_backend()
+    reserve = int(total * _impl._MEMORY_RESERVE_FRACTION)
     stats = None
+    reserved = 0
     if allocator == "native":
-        # Cached bytes are not physical free memory. This sample does not
-        # reserve memory for execution or the caller's later backward.
-        if sample is None:
+        # Without expandable_segments, cached native slabs can suffer fixed-block
+        # fragmentation and are not credited as physical free memory. Under
+        # expandable_segments:True (CUDA VMM 2 MiB chunks), credit unfragmented,
+        # non-pending cached blocks once physical free memory covers the reserve.
+        expandable = _is_expandable_segments_enabled()
+        mem_stats_fn = getattr(_impl.torch.cuda, "memory_stats", None)
+        if sample is None and (not expandable or not callable(mem_stats_fn)):
             allocated = int(_impl.torch.cuda.memory_allocated(self.device))
+            reusable_reserved = 0
         else:
             # memory_allocated uses this same stats read. Retain its other
             # already-returned fields without another allocator query.
-            stats = _impl.torch.cuda.memory_stats(self.device)
-            allocated = int(stats.get("allocated_bytes.all.current", 0))
-        reusable_reserved = 0
+            stats = (
+                mem_stats_fn(self.device)
+                if callable(mem_stats_fn)
+                else _impl.torch.cuda.memory_stats(self.device)
+            )
+            allocated_raw = _valid_non_negative_int(
+                stats.get("allocated_bytes.all.current")
+            )
+            allocated = (
+                int(_impl.torch.cuda.memory_allocated(self.device))
+                if allocated_raw is None
+                else allocated_raw
+            )
+            reusable_reserved = 0
+            if expandable and int(free) >= reserve:
+                active_raw = _valid_non_negative_int(
+                    stats.get("active_bytes.all.current")
+                )
+                reserved_raw = _valid_non_negative_int(
+                    stats.get("reserved_bytes.all.current")
+                )
+                inactive_split_raw = _valid_non_negative_int(
+                    stats.get("inactive_split_bytes.all.current")
+                )
+                if (
+                    allocated_raw is not None
+                    and active_raw is not None
+                    and reserved_raw is not None
+                    and inactive_split_raw is not None
+                    and allocated_raw <= active_raw <= reserved_raw
+                ):
+                    reusable_reserved = int(
+                        _EXPANDABLE_REUSABLE_FACTOR
+                        * max(0, reserved_raw - active_raw - inactive_split_raw)
+                    )
     else:
         # Preserve the previous, unqualified policy for other backends.
         allocated = int(_impl.torch.cuda.memory_allocated(self.device))
         reserved = int(_impl.torch.cuda.memory_reserved(self.device))
         reusable_reserved = max(0, reserved - allocated)
-    reserve = int(total * _impl._MEMORY_RESERVE_FRACTION)
     available = max(0, int(free) + reusable_reserved - reserve)
     test_cap = None
     if _impl.os.environ.get(_impl._TEST_HOOKS_ENV) == "1":
@@ -2252,9 +3445,11 @@ def _all_ranks_have_memory_profile(
     signature: _impl._MemorySignature,
 ) -> bool:
     profile = self._memory_profiles.get(signature)
+    extent = 0 if profile is None else _trusted_extent(profile)
+    if _fixed_slope_enabled(profile):
+        extent = max(extent, _target_single_anchor_extent(self, signature))
     local = packed_tokens <= 0 or (
-        profile is not None
-        and profile.packed_tokens * _impl._MEMORY_PROFILE_TRUST_GROWTH >= packed_tokens
+        extent * _impl._MEMORY_PROFILE_TRUST_GROWTH >= packed_tokens
     )
     return self._all_ranks_true(local)
 
@@ -2266,12 +3461,63 @@ def _update_memory_profile(
     *,
     retained_bytes: int | None,
     caller_phase: bool = False,
+    rate_eligible: bool = True,
 ) -> None:
     if plan.packed_tokens <= 0:
         return
     compute_delta = max(0, peak_delta_bytes - plan.output_bytes)
     bytes_per_token = compute_delta / max(1, plan.packed_tokens)
     previous = self._memory_profiles.get(plan.signature)
+    fixed_slope = _fixed_slope_enabled(previous)
+    if fixed_slope and previous is not None and previous.peak_model_version == 1:
+        # Explicit legacy restoration uses the merge helper. Fresh collection
+        # must not import a scalar v1 poison rate into v2 diagnostic guards.
+        previous = None
+    model_fields: dict[str, Any] = {}
+    if fixed_slope:
+        floor = _rate_floor_tokens(plan.signature)
+        qualifies = (
+            rate_eligible
+            and plan.packed_tokens >= floor
+            and (
+                caller_phase
+                or not getattr(plan.signature, "bounded_caller_peak", False)
+            )
+        )
+        # Raw peak constraints and qualified rates use separate channels here;
+        # the prefix-max caller coverage curve never supplies a fitted rate.
+        observations = _memory_model.merge_points(
+            () if previous is None else previous.compute_observations,
+            ((plan.packed_tokens, compute_delta),),
+        )
+        rates = _memory_model.merge_points(
+            () if previous is None else _rate_points(previous, floor),
+            ((plan.packed_tokens, compute_delta),) if qualifies else (),
+        )
+        absolute = max(
+            0 if previous is None else _absolute_floor(previous, floor),
+            0 if qualifies else compute_delta,
+        )
+        fixed, slope = _memory_model.fit_points(
+            observations, rate_points=rates, absolute_floor=absolute
+        )
+        legacy_rate = 0.0 if previous is None else previous.legacy_bytes_per_token
+        model_fields = dict(
+            peak_model_version=_memory_model._MEMORY_PROFILE_VERSION,
+            compute_observations=observations,
+            fixed_compute_bytes=fixed,
+            compute_slope=slope,
+            legacy_bytes_per_token=legacy_rate,
+            profile_format_version=5,
+            rate_floor_tokens=floor,
+            rate_observations=rates,
+            absolute_compute_floor=absolute,
+            eligible_packed_tokens=max((n for n, _ in rates), default=0),
+            subfloor_packed_tokens=max(
+                0 if previous is None else previous.subfloor_packed_tokens,
+                plan.packed_tokens if plan.packed_tokens < floor else 0,
+            ),
+        )
     logical_per_packed = plan.active_logical_tokens / max(1, plan.packed_tokens)
     warm_rate = None if previous is None else previous.warm_bytes_per_token
     warm_tokens = None if previous is None else previous.warm_packed_tokens
@@ -2281,13 +3527,14 @@ def _update_memory_profile(
     # split children and dp_rank_forward observe forward only. A caller that
     # defers backward past the yield is not covered. The profile's first
     # such plan also pays one-time costs, so it is not warm.
-    if caller_phase:
+    learns_rates = not fixed_slope or qualifies
+    if caller_phase and learns_rates:
         if caller_plans:
             warm_rate = max(bytes_per_token, warm_rate or 0.0)
             warm_tokens = min(plan.packed_tokens, warm_tokens or plan.packed_tokens)
             warm_sharing = max(logical_per_packed, warm_sharing or 1.0)
         caller_plans += 1
-    elif caller_plans:
+    elif caller_plans and learns_rates:
         # After the seed, other readings cannot fit the warm profile, but a
         # higher one still raises its rate (inert until a whole warm plan
         # fits the rest), as it raises the fit over every observation.
@@ -2304,11 +3551,45 @@ def _update_memory_profile(
         retained_fraction = (
             observed if retained_fraction is None else max(retained_fraction, observed)
         )
-        observed_compute = max(
-            0, min(retained_bytes, peak_delta_bytes) - plan.output_bytes
-        ) / max(1, plan.packed_tokens)
-        retained_compute = max(retained_compute or 0.0, observed_compute)
-    self._memory_profiles[plan.signature] = _impl._MemoryProfile(
+        if learns_rates:
+            observed_compute = max(
+                0, min(retained_bytes, peak_delta_bytes) - plan.output_bytes
+            ) / max(1, plan.packed_tokens)
+            retained_compute = max(retained_compute or 0.0, observed_compute)
+    if fixed_slope:
+        model_fields.update(
+            retained_rate_tokens=max(
+                0
+                if previous is None
+                else min(
+                    previous.retained_rate_tokens, _retained_rate_extent(previous)
+                ),
+                plan.packed_tokens
+                if retained_bytes is not None and learns_rates
+                else 0,
+            ),
+            retained_compute_peaks=_merge_retained_peaks(
+                () if previous is None else _retained_floor_points(previous),
+                (
+                    (
+                        plan.packed_tokens,
+                        math.ceil(
+                            max(
+                                0,
+                                min(retained_bytes, peak_delta_bytes)
+                                - plan.output_bytes,
+                            )
+                        ),
+                    ),
+                )
+                if retained_bytes is not None
+                else (),
+            ),
+        )
+    profile_cls = _impl._MemoryProfileV2 if fixed_slope else _impl._MemoryProfile
+    profile = profile_cls(
+        # Preserve this legacy diagnostic/transport field. Rate-qualified admission
+        # sources rates exclusively from rate_observations, never this maximum.
         bytes_per_token=max(
             bytes_per_token,
             0.0 if previous is None else previous.bytes_per_token,
@@ -2318,7 +3599,7 @@ def _update_memory_profile(
             0 if previous is None else previous.packed_tokens,
         ),
         logical_per_packed=max(
-            logical_per_packed,
+            logical_per_packed if learns_rates else 1.0,
             1.0 if previous is None else previous.logical_per_packed,
         ),
         retained_fraction=retained_fraction,
@@ -2327,7 +3608,62 @@ def _update_memory_profile(
         warm_packed_tokens=warm_tokens,
         warm_logical_per_packed=warm_sharing,
         caller_plans=caller_plans,
+        **model_fields,
     )
+    if (
+        isinstance(plan.signature, _ScopedMemorySignature)
+        and plan.signature.bounded_caller_peak
+    ):
+        peaks = dict(
+            previous.caller_compute_peaks
+            if isinstance(previous, _CallerMemoryProfile)
+            else ()
+        )
+        if caller_phase:
+            peaks[plan.packed_tokens] = max(
+                compute_delta, peaks.get(plan.packed_tokens, 0)
+            )
+        observations = []
+        peak = 0
+        for length, compute in sorted(peaks.items()):
+            peak = max(peak, compute)
+            observations.append((length, peak))
+        if len(observations) > 8:
+            observations = [observations[0], *observations[-7:]]
+        cp_peaks = {
+            (length, family, loads): compute
+            for length, compute, family, loads in (
+                previous.caller_cp_peaks
+                if isinstance(previous, _CallerMemoryProfile)
+                else ()
+            )
+        }
+        cp_workload = getattr(plan, "caller_cp_workload", None)
+        if caller_phase and plan.signature.topology[2] > 1 and cp_workload is not None:
+            family, loads = cp_workload
+            key = (plan.packed_tokens, family, loads)
+            cp_peaks[key] = max(compute_delta, cp_peaks.get(key, 0))
+        cp_observations = sorted(
+            (length, compute, family, loads)
+            for (length, family, loads), compute in cp_peaks.items()
+        )
+        # Never merge different ownership vectors into a synthetic measurement.
+        # Evicting evidence only removes permission to discount, not the shared
+        # max rate or floor. Bound storage like the CP1 curve.
+        if len(cp_observations) > 8:
+            cp_observations = [cp_observations[0], *cp_observations[-7:]]
+        caller_cls = _CallerMemoryProfileV2 if fixed_slope else _CallerMemoryProfile
+        profile = caller_cls(
+            **vars(profile),
+            caller_compute_peaks=tuple(observations),
+            caller_cp_peaks=tuple(cp_observations),
+            compute_peak_floor=max(
+                compute_delta,
+                previous.compute_peak_floor
+                if isinstance(previous, _CallerMemoryProfile)
+                else 0,
+            ),
+        )
     if (
         isinstance(plan.signature, _ScopedMemorySignature)
         and plan.signature.bounded_forward_peak
@@ -2345,7 +3681,10 @@ def _update_memory_profile(
             observations.append((length, peak))
         if len(observations) > 8:
             observations = [observations[0], *observations[-7:]]
-        self._memory_profiles[plan.signature] = _BoundedMemoryProfile(
-            **vars(self._memory_profiles[plan.signature]),
+        bounded_cls = _BoundedMemoryProfileV2 if fixed_slope else _BoundedMemoryProfile
+        profile = bounded_cls(
+            **vars(profile),
             forward_compute_peaks=tuple(observations),
         )
+    # Publish only after every specialization has been constructed successfully.
+    self._memory_profiles[plan.signature] = profile
