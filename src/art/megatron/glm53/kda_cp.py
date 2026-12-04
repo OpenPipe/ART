@@ -2747,10 +2747,37 @@ class Glm53KdaSelfAttention(MegatronModule):
         **_: Any,
     ) -> tuple[Tensor, None]:
         del attention_mask
-        _ensure_kda_runtime_compat()
         plan: GdnRankExecutionPlan | None = getattr(
             attention_bias, "gdn_execution_plan", None
         )
+        config_cp_size = int(getattr(self.config, "context_parallel_size", 1) or 1)
+        if plan is None:
+            if config_cp_size > 1:
+                raise RuntimeError(
+                    "GLM-5.3 KDA received no gdn_execution_plan in attention_bias "
+                    f"while context_parallel_size={config_cp_size} "
+                    f"(layer={self.layer_number}, "
+                    f"attention_bias={type(attention_bias).__name__}); "
+                    "refusing to silently fall back to local causal KDA."
+                )
+            if (
+                attention_bias is not None
+                and getattr(attention_bias, "group_ids", None) is not None
+            ):
+                raise RuntimeError(
+                    "GLM-5.3 KDA received a prefix-tree attention_bias without "
+                    f"gdn_execution_plan (layer={self.layer_number}, "
+                    f"attention_bias={type(attention_bias).__name__}); "
+                    "refusing to silently fall back to plain causal KDA."
+                )
+        elif config_cp_size > 1 and int(plan.cp_size) <= 1:
+            raise RuntimeError(
+                "GLM-5.3 KDA received a CP=1 gdn_execution_plan while "
+                f"context_parallel_size={config_cp_size} "
+                f"(layer={self.layer_number}); refusing to run without "
+                "context-parallel state transfer."
+            )
+        _ensure_kda_runtime_compat()
 
         # Case 1: Context-parallel prefix-tree execution
         if plan is not None and int(plan.cp_size) > 1:

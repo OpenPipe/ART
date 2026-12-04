@@ -1450,3 +1450,71 @@ def test_glm53_kda_recompute_local_initial_cache_capture_and_pop(
     assert recorded[2][1] is None and recorded[2][2] is True
     assert recorded[3][1] is not None and torch.equal(recorded[3][1], cached_value)
     assert recorded[3][2] is False
+
+
+def test_glm53_kda_and_mla_refuse_missing_attention_bias_under_cp_or_prefix_tree() -> (
+    None
+):
+    """Fail loudly if attention_bias is stripped under CP > 1 or prefix-tree mode."""
+    pytest.importorskip("megatron.core")
+    from art.megatron.glm53 import kda_cp, mla_attention
+
+    hidden = torch.zeros(4, 1, 8)
+    kda_cp2 = SimpleNamespace(
+        config=SimpleNamespace(context_parallel_size=2),
+        layer_number=1,
+    )
+    with pytest.raises(RuntimeError, match="gdn_execution_plan"):
+        kda_cp.Glm53KdaSelfAttention.forward(
+            cast(Any, kda_cp2), hidden, attention_bias=None
+        )
+    with pytest.raises(RuntimeError, match="CP=1 gdn_execution_plan"):
+        kda_cp.Glm53KdaSelfAttention.forward(
+            cast(Any, kda_cp2),
+            hidden,
+            attention_bias=SimpleNamespace(
+                gdn_execution_plan=SimpleNamespace(cp_size=1)
+            ),
+        )
+
+    kda_cp1 = SimpleNamespace(
+        config=SimpleNamespace(context_parallel_size=1),
+        layer_number=1,
+    )
+    with pytest.raises(RuntimeError, match="prefix-tree attention_bias"):
+        kda_cp.Glm53KdaSelfAttention.forward(
+            cast(Any, kda_cp1),
+            hidden,
+            attention_bias=SimpleNamespace(group_ids=torch.zeros(1, 4)),
+        )
+
+    mla_cp2 = SimpleNamespace(
+        config=SimpleNamespace(context_parallel_size=2),
+        layer_number=4,
+    )
+    with pytest.raises(RuntimeError, match="Glm53PrefixTreeState"):
+        mla_attention.Glm53SelfAttention.forward(
+            cast(Any, mla_cp2), hidden, attention_bias=None
+        )
+    cp1_state = mla_attention.build_glm53_prefix_tree_state(
+        group_ids=torch.zeros(1, 4, dtype=torch.int64),
+        parent_ids=torch.full((1, 4), -1, dtype=torch.int64),
+        device=torch.device("cpu"),
+    )
+    with pytest.raises(RuntimeError, match="CP=1 Glm53PrefixTreeState"):
+        mla_attention.Glm53SelfAttention.forward(
+            cast(Any, mla_cp2),
+            hidden,
+            attention_bias=SimpleNamespace(model_state={"glm53": cp1_state}),
+        )
+
+    mla_cp1 = SimpleNamespace(
+        config=SimpleNamespace(context_parallel_size=1),
+        layer_number=4,
+    )
+    with pytest.raises(RuntimeError, match="prefix-tree attention_bias"):
+        mla_attention.Glm53SelfAttention.forward(
+            cast(Any, mla_cp1),
+            hidden,
+            attention_bias=SimpleNamespace(group_ids=torch.zeros(1, 4)),
+        )
