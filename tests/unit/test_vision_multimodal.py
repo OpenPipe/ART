@@ -682,7 +682,13 @@ def test_qwen35_vision_sidecar_loads_safetensors_bf16_and_deduplicates(
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
     assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
     # Non-persistent rotary inv_freq must stay fp32!
-    rotary_emb: Any = sidecar.vision_model.rotary_pos_emb
+    # transformers >= 5.26 renamed `rotary_pos_emb` -> `rotary_emb` on Qwen3_5VisionModel.
+    rotary_emb: Any = getattr(
+        sidecar.vision_model,
+        "rotary_emb",
+        getattr(sidecar.vision_model, "rotary_pos_emb", None),
+    )
+    assert rotary_emb is not None
     assert rotary_emb.inv_freq.dtype == torch.float32
 
     red_bytes, red_sha = _make_solid_png((255, 0, 0), size=(64, 64))
@@ -1177,9 +1183,14 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
     assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
-    assert (
-        cast(Any, sidecar.vision_model).rotary_pos_emb.inv_freq.dtype == torch.float32
+    # transformers >= 5.26 renamed `rotary_pos_emb` -> `rotary_emb` on Glm5NextVisionModel.
+    vision_rotary = getattr(
+        cast(Any, sidecar.vision_model),
+        "rotary_emb",
+        getattr(cast(Any, sidecar.vision_model), "rotary_pos_emb", None),
     )
+    assert vision_rotary is not None
+    assert vision_rotary.inv_freq.dtype == torch.float32
     # Block norm1/norm2 eps aligned to 1e-6 (matching vLLM); q/k/post norms remain 1e-5.
     for block in cast(Any, sidecar.vision_model).blocks:
         assert block.norm1.variance_epsilon == pytest.approx(1e-6)
