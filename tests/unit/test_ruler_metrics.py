@@ -384,15 +384,41 @@ async def test_ruler_orders_scores_by_trajectory_id(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "names",
-    [("lookup", "add"), ("add", "lookup"), ("lookup", None), ("lookup", "lookup")],
+    "tool_specs",
+    [
+        pytest.param((("lookup", "integer"), ("add", "integer")), id="different-names"),
+        pytest.param(
+            (("add", "integer"), ("lookup", "integer")), id="different-names-reversed"
+        ),
+        pytest.param((("lookup", "integer"), (None, None)), id="missing-tool"),
+        pytest.param((("lookup", "integer"), ("lookup", "integer")), id="shared-tool"),
+        pytest.param(
+            (("lookup", "integer"), ("lookup", "string")), id="different-schemas"
+        ),
+        pytest.param(
+            (("lookup", "string"), ("lookup", "integer")),
+            id="different-schemas-reversed",
+        ),
+    ],
 )
-async def test_group_tool_availability_follows_each_trajectory(monkeypatch, names):
+async def test_group_tool_availability_follows_each_trajectory(monkeypatch, tool_specs):
     group = art.TrajectoryGroup(
         [
             art.Trajectory(
-                tools=[{"type": "function", "function": {"name": name}}]
-                if name
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"id": {"type": id_type}},
+                                "required": ["id"],
+                            },
+                        },
+                    }
+                ]
+                if name is not None
                 else None,
                 messages_and_choices=[
                     {"role": "user", "content": "Look up the record."},
@@ -402,13 +428,16 @@ async def test_group_tool_availability_follows_each_trajectory(monkeypatch, name
                             {
                                 "id": "call_1",
                                 "type": "function",
-                                "function": {"name": "lookup", "arguments": "{}"},
+                                "function": {
+                                    "name": "lookup",
+                                    "arguments": '{"id": 42}',
+                                },
                             }
                         ],
                     },
                 ],
             )
-            for name in names
+            for name, id_type in tool_specs
         ]
     )
 
@@ -418,17 +447,23 @@ async def test_group_tool_availability_follows_each_trajectory(monkeypatch, name
         entries = re.findall(
             r'<trajectory id="(\d+)">(.*?)</trajectory>', trajectories, re.S
         )
-        assert len(entries) == len(set(names))
+        judge_items = len(set(tool_specs))
+        assert len(entries) == judge_items
         scores = []
         for trajectory_id, entry in entries:
             match = re.search(
                 r"<available_tools>(.*?)</available_tools>",
-                entry if len(set(names)) > 1 else shared,
+                entry if judge_items > 1 else shared,
                 re.S,
             )
             assert match is not None
             available = json.loads(match[1])
-            can_lookup = any(tool["function"]["name"] == "lookup" for tool in available)
+            can_lookup = any(
+                tool["function"]["name"] == "lookup"
+                and tool["function"]["parameters"]["properties"]["id"]["type"]
+                == "integer"
+                for tool in available
+            )
             scores.append(
                 {
                     "trajectory_id": trajectory_id,
@@ -447,5 +482,5 @@ async def test_group_tool_availability_follows_each_trajectory(monkeypatch, name
     result = await ruler_module.ruler_score_group(group, judge_model="offline")
     assert result is not None
     assert [traj.reward for traj in result.trajectories] == [
-        float(name == "lookup") for name in names
+        float(spec == ("lookup", "integer")) for spec in tool_specs
     ]
