@@ -38,3 +38,14 @@ def test_advantage_normalization_can_be_disabled():
 
 def test_equal_rewards_without_normalization_are_exactly_zero():
     assert compute_advantages([0.3] * 8, False) == [0.0] * 8
+
+
+@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("normalize", [True, False])
+def test_non_finite_rewards_are_rejected(bad_reward, normalize):
+    with pytest.raises(ValueError, match="rewards must be finite"):
+        compute_advantages([0.0, bad_reward, 1.0], normalize)
+
+
+def test_single_nan_reward_still_has_zero_advantage():
+    assert compute_advantages([float("nan")]) == [0.0]
