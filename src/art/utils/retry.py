@@ -7,16 +7,10 @@ from typing import (
     Any,
     Callable,
     Optional,
-    ParamSpec,
-    TypeVar,
 )
 
-P = ParamSpec("P")
-R = TypeVar("R")
-T = TypeVar("T")
 
-
-def retry(
+def retry[**P, R](
     max_attempts: int = 3,
     delay: float = 0.25,
     backoff_factor: float = 2.0,
