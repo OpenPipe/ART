@@ -49,6 +49,13 @@ async def load_aggregated_trajectories(
     if df.is_empty():
         return df
 
+    # load_trajectories keeps the reward in its own column. Treat it as a metric,
+    # unless a trajectory already records one named "reward".
+    reward = pl.col("reward")
+    if "metric_reward" in df.columns:
+        reward = pl.coalesce(pl.col("metric_reward"), reward)
+    df = df.with_columns(reward.alias("metric_reward"))
+
     # Get all metric columns
     metric_cols = [col for col in df.columns if col.startswith("metric_")]
     if metrics:
@@ -68,14 +75,22 @@ async def load_aggregated_trajectories(
 
     # Calculate reward standard deviation if reward is available
     if "metric_reward" in metric_cols:
-        # Calculate std dev within groups, then average across groups
+        # Calculate std dev within groups, then average across groups. Like
+        # Model.log(), use the population std, skip single-trajectory groups,
+        # and report 0 when no group has more than one trajectory.
         reward_std = (
             df.group_by(["model", "split", "step", "group_number"])
-            .agg(pl.col("metric_reward").std().alias("group_reward_std"))
+            .agg(
+                pl.col("metric_reward").std(ddof=0).alias("group_reward_std"),
+                pl.col("metric_reward").count().alias("group_size"),
+            )
+            .filter(pl.col("group_size") > 1)
             .group_by(["model", "split", "step"])
             .agg(pl.col("group_reward_std").mean().alias("metric_reward_std_dev"))
         )
-        step_agg = step_agg.join(reward_std, on=["model", "split", "step"], how="left")
+        step_agg = step_agg.join(
+            reward_std, on=["model", "split", "step"], how="left"
+        ).with_columns(pl.col("metric_reward_std_dev").fill_null(0.0))
 
     # Add history timestamps if requested
     if include_history:
