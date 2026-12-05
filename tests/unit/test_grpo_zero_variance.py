@@ -395,3 +395,16 @@ async def test_megatron_train_skips_before_distributed_training(
     assert result.step == 1
     assert result.metrics[TRAIN_GRADIENT_STEPS_KEY] == 0
     assert result.metrics["data/step_trainable_assistant_tokens"] == 0
+
+
+@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), -float("inf")])
+def test_non_finite_rewards_are_rejected(bad_reward: float) -> None:
+    with pytest.raises(ValueError, match="rewards must be finite"):
+        _tokenize(
+            [_group([0.0, 0.25, 1.0]), _group([0.0, bad_reward, 1.0])],
+            scale_rewards=True,
+        )
+
+
+def test_single_trajectory_group_with_nan_reward_is_still_dropped() -> None:
+    assert _tokenize([_group([float("nan")])], scale_rewards=True) == []
