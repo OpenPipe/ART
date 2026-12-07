@@ -115,10 +115,8 @@ def _load_history_timestamps(
                 try:
                     entry = json.loads(line)
                     if "recorded_at" in entry and "step" in entry:
-                        # Keep the most recent timestamp for each step
-                        step = entry["step"]
-                        if step not in step_timestamps:
-                            step_timestamps[step] = entry["recorded_at"]
+                        # History is append-only, so later rows supersede earlier ones.
+                        step_timestamps[entry["step"]] = entry["recorded_at"]
                 except json.JSONDecodeError:
                     continue
 
