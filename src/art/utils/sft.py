@@ -1,5 +1,6 @@
 """Utilities for supervised fine-tuning (SFT)."""
 
+import asyncio
 import itertools
 import json
 import math
@@ -7,6 +8,8 @@ import random
 from typing import TYPE_CHECKING, Generator, List, Literal, NamedTuple
 
 if TYPE_CHECKING:
+    from wandb.sdk.artifacts.artifact import Artifact
+
     from art.dev import TrainSFTConfig as DevTrainSFTConfig
     from art.model import TrainableModel
     from art.trajectories import Trajectory
@@ -339,9 +342,59 @@ def iterate_file(
                 yield traj
 
 
+def _resolve_dataset_artifact(
+    model: "TrainableModel", dataset_artifact: "str | Artifact"
+) -> "Artifact":
+    """Fetch an artifact path once, so the version downloaded is the one recorded."""
+    if not isinstance(dataset_artifact, str):
+        return dataset_artifact
+
+    from art.serverless.backend import ServerlessBackend
+    from art.utils import wandb_sdk
+
+    backend = getattr(model, "_backend", None)
+    api = wandb_sdk.api(
+        # ServerlessBackend may hold an API key that is not in the environment.
+        api_key=(
+            backend._client.api_key if isinstance(backend, ServerlessBackend) else None
+        ),
+        # Resolve short names in the model's project, as run.use_artifact does.
+        overrides={
+            key: value
+            for key, value in {"entity": model.entity, "project": model.project}.items()
+            if value
+        },
+    )
+    return api.artifact(wandb_sdk.artifact_path(dataset_artifact))
+
+
+def _download_jsonl(artifact: "Artifact") -> str:
+    """Download an artifact and return its training .jsonl file."""
+    from pathlib import Path
+
+    download_dir = Path(artifact.download())
+    jsonl_files = sorted(download_dir.rglob("*.jsonl"))
+    if len(jsonl_files) > 1:
+        # Prefer the training split when the artifact also holds other splits.
+        jsonl_files = [
+            path for path in jsonl_files if path.name == "train.jsonl"
+        ] or jsonl_files
+    if len(jsonl_files) != 1:
+        found = (
+            ", ".join(str(path.relative_to(download_dir)) for path in jsonl_files)
+            or "none"
+        )
+        raise ValueError(
+            f"Expected one .jsonl file, or one train.jsonl, in artifact "
+            f"{artifact.name}; found {found}. Download it yourself and pass "
+            "file_path along with dataset_artifact."
+        )
+    return str(jsonl_files[0])
+
+
 async def train_sft_from_file(
     model: "TrainableModel",
-    file_path: str,
+    file_path: str | None = None,
     epochs: int = 1,
     batch_size: int = 2,
     peak_lr: float = 2e-4,
@@ -354,6 +407,7 @@ async def train_sft_from_file(
     shuffle_buffer_size: int = 10000,
     log_metrics: bool = True,
     assistant_turns: Literal["all", "last"] = "all",
+    dataset_artifact: "str | Artifact | None" = None,
 ) -> None:
     """
     Train a model using supervised fine-tuning from a JSONL file.
@@ -365,6 +419,7 @@ async def train_sft_from_file(
         file_path: Path to JSONL file containing training data. Each line should have:
                    - messages: List of chat messages
                    - tools: Optional list of tools
+                   May be omitted if dataset_artifact is given.
         epochs: Number of times to iterate over the dataset. Default: 1
         batch_size: Number of trajectories per batch. Default: 2
         peak_lr: Peak learning rate. Default: 2e-4
@@ -381,6 +436,12 @@ async def train_sft_from_file(
         assistant_turns: Which assistant turns contribute to the training loss.
             Use "last" to train only on the final assistant turn in each trajectory.
             Default: "all".
+        dataset_artifact: W&B dataset artifact the training data comes from, as an
+            Artifact or a path such as "wandb-registry-<registry>/<collection>:latest".
+            It is recorded as an input of the model's run so that checkpoints show
+            the dataset in their lineage. If file_path is omitted, the artifact is
+            downloaded, its .jsonl file is used (train.jsonl if it has several),
+            and the version downloaded is the version recorded.
 
     Example:
         await train_sft_from_file(
@@ -391,7 +452,21 @@ async def train_sft_from_file(
             peak_lr=2e-4,
             assistant_turns="last",
         )
+
+        await train_sft_from_file(
+            model=model,
+            dataset_artifact="wandb-registry-datasets/my-sft-data:latest",
+        )
     """
+    input_artifact = dataset_artifact
+    if file_path is None:
+        if dataset_artifact is None:
+            raise ValueError("Provide file_path or dataset_artifact")
+        # Record the version that is downloaded, not one resolved again later.
+        input_artifact = await asyncio.to_thread(
+            _resolve_dataset_artifact, model, dataset_artifact
+        )
+        file_path = await asyncio.to_thread(_download_jsonl, input_artifact)
     from art.types import TrainSFTConfig
 
     row_count = get_file_row_count(file_path)
@@ -458,4 +533,5 @@ async def train_sft_from_file(
         _config=_config,
         verbose=verbose,
         log_metrics=log_metrics,
+        input_artifacts=[input_artifact] if input_artifact is not None else None,
     )

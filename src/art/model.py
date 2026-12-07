@@ -11,6 +11,7 @@ from typing import (
     Iterable,
     Literal,
     Optional,
+    Sequence,
     cast,
     overload,
 )
@@ -63,6 +64,7 @@ from .utils.trajectory_logging import write_trajectory_groups_parquet
 from .vllm_route_transport import decode_routed_experts_response
 
 if TYPE_CHECKING:
+    from wandb.sdk.artifacts.artifact import Artifact
     from wandb.sdk.wandb_run import Run
 
     from art.backend import Backend
@@ -1704,6 +1706,7 @@ class TrainableModel(Model[ModelConfig, StateType], Generic[ModelConfig, StateTy
         _config: dev.TrainSFTConfig | None = None,
         verbose: bool = False,
         log_metrics: bool = True,
+        input_artifacts: "Sequence[str | Artifact] | None" = None,
     ) -> None:
         """
         Supervised fine-tune the model with an iterable of trajectories.
@@ -1716,6 +1719,10 @@ class TrainableModel(Model[ModelConfig, StateType], Generic[ModelConfig, StateTy
                 not yet part of the public API. Use at your own risk.
             verbose: Whether to print verbose output.
             log_metrics: Whether to log SFT optimizer metrics. Defaults to True.
+            input_artifacts: W&B artifacts (or artifact paths) the trajectories
+                came from. Backends that log checkpoints to W&B record them as
+                inputs of the model's run, so checkpoints show the dataset in
+                their lineage.
         """
         if config is None:
             config = TrainSFTConfig()
@@ -1726,6 +1733,11 @@ class TrainableModel(Model[ModelConfig, StateType], Generic[ModelConfig, StateTy
         )
 
         _config = cast(dev.TrainSFTConfig, {**(_config or {})})
+        if input_artifacts:
+            _config["input_artifacts"] = [
+                *_config.get("input_artifacts", []),
+                *input_artifacts,
+            ]
         if log_metrics:
             metric_logging_config: SFTMetricLoggingConfig = {
                 "enabled": True,
