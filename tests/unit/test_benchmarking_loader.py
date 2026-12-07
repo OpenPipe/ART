@@ -89,3 +89,43 @@ async def test_load_aggregated_trajectories_includes_reward(tmp_path):
         project_name="proj", models=["singles"], art_path=str(tmp_path)
     )
     assert singles["metric_reward_std_dev"][0] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_load_aggregated_trajectories_reward_metric_override(tmp_path):
+    from art.utils.benchmarking.aggregate_trajectories import (
+        load_aggregated_trajectories,
+    )
+
+    def trajectory(reward: float, metrics: dict[str, float]) -> Trajectory:
+        return Trajectory(
+            reward=reward,
+            messages_and_choices=[{"role": "user", "content": "hi"}],
+            metrics=metrics,
+        )
+
+    # A "reward" metric overrides the mean, like load_benchmarked_models, but the
+    # std uses the trajectory rewards [0, 2] (population std 1), like Model.log().
+    cases = {
+        "one": [trajectory(0.0, {"reward": 10.0}), trajectory(2.0, {})],
+        "both": [
+            trajectory(0.0, {"reward": 10.0}),
+            trajectory(2.0, {"reward": 10.0}),
+        ],
+    }
+    for model, trajectories in cases.items():
+        traj_dir = tmp_path / "proj" / "models" / model / "trajectories" / "val"
+        traj_dir.mkdir(parents=True)
+        write_trajectory_groups_parquet(
+            [TrajectoryGroup(trajectories)], traj_dir / "0000.parquet"
+        )
+
+    df = await load_aggregated_trajectories(
+        project_name="proj", metrics=["reward"], art_path=str(tmp_path)
+    )
+    rows = {row["model"]: row for row in df.iter_rows(named=True)}
+
+    assert rows["one"]["metric_reward"] == pytest.approx(6.0)
+    assert rows["both"]["metric_reward"] == pytest.approx(10.0)
+    assert rows["one"]["metric_reward_std_dev"] == pytest.approx(1.0)
+    assert rows["both"]["metric_reward_std_dev"] == pytest.approx(1.0)

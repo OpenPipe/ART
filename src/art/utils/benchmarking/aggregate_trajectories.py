@@ -76,13 +76,14 @@ async def load_aggregated_trajectories(
     # Calculate reward standard deviation if reward is available
     if "metric_reward" in metric_cols:
         # Calculate std dev within groups, then average across groups. Like
-        # Model.log(), use the population std, skip single-trajectory groups,
+        # Model.log(), use the trajectory reward (not a "reward" metric that
+        # overrides it), the population std, skip single-trajectory groups,
         # and report 0 when no group has more than one trajectory.
         reward_std = (
             df.group_by(["model", "split", "step", "group_number"])
             .agg(
-                pl.col("metric_reward").std(ddof=0).alias("group_reward_std"),
-                pl.col("metric_reward").count().alias("group_size"),
+                pl.col("reward").std(ddof=0).alias("group_reward_std"),
+                pl.col("reward").count().alias("group_size"),
             )
             .filter(pl.col("group_size") > 1)
             .group_by(["model", "split", "step"])
