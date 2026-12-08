@@ -60,18 +60,53 @@ _TARGET_ALIASES: dict[str, tuple[str, ...]] = {
     "lm_head": ("lm_head", "output_layer"),
 }
 
-_ART_LAYER_PREFIX = "base_model.model.model.layers."
+_ART_LAYER_PREFIX_TEXT = "base_model.model.model.layers."
+_ART_LAYER_PREFIX_VL = "base_model.model.language_model.model.layers."
+_ART_LM_HEAD_TEXT = "base_model.model.lm_head"
+_ART_LM_HEAD_VL = "base_model.model.language_model.lm_head"
 _PEFT_3D_EXPERT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
+    r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
 )
 _ART_SPLIT_EXPERT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\.(?P<expert>\d+)\."
+    r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<expert>\d+)\."
     r"(?P<module>gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
 )
 _VLLM_FUSED_EXPERT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\."
+    r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\."
     r"(?:(?P<base_layer>base_layer)\.)?(?P<lora>lora_[AB])\.weight$"
 )
+
+
+def _layer_prefix(layer_id: int, *, language_model_only: bool = True) -> str:
+    base = _ART_LAYER_PREFIX_TEXT if language_model_only else _ART_LAYER_PREFIX_VL
+    return f"{base}{layer_id}"
+
+
+def _lm_head_prefix(*, language_model_only: bool = True) -> str:
+    return _ART_LM_HEAD_TEXT if language_model_only else _ART_LM_HEAD_VL
+
+
+def _canonicalize_dsv41_peft_key(key: str, *, language_model_only: bool = True) -> str:
+    """Normalize internal/legacy module paths to canonical `vllm:v0.33.0` PEFT paths.
+
+    Canonical paths (`DeepseekV41LLMForCausalLM`):
+      - `attn.{wq_a,wkv,wo_b,wq_b,wo_a}` (maps legacy `self_attn.*`)
+      - `ffn.shared_experts.{w1,w3,down_proj}` (maps legacy `mlp.shared_experts.*` and `w2` -> `down_proj`)
+      - `ffn.experts.{w1,w2,w3}` (maps legacy `mlp.experts.*`)
+      - `lm_head` (prefixed with `language_model.` when `language_model_only=False`)
+    """
+    out = key.replace(".self_attn.", ".attn.")
+    out = out.replace(".mlp.shared_experts.", ".ffn.shared_experts.")
+    out = out.replace(
+        ".ffn.shared_experts.w2.lora_", ".ffn.shared_experts.down_proj.lora_"
+    )
+    out = out.replace(".mlp.experts.", ".ffn.experts.")
+    if not language_model_only:
+        if out.startswith(_ART_LAYER_PREFIX_TEXT):
+            out = _ART_LAYER_PREFIX_VL + out[len(_ART_LAYER_PREFIX_TEXT) :]
+        elif out.startswith(_ART_LM_HEAD_TEXT + "."):
+            out = _ART_LM_HEAD_VL + out[len(_ART_LM_HEAD_TEXT) :]
+    return out
 
 
 def _target_enabled(target_modules: set[str], canonical: str) -> bool:
@@ -429,6 +464,7 @@ def apply_dsv41_model_lora(
     target_modules: Sequence[str] = DSV41_DEFAULT_TARGET_MODULES,
     expert_layout: Literal["shared_outer", "per_expert"] = "shared_outer",
     freeze_base: bool = True,
+    language_model_only: bool = True,
 ) -> list[nn.Parameter]:
     """Attach DeepSeek-V4.1 Tinker LoRA adapters to a `Dsv41Model` instance.
 
@@ -443,7 +479,7 @@ def apply_dsv41_model_lora(
 
     for layer in model.layers:
         layer_id = int(layer.layer_id)
-        layer_prefix = f"{_ART_LAYER_PREFIX}{layer_id}"
+        layer_prefix = _layer_prefix(layer_id, language_model_only=language_model_only)
         attn = layer.self_attention
         dtype = attn.wq_a.weight.dtype
         device = attn.wq_a.weight.device
@@ -451,7 +487,7 @@ def apply_dsv41_model_lora(
         # Attention LoRA sites (defaults: wq_a, wkv, wo_b; opt-in: wq_b, wo_a).
         if _target_enabled(targets, "wq_a"):
             mod = Dsv41LinearLoRA(
-                adapter_model_prefix=f"{layer_prefix}.self_attn.wq_a",
+                adapter_model_prefix=f"{layer_prefix}.attn.wq_a",
                 in_features=attn.dim,
                 out_features=attn.q_lora_rank,
                 rank=rank,
@@ -463,7 +499,7 @@ def apply_dsv41_model_lora(
             trainable.extend(mod.parameters())
         if _target_enabled(targets, "wq_b"):
             mod = Dsv41LinearLoRA(
-                adapter_model_prefix=f"{layer_prefix}.self_attn.wq_b",
+                adapter_model_prefix=f"{layer_prefix}.attn.wq_b",
                 in_features=attn.q_lora_rank,
                 out_features=attn.n_heads * attn.head_dim,
                 rank=rank,
@@ -475,7 +511,7 @@ def apply_dsv41_model_lora(
             trainable.extend(mod.parameters())
         if _target_enabled(targets, "wkv"):
             mod = Dsv41LinearLoRA(
-                adapter_model_prefix=f"{layer_prefix}.self_attn.wkv",
+                adapter_model_prefix=f"{layer_prefix}.attn.wkv",
                 in_features=attn.dim,
                 out_features=attn.head_dim,
                 rank=rank,
@@ -487,7 +523,7 @@ def apply_dsv41_model_lora(
             trainable.extend(mod.parameters())
         if _target_enabled(targets, "wo_a"):
             mod_g = Dsv41GroupedWoALoRA(
-                adapter_model_prefix=f"{layer_prefix}.self_attn.wo_a",
+                adapter_model_prefix=f"{layer_prefix}.attn.wo_a",
                 in_features=attn.heads_per_group * attn.head_dim,
                 o_groups=attn.o_groups,
                 o_lora_rank=attn.o_lora_rank,
@@ -500,7 +536,7 @@ def apply_dsv41_model_lora(
             trainable.extend(mod_g.parameters())
         if _target_enabled(targets, "wo_b"):
             mod = Dsv41LinearLoRA(
-                adapter_model_prefix=f"{layer_prefix}.self_attn.wo_b",
+                adapter_model_prefix=f"{layer_prefix}.attn.wo_b",
                 in_features=attn.o_groups * attn.o_lora_rank,
                 out_features=attn.dim,
                 rank=rank,
@@ -511,17 +547,19 @@ def apply_dsv41_model_lora(
             attn.wo_b_lora = mod
             trainable.extend(mod.parameters())
 
-        # Shared expert LoRA sites (w1, w3, w2).
+        # Shared expert LoRA sites (w1, w3, down_proj; vLLM renames w2 -> down_proj).
         shared = layer.mlp.shared_experts
-        for proj_name, attr_name in (
-            ("w1", "w1_lora"),
-            ("w3", "w3_lora"),
-            ("w2", "w2_lora"),
+        for proj_name, peft_name, attr_name in (
+            ("w1", "w1", "w1_lora"),
+            ("w3", "w3", "w3_lora"),
+            ("w2", "down_proj", "w2_lora"),
         ):
             if _target_enabled(targets, proj_name):
                 lin = getattr(shared, proj_name)
                 mod = Dsv41LinearLoRA(
-                    adapter_model_prefix=f"{layer_prefix}.mlp.shared_experts.{proj_name}",
+                    adapter_model_prefix=(
+                        f"{layer_prefix}.ffn.shared_experts.{peft_name}"
+                    ),
                     in_features=int(lin.weight.shape[1]),
                     out_features=int(lin.weight.shape[0]),
                     rank=rank,
@@ -538,7 +576,7 @@ def apply_dsv41_model_lora(
             fc1 = cast(FrozenMxfp4GroupedLinear, experts.linear_fc1)
             fc2 = cast(FrozenMxfp4GroupedLinear, experts.linear_fc2)
             fc1_lora = Dsv41SharedOuterExpertFC1LoRA(
-                adapter_model_prefix=f"{layer_prefix}.mlp.experts",
+                adapter_model_prefix=f"{layer_prefix}.ffn.experts",
                 linear_fc1=fc1,
                 num_local_experts=experts.num_local_experts,
                 rank=rank,
@@ -548,7 +586,7 @@ def apply_dsv41_model_lora(
                 device=device,
             )
             fc2_lora = Dsv41SharedOuterExpertFC2LoRA(
-                adapter_model_prefix=f"{layer_prefix}.mlp.experts",
+                adapter_model_prefix=f"{layer_prefix}.ffn.experts",
                 linear_fc2=fc2,
                 num_local_experts=experts.num_local_experts,
                 rank=rank,
@@ -566,7 +604,9 @@ def apply_dsv41_model_lora(
     if _target_enabled(targets, "lm_head") and hasattr(model, "output_layer"):
         out_lin = model.output_layer
         lm_mod = Dsv41LinearLoRA(
-            adapter_model_prefix="base_model.model.lm_head",
+            adapter_model_prefix=_lm_head_prefix(
+                language_model_only=language_model_only
+            ),
             in_features=int(out_lin.weight.shape[1]),
             out_features=int(out_lin.weight.shape[0]),
             rank=rank,
@@ -614,6 +654,7 @@ def apply_dsv41_megatron_lora(
     rank: int,
     alpha: int = 32,
     lora_layout: Any = None,
+    language_model_only: bool = True,
 ) -> None:
     """Attach ART Megatron `LoRA` modules across `Dsv41` Megatron model chunks.
 
@@ -647,7 +688,9 @@ def apply_dsv41_megatron_lora(
             layer_id = int(
                 getattr(layer, "layer_id", getattr(layer, "layer_number", 1) - 1)
             )
-            layer_prefix = f"{_ART_LAYER_PREFIX}{layer_id}"
+            layer_prefix = _layer_prefix(
+                layer_id, language_model_only=language_model_only
+            )
             attn = layer.self_attention
             parallel = LoRAParallelSpec(
                 grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
@@ -671,19 +714,17 @@ def apply_dsv41_megatron_lora(
 
             if _target_enabled(target_modules, "wq_a"):
                 attn.wq_a_lora = _make_lora(
-                    f"{layer_prefix}.self_attn.wq_a", attn.wq_a.weight
+                    f"{layer_prefix}.attn.wq_a", attn.wq_a.weight
                 )
             if _target_enabled(target_modules, "wq_b"):
                 attn.wq_b_lora = _make_lora(
-                    f"{layer_prefix}.self_attn.wq_b", attn.wq_b.weight
+                    f"{layer_prefix}.attn.wq_b", attn.wq_b.weight
                 )
             if _target_enabled(target_modules, "wkv"):
-                attn.wkv_lora = _make_lora(
-                    f"{layer_prefix}.self_attn.wkv", attn.wkv.weight
-                )
+                attn.wkv_lora = _make_lora(f"{layer_prefix}.attn.wkv", attn.wkv.weight)
             if _target_enabled(target_modules, "wo_a"):
                 attn.wo_a_lora = Dsv41GroupedWoALoRA(
-                    adapter_model_prefix=f"{layer_prefix}.self_attn.wo_a",
+                    adapter_model_prefix=f"{layer_prefix}.attn.wo_a",
                     in_features=attn.heads_per_group * attn.head_dim,
                     o_groups=attn.o_groups,
                     o_lora_rank=attn.o_lora_rank,
@@ -694,25 +735,30 @@ def apply_dsv41_megatron_lora(
                 )
             if _target_enabled(target_modules, "wo_b"):
                 attn.wo_b_lora = _make_lora(
-                    f"{layer_prefix}.self_attn.wo_b", attn.wo_b.weight
+                    f"{layer_prefix}.attn.wo_b", attn.wo_b.weight
                 )
 
             shared = layer.mlp.shared_experts
-            for proj, attr in (("w1", "w1_lora"), ("w3", "w3_lora"), ("w2", "w2_lora")):
+            for proj, peft_name, attr in (
+                ("w1", "w1", "w1_lora"),
+                ("w3", "w3", "w3_lora"),
+                ("w2", "down_proj", "w2_lora"),
+            ):
                 if _target_enabled(target_modules, proj):
                     lin = getattr(shared, proj)
                     setattr(
                         shared,
                         attr,
                         _make_lora(
-                            f"{layer_prefix}.mlp.shared_experts.{proj}", lin.weight
+                            f"{layer_prefix}.ffn.shared_experts.{peft_name}",
+                            lin.weight,
                         ),
                     )
 
             if _target_enabled(target_modules, "experts"):
                 experts = layer.mlp.experts
                 fc1_lora = MLPExpertsLinearFC1LoRA(
-                    adapter_model_prefix=f"{layer_prefix}.mlp.experts",
+                    adapter_model_prefix=f"{layer_prefix}.ffn.experts",
                     linear_fc1=experts.linear_fc1,
                     rank=rank,
                     alpha=alpha,
@@ -721,7 +767,7 @@ def apply_dsv41_megatron_lora(
                     lora_layout=layout,
                 )
                 fc2_lora = MLPExpertsLinearFC2LoRA(
-                    adapter_model_prefix=f"{layer_prefix}.mlp.experts",
+                    adapter_model_prefix=f"{layer_prefix}.ffn.experts",
                     linear_fc2=experts.linear_fc2,
                     rank=rank,
                     alpha=alpha,
@@ -751,7 +797,9 @@ def apply_dsv41_megatron_lora(
                     grad_sync_op=GRAD_SYNC_OP_NONE,
                 )
                 output_layer.lm_head_lora = LoRA(
-                    adapter_model_prefix="base_model.model.lm_head",
+                    adapter_model_prefix=_lm_head_prefix(
+                        language_model_only=language_model_only
+                    ),
                     in_features=int(weight.shape[1]),
                     out_features=int(weight.shape[0]),
                     rank=rank,
@@ -778,21 +826,30 @@ def dsv41_to_vllm_lora_tensors(
 ) -> tuple[dict[str, Tensor], dict[str, Any]]:
     """Convert ART internal LoRA tensors to canonical 3D PEFT tensors for Stark/vLLM.
 
-    Maps:
-      - Per-expert ART keys (`mlp.experts.{e}.{gate_proj,up_proj,down_proj}.lora_{A,B}.weight`)
-        -> 3D PEFT keys (`mlp.experts.{w1,w3,w2}.lora_{A,B}.weight`), collapsing identical
-        shared-outer factors (`w1.lora_A`, `w3.lora_A`, `w2.lora_B`) to singleton `[1, ...]`.
-      - Already-3D `mlp.experts.{w1,w3,w2}.lora_{A,B}.weight` keys pass through unchanged.
-      - Attention (`self_attn.{wq_a,wkv,wo_b,wq_b,wo_a}`), shared experts
-        (`mlp.shared_experts.{w1,w3,w2}`), and `base_model.model.lm_head` pass through
-        with canonical `base_model.model.model.layers.{i}.*` / `base_model.model.lm_head.*` keys.
+    Canonical `vllm:v0.33.0` (`DeepseekV41LLMForCausalLM`) paths:
+      - Attention: `model.layers.{i}.attn.{wq_a,wkv,wo_b}` (opt-in `wq_b`, `wo_a`)
+      - Shared experts: `model.layers.{i}.ffn.shared_experts.{w1,w3,down_proj}`
+      - Routed experts: `model.layers.{i}.ffn.experts.{w1,w2,w3}` (collapsing
+        identical `shared_outer` factors `w1.lora_A`, `w3.lora_A`, `w2.lora_B`
+        to singleton `[1, ...]`)
+      - Unembed: `lm_head`
+      - Optional Stage 2 VL prefix: `language_model.model.layers.{i}.*` and
+        `language_model.lm_head.*` when `adapter_config.get("language_model_only", True)` is `False`.
+
+    Legacy aliases (`self_attn`, `mlp.shared_experts.w2`, `mlp.experts`) are
+    normalized transparently on export.
     """
+    language_model_only = bool(adapter_config.get("language_model_only", True))
     grouped: dict[str, dict[int, dict[str, dict[str, Tensor]]]] = {}
     used: set[str] = set()
     for key, tensor in tensors.items():
         m = _ART_SPLIT_EXPERT_KEY_RE.match(key)
         if m is not None:
-            grouped.setdefault(m.group("prefix"), {}).setdefault(
+            norm_prefix = _canonicalize_dsv41_peft_key(
+                m.group("prefix") + ".",
+                language_model_only=language_model_only,
+            ).rstrip(".")
+            grouped.setdefault(norm_prefix, {}).setdefault(
                 int(m.group("expert")), {}
             ).setdefault(m.group("module"), {})[m.group("lora")] = tensor
             used.add(key)
@@ -818,7 +875,10 @@ def dsv41_to_vllm_lora_tensors(
     for key, tensor in tensors.items():
         if key in used:
             continue
-        out[key] = tensor
+        norm_key = _canonicalize_dsv41_peft_key(
+            key, language_model_only=language_model_only
+        )
+        out[norm_key] = tensor
 
     return out, dict(adapter_config)
 
@@ -828,16 +888,24 @@ def dsv41_from_vllm_lora_tensors(
     *,
     adapter_config: Mapping[str, Any],
 ) -> dict[str, Tensor]:
-    """Restore 3D PEFT (`mlp.experts.{w1,w3,w2}`) tensors into ART per-expert internal keys."""
-    del adapter_config
+    """Restore 3D PEFT (`ffn.experts.{w1,w3,w2}`) tensors into ART per-expert internal keys.
+
+    Accepts both canonical (`attn`, `ffn.shared_experts.{w1,w3,down_proj}`, `ffn.experts`)
+    and legacy (`self_attn`, `mlp.shared_experts.w2`, `mlp.experts`) input keys.
+    """
+    language_model_only = bool(adapter_config.get("language_model_only", True))
     peft_3d: dict[str, dict[tuple[str, str], Tensor]] = {}
     used: set[str] = set()
     for key, tensor in tensors.items():
         m = _PEFT_3D_EXPERT_KEY_RE.match(key)
         if m is not None:
-            peft_3d.setdefault(m.group("prefix"), {})[
-                (m.group("proj"), m.group("lora"))
-            ] = tensor
+            norm_prefix = _canonicalize_dsv41_peft_key(
+                m.group("prefix") + ".",
+                language_model_only=language_model_only,
+            ).rstrip(".")
+            peft_3d.setdefault(norm_prefix, {})[(m.group("proj"), m.group("lora"))] = (
+                tensor
+            )
             used.add(key)
 
     out: dict[str, Tensor] = {}
@@ -859,7 +927,9 @@ def dsv41_from_vllm_lora_tensors(
     for key, tensor in tensors.items():
         if key in used:
             continue
-        out[key] = tensor
+        out[
+            _canonicalize_dsv41_peft_key(key, language_model_only=language_model_only)
+        ] = tensor
 
     return out
 

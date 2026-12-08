@@ -999,26 +999,39 @@ def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip(
     for fam, count in grad_families.items():
         assert count > 0, f"No non-zero gradients recorded for module family {fam}"
 
-    # Verify PEFT <-> ART per-expert roundtrip!
+    # Verify canonical vLLM v0.33.0 (`DeepseekV41LLMForCausalLM`) PEFT keys & roundtrip!
     peft_3d = export_dsv41_model_lora_state_dict(model)
     assert "base_model.model.lm_head.lora_A.weight" in peft_3d
-    assert "base_model.model.model.layers.0.mlp.experts.w1.lora_A.weight" in peft_3d
+    assert "base_model.model.model.layers.0.attn.wq_a.lora_A.weight" in peft_3d
+    assert "base_model.model.model.layers.0.attn.wkv.lora_A.weight" in peft_3d
+    assert "base_model.model.model.layers.0.attn.wo_b.lora_A.weight" in peft_3d
+    assert (
+        "base_model.model.model.layers.0.ffn.shared_experts.w1.lora_A.weight" in peft_3d
+    )
+    assert (
+        "base_model.model.model.layers.0.ffn.shared_experts.w3.lora_A.weight" in peft_3d
+    )
+    assert (
+        "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
+        in peft_3d
+    )
+    assert "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight" in peft_3d
     assert peft_3d[
-        "base_model.model.model.layers.0.mlp.experts.w1.lora_A.weight"
+        "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight"
     ].shape == (
         1,
         rank,
         cfg.hidden_size,
     )
     assert peft_3d[
-        "base_model.model.model.layers.0.mlp.experts.w1.lora_B.weight"
+        "base_model.model.model.layers.0.ffn.experts.w1.lora_B.weight"
     ].shape == (
         cfg.n_routed_experts,
         cfg.moe_intermediate_size,
         rank,
     )
     assert peft_3d[
-        "base_model.model.model.layers.0.mlp.experts.w2.lora_B.weight"
+        "base_model.model.model.layers.0.ffn.experts.w2.lora_B.weight"
     ].shape == (
         1,
         cfg.hidden_size,
@@ -1032,13 +1045,54 @@ def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip(
     }
     art_split = dsv41_from_vllm_lora_tensors(peft_3d, adapter_config=cfg_dict)
     assert (
-        "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight"
+        "base_model.model.model.layers.0.ffn.experts.0.gate_proj.lora_A.weight"
         in art_split
     )
     restored_3d, _ = dsv41_to_vllm_lora_tensors(art_split, adapter_config=cfg_dict)
     assert set(restored_3d) == set(peft_3d)
     for k, expected in peft_3d.items():
         assert torch.equal(restored_3d[k], expected), f"Roundtrip mismatch on {k}"
+
+    # Also verify legacy alias normalization (`self_attn`/`mlp`/`w2`) & Stage 2 VL prefix!
+    legacy_tensors = {
+        "base_model.model.model.layers.0.self_attn.wq_a.lora_A.weight": peft_3d[
+            "base_model.model.model.layers.0.attn.wq_a.lora_A.weight"
+        ],
+        "base_model.model.model.layers.0.mlp.shared_experts.w2.lora_A.weight": peft_3d[
+            "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
+        ],
+        "base_model.model.model.layers.0.mlp.experts.w1.lora_A.weight": peft_3d[
+            "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight"
+        ],
+        "base_model.model.lm_head.lora_A.weight": peft_3d[
+            "base_model.model.lm_head.lora_A.weight"
+        ],
+    }
+    norm_text, _ = dsv41_to_vllm_lora_tensors(legacy_tensors, adapter_config=cfg_dict)
+    assert "base_model.model.model.layers.0.attn.wq_a.lora_A.weight" in norm_text
+    assert (
+        "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
+        in norm_text
+    )
+    assert "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight" in norm_text
+
+    norm_vl, _ = dsv41_to_vllm_lora_tensors(
+        legacy_tensors,
+        adapter_config={**cfg_dict, "language_model_only": False},
+    )
+    assert (
+        "base_model.model.language_model.model.layers.0.attn.wq_a.lora_A.weight"
+        in norm_vl
+    )
+    assert (
+        "base_model.model.language_model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
+        in norm_vl
+    )
+    assert (
+        "base_model.model.language_model.model.layers.0.ffn.experts.w1.lora_A.weight"
+        in norm_vl
+    )
+    assert "base_model.model.language_model.lm_head.lora_A.weight" in norm_vl
 
 
 def test_uint16_r3_routing_replay_with_384_experts() -> None:
