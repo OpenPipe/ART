@@ -868,7 +868,7 @@ def test_glm5next_vision_sidecar_from_hf_pretrained_sets_sdpa_and_resolves_token
     assert fast_loaded_paths == [str(tmp_path)]
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
-    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
     assert cast(torch.Tensor, sidecar.vision_model.inv_freq).dtype == torch.float32
 
     # 2) Explicit _attn_implementation is preserved; image_*_token_id wins over vision_*_token_id.
@@ -1176,10 +1176,19 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
         assert type(sidecar.image_processor).__name__ == "Glm5NextImageProcessor"
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
-    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
     assert (
         cast(Any, sidecar.vision_model).rotary_pos_emb.inv_freq.dtype == torch.float32
     )
+    # Block norm1/norm2 eps aligned to 1e-6 (matching vLLM); q/k/post norms remain 1e-5.
+    for block in cast(Any, sidecar.vision_model).blocks:
+        assert block.norm1.variance_epsilon == pytest.approx(1e-6)
+        assert block.norm2.variance_epsilon == pytest.approx(1e-6)
+        assert block.attn.q_norm.variance_epsilon == pytest.approx(1e-5)
+        assert block.attn.k_norm.variance_epsilon == pytest.approx(1e-5)
+    assert cast(
+        Any, sidecar.vision_model
+    ).post_layernorm.variance_epsilon == pytest.approx(1e-5)
 
     red_bytes, red_sha = _make_solid_png((255, 0, 0), size=(64, 64))
     blue_bytes, blue_sha = _make_solid_png((0, 0, 255), size=(64, 64))
@@ -1198,21 +1207,44 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
         grid_thw=(1, 8, 8),
     )
     encoded_image_counts: list[int] = []
+    seen_pixel_dtypes: list[torch.dtype] = []
+    seen_tf32_states: list[tuple[bool | None, bool | None]] = []
     orig_forward = sidecar.vision_model.forward
 
     def _counting_forward(pixel_values, *, grid_thw, **kwargs):
         encoded_image_counts.append(int(grid_thw.shape[0]))
+        seen_pixel_dtypes.append(pixel_values.dtype)
+        seen_tf32_states.append(
+            (
+                getattr(torch.backends.cuda.matmul, "allow_tf32", None),
+                getattr(torch.backends.cudnn, "allow_tf32", None),
+            )
+        )
         return orig_forward(pixel_values, grid_thw=grid_thw, **kwargs)
 
     sidecar.vision_model.forward = _counting_forward  # type: ignore[method-assign]
-    embeds = sidecar.encode_images(
-        [red_img] * 4 + [blue_img] * 4,
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-    )
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        embeds = sidecar.encode_images(
+            [red_img] * 4 + [blue_img] * 4,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
     assert sum(encoded_image_counts) == 2
+    assert seen_pixel_dtypes and all(dt == torch.float32 for dt in seen_pixel_dtypes)
+    assert seen_tf32_states and all(st == (False, False) for st in seen_tf32_states)
     assert embeds[red_sha].shape == (16, 32)
     assert embeds[blue_sha].shape == (16, 32)
+    assert embeds[red_sha].dtype == torch.bfloat16
+    assert embeds[blue_sha].dtype == torch.bfloat16
     assert not torch.equal(embeds[red_sha], embeds[blue_sha])
 
     wrong_grid_img = ImageInput(
