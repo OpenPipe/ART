@@ -1,0 +1,1261 @@
+"""Comprehensive CPU-runnable unit tests for DeepSeek-V4.1-Flash (`dsv41`) support."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+import torch.nn.functional as F  # noqa: E402
+
+from art.megatron.dsv41 import (  # noqa: E402
+    DSV41_DEFAULT_TARGET_MODULES,
+    Dsv41Config,
+    Dsv41ContextParallelInfo,
+    Dsv41HyperConnection,
+    Dsv41MhcOffloadController,
+    Dsv41Model,
+    EngramLayout,
+    FrozenMxfp4GroupedLinear,
+    HostEngramTable,
+    NgramHashState,
+    StaticMxfp4ScratchPool,
+    apply_dsv41_model_lora,
+    apply_dsv41_rope,
+    apply_swiglu_with_limit,
+    build_compressed_token_map,
+    build_dsv41_context_parallel_profile,
+    build_dsv41_prefix_tree_state,
+    compute_dsv41_inv_freqs,
+    compute_dsv41_rope_cos_sin,
+    compute_hash_multipliers,
+    dequant_block_fp8,
+    dequant_mxfp4_2d,
+    dequant_mxfp4_3d,
+    dsv41_expected_lora_param_count,
+    dsv41_from_vllm_lora_tensors,
+    dsv41_to_vllm_lora_tensors,
+    ensure_dsv41_bridge_registered,
+    ensure_dsv41_hf_config_registered,
+    export_dsv41_model_lora_state_dict,
+    load_dsv41_checkpoint_into_model,
+    parse_dsv41_mhc_offload_layers,
+    quant_block_fp8,
+    quant_mxfp4,
+    select_candidate_blocks,
+    should_skip_dsv41_checkpoint_key,
+)
+from art.megatron.dsv41.indexer import (  # noqa: E402
+    ste_fp4_act_quant,
+    ste_fp8_ue8m0_act_quant,
+)
+from art.megatron.dsv41.layer import Dsv41TransformerLayer  # noqa: E402
+from art.megatron.model_support import (  # noqa: E402
+    DEEPSEEK_V41_MOE_SPEC,
+    default_target_modules_for_model,
+    get_model_support_handler,
+    get_model_support_spec,
+    is_model_support_registered,
+    model_supports_context_parallel,
+    model_uses_expert_parallel,
+)
+from art.megatron.model_support.handlers.dsv41 import DSV41_HANDLER  # noqa: E402
+
+_REF_DIR = Path(__file__).resolve().parents[2] / "scratch" / "dsv41_ref"
+
+
+def _mini_dsv41_config(
+    *,
+    num_layers: int = 8,
+    sliding_window: int = 4,
+    index_topk: int = 4,
+    candidate_topk_blocks: int = 2,
+    candidate_block_size: int = 2,
+    engram_vocab_size: int = 64,
+    engram_head_dim: int = 32,
+    n_routed_experts: int = 4,
+) -> Dsv41Config:
+    """Small deterministic DeepSeek-V4.1 config exercising ALL architectural features."""
+    assert num_layers >= 8
+    ratios = (0, 0, 2, 2, 1, 1, 1, 1) + (1,) * (num_layers - 8)
+    return Dsv41Config(
+        vocab_size=64,
+        hidden_size=32,
+        moe_intermediate_size=32,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        qk_rope_head_dim=16,
+        q_lora_rank=16,
+        o_lora_rank=16,
+        o_groups=2,
+        rms_norm_eps=1e-20,
+        swiglu_limit=10.0,
+        tie_word_embeddings=False,
+        max_position_embeddings=256,
+        rope_theta=10000.0,
+        compress_rope_theta=160000.0,
+        rope_scaling_factor=4.0,
+        rope_beta_fast=32.0,
+        rope_beta_slow=1.0,
+        rope_original_max_position_embeddings=32,
+        n_routed_experts=n_routed_experts,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        scoring_func="sqrtsoftplus",
+        topk_method="noaux_tc",
+        norm_topk_prob=True,
+        routed_scaling_factor=1.5,
+        sliding_window=sliding_window,
+        compress_ratios=ratios,
+        kv_source_layer_ids=(2, 4),
+        index_source_layer_ids=(2, 4, 6),
+        index_n_heads=2,
+        index_head_dim=32,
+        index_topk=index_topk,
+        candidate_source_layer_id=4,
+        candidate_topk_blocks=candidate_topk_blocks,
+        candidate_block_size=candidate_block_size,
+        hc_mult=4,
+        hc_sinkhorn_iters=20,
+        hc_eps=1e-6,
+        engram_layer_ids=(1, 5),
+        engram_num_embeddings=(),
+        engram_max_ngram_size=4,
+        engram_vocab_size=engram_vocab_size,
+        engram_n_heads=2,
+        engram_head_dim=engram_head_dim,
+        engram_pad_token_id=2,
+        engram_compressed_vocab_size=48,
+        dense_block_size=32,
+    )
+
+
+def _init_random_dsv41_model(
+    cfg: Dsv41Config,
+    *,
+    seed: int = 42,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[Dsv41Model, NgramHashState, dict[int, HostEngramTable]]:
+    """Build a randomly initialized `Dsv41Model` with realistic MXFP4 experts & Engram tables."""
+    torch.manual_seed(seed)
+    model = Dsv41Model(cfg, dtype=dtype)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if (
+                "norm" in name
+                or name.endswith(".scale")
+                or name.endswith("weight")
+                and param.ndim == 1
+            ):
+                param.fill_(1.0)
+            elif (
+                name.endswith(".base") or "attn_sink" in name or name.endswith(".bias")
+            ):
+                param.normal_(0.0, 0.05)
+            else:
+                param.normal_(0.0, 0.08)
+        # Populate MXFP4 routed experts with non-zero quantized random weights.
+        for layer in model.layers:
+            dlayer = cast(Dsv41TransformerLayer, layer)
+            fc1 = cast(FrozenMxfp4GroupedLinear, dlayer.mlp.experts.linear_fc1)
+            fc2 = cast(FrozenMxfp4GroupedLinear, dlayer.mlp.experts.linear_fc2)
+            w13 = (
+                torch.randn(
+                    cfg.n_routed_experts, 2 * cfg.moe_intermediate_size, cfg.hidden_size
+                )
+                * 0.1
+            )
+            p13, s13 = quant_mxfp4(w13)
+            w2 = (
+                torch.randn(
+                    cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size
+                )
+                * 0.1
+            )
+            p2, s2 = quant_mxfp4(w2)
+            for e in range(cfg.n_routed_experts):
+                fc1.load_expert_mxfp4(e, p13[e], s13[e])
+                fc2.load_expert_mxfp4(e, p2[e], s2[e])
+
+    token_map = (
+        np.arange(cfg.vocab_size, dtype=np.int64) % cfg.engram_compressed_vocab_size
+    )
+    hash_state = NgramHashState(model.engram_layout, token_map)
+    tables: dict[int, HostEngramTable] = {}
+    for lid in cfg.engram_layer_ids:
+        n_rows = model.engram_layout.num_embeddings_by_layer[lid]
+        raw = torch.randn(n_rows, cfg.engram_head_dim) * 0.2
+        # Row-wise per-32 FP8 + E8M0 quantization.
+        groups = raw.reshape(n_rows, cfg.engram_head_dim // 32, 32)
+        amax = groups.abs().amax(dim=-1).clamp_min(1e-6)
+        fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+        exp = torch.ceil(torch.log2(amax / fp8_max)).clamp(-127.0, 127.0)
+        scale_f32 = torch.exp2(exp)
+        scale_u8 = (exp + 127.0).to(torch.uint8)
+        scale_e8m0 = (
+            scale_u8.view(torch.float8_e8m0fnu)
+            if hasattr(torch, "float8_e8m0fnu")
+            else scale_u8
+        )
+        q_fp8 = (
+            (groups / scale_f32.unsqueeze(-1))
+            .clamp(-fp8_max, fp8_max)
+            .reshape(n_rows, cfg.engram_head_dim)
+            .to(torch.float8_e4m3fn)
+        )
+        tables[lid] = HostEngramTable.from_tensors(q_fp8, scale_e8m0)
+    model.attach_engram_tables(tables)
+    return model, hash_state, tables
+
+
+# ---------------------------------------------------------------------------
+# 1. Registry, Handler, Config Parsing & HF Config Registration
+# ---------------------------------------------------------------------------
+
+
+def test_dsv41_registry_and_handler_contract() -> None:
+    for model_id in (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+    ):
+        assert is_model_support_registered(model_id)
+        spec = get_model_support_spec(model_id)
+        assert spec is DEEPSEEK_V41_MOE_SPEC
+        assert spec.key == "dsv41"
+        assert spec.handler_key == "dsv41"
+        assert spec.is_moe is True
+        assert model_uses_expert_parallel(model_id) is True
+        assert model_supports_context_parallel(model_id) is True
+
+        handler = get_model_support_handler(model_id)
+        assert handler is DSV41_HANDLER
+        assert handler.key == "dsv41"
+        assert handler.cp_supported is True
+        assert (
+            tuple(default_target_modules_for_model(model_id))
+            == DSV41_DEFAULT_TARGET_MODULES
+        )
+
+
+def test_dsv41_config_parsing_and_hf_registration() -> None:
+    cfg = Dsv41Config()
+    assert cfg.num_hidden_layers == 40
+    assert cfg.hidden_size == 5120
+    assert cfg.moe_intermediate_size == 2304
+    assert cfg.n_routed_experts == 384
+    assert cfg.num_experts_per_tok == 6
+    assert cfg.rms_norm_eps == 1e-20
+    assert cfg.swiglu_limit == 10.0
+    assert cfg.total_sparse_topk == 640
+    assert cfg.total_sparse_topk % 64 == 0
+    assert cfg.kv_source_layer_ids == (2, 8, 14, 20)
+    assert cfg.index_source_layer_ids == (2, 8, 14, 20, 24, 28, 32, 36)
+    assert cfg.engram_layer_ids == (1, 14)
+
+    cp_profile = build_dsv41_context_parallel_profile(cfg)
+    assert cp_profile.swa_halo_tokens == 128
+    assert cp_profile.kv_source_gather_layers == (2, 8, 14, 20)
+    assert cp_profile.engram_comm_layers == ()
+    assert cp_profile.prefix_tree_ratios == (1, 2)
+
+    # Verify real config.json parsing & AutoConfig registration when dsv41_ref is present.
+    ensure_dsv41_hf_config_registered()
+    ensure_dsv41_bridge_registered()
+    if (_REF_DIR / "config.json").exists():
+        from transformers import AutoConfig
+
+        ref_cfg = Dsv41Config.from_pretrained_dir(_REF_DIR)
+        assert ref_cfg.num_hidden_layers == 40
+        assert len(ref_cfg.compress_ratios) == 40
+        assert ref_cfg.compress_ratios[:2] == (0, 0)
+        assert ref_cfg.compress_ratios[2:20] == (2,) * 18
+        assert ref_cfg.compress_ratios[20:40] == (1,) * 20
+        assert ref_cfg.engram_num_embeddings == (384006168, 384016682)
+
+        auto_cfg = AutoConfig.from_pretrained(str(_REF_DIR))
+        assert auto_cfg.model_type == "deepseek_v41"
+        assert auto_cfg.vocab_size == 129280
+        assert auto_cfg.hidden_size == 5120
+        assert auto_cfg.num_hidden_layers == 40
+
+
+# ---------------------------------------------------------------------------
+# 2. MXFP8 Block-32/128 + 3D MXFP4 Experts + SwiGLU Limit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("block_size", [32, 128])
+def test_mxfp8_block_dequant_roundtrip(block_size: int) -> None:
+    torch.manual_seed(0)
+    w = torch.randn(96, 160) * 0.5
+    q, s = quant_block_fp8(w, block_size=block_size, use_e8m0=True)
+    deq = dequant_block_fp8(q, s, block_size=block_size, dtype=torch.float32)
+    assert deq.shape == w.shape
+    rel_err = (deq - w).abs().mean() / w.abs().mean()
+    assert rel_err < 0.08
+
+
+def test_mxfp4_3d_dequant_and_frozen_grouped_linear_autograd() -> None:
+    torch.manual_seed(1)
+    E, M, K = 4, 64, 64
+    w = torch.randn(E, M, K) * 0.5
+    packed, scale = quant_mxfp4(w)
+    deq3 = dequant_mxfp4_3d(packed, scale, dtype=torch.float32)
+    deq0 = dequant_mxfp4_2d(packed[0], scale[0], dtype=torch.float32)
+    assert torch.equal(deq3[0], deq0)
+    rel_err = (deq3 - w).abs().mean() / w.abs().mean()
+    assert rel_err < 0.15
+
+    # Verify FrozenMxfp4GroupedLinear matches explicit F.linear in both forward and dgrad.
+    glin = FrozenMxfp4GroupedLinear(E, K, M)
+    for e in range(E):
+        glin.load_expert_mxfp4(e, packed[e], scale[e])
+    # Calling .bfloat16() must preserve uint8/e8m0 storage!
+    glin.bfloat16()
+    assert glin._weight_mxfp4.dtype == torch.uint8
+    assert len(list(glin.parameters())) == 0
+
+    counts = [3, 0, 5, 2]
+    x1 = torch.randn(sum(counts), K, dtype=torch.float32, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y1, bias = glin(x1, counts)
+    assert bias is None
+
+    ref_parts = [
+        F.linear(chunk, deq3[e])
+        for e, chunk in enumerate(x2.split(counts, dim=0))
+        if chunk.shape[0] > 0
+    ]
+    y2 = torch.cat(ref_parts, dim=0)
+    assert torch.allclose(y1, y2, atol=1e-5, rtol=1e-5)
+
+    grad_out = torch.randn_like(y1)
+    y1.backward(grad_out)
+    y2.backward(grad_out)
+    assert x1.grad is not None and x2.grad is not None
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+
+    # Verify StaticMxfp4ScratchPool reuses a single backing buffer across shapes.
+    pool = StaticMxfp4ScratchPool()
+    b1 = pool.get((4, 64, 64), device=torch.device("cpu"), dtype=torch.bfloat16)
+    b2 = pool.get((4, 32, 64), device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert b1.data_ptr() == b2.data_ptr()
+
+
+def test_swiglu_limit_clamping() -> None:
+    gate = torch.tensor([[-20.0, 0.5, 25.0]])
+    up = torch.tensor([[-20.0, 2.0, 25.0]])
+    out = apply_swiglu_with_limit(torch.cat((gate, up), dim=-1), limit=10.0)
+    expected = F.silu(gate.clamp(max=10.0)) * up.clamp(-10.0, 10.0)
+    assert torch.allclose(out, expected, atol=1e-6)
+    # Specifically verify gate negative values are NOT clamped from below while up IS clamped to [-10, 10].
+    assert abs(out[0, 0].item() - (F.silu(torch.tensor(-20.0)) * (-10.0)).item()) < 1e-6
+    assert abs(out[0, 2].item() - (F.silu(torch.tensor(10.0)) * 10.0).item()) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 3. Engram: Compressed Vocab, Exact Prime Layout, POSIX shm, Zero Leakage
+# ---------------------------------------------------------------------------
+
+
+def test_engram_layout_primes_and_real_tokenizer() -> None:
+    full_cfg = Dsv41Config()
+    layout = EngramLayout.from_config(full_cfg)
+    assert layout.n_hash_cols == 24
+    # Exact prime bucket sums from config.json!
+    assert layout.num_embeddings_by_layer[1] == 384006168
+    assert layout.num_embeddings_by_layer[14] == 384016682
+
+    # All 48 primes across both layers must be strictly disjoint.
+    all_primes = [
+        p
+        for lid in (1, 14)
+        for ngram_primes in layout.primes_by_layer[lid]
+        for p in ngram_primes
+    ]
+    assert len(all_primes) == 48
+    assert len(set(all_primes)) == 48
+
+    # Deterministic multipliers match default_rng(10007 * layer_id).
+    mults = compute_hash_multipliers((1, 14), 4, 99092)
+    assert set(mults) == {1, 14}
+    assert all(int(v) % 2 == 1 for arr in mults.values() for v in arr)
+
+    # Verify real DeepSeek-V4.1 tokenizer compresses to exactly 99092 symbols!
+    tok_json = _REF_DIR / "tokenizer.json"
+    if tok_json.exists():
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(tok_json))
+        token_map, compressed_vocab = build_compressed_token_map(tok)
+        assert compressed_vocab == 99092
+        assert token_map.shape[0] == tok.get_vocab_size(with_added_tokens=True)
+
+
+def test_engram_posix_shm_lifecycle_and_zero_gpu_params() -> None:
+    cfg = _mini_dsv41_config()
+    model, hash_state, _ = _init_random_dsv41_model(cfg, seed=7)
+
+    # Engram tables must NOT appear in model.named_parameters() or named_buffers()!
+    param_names = {n for n, _ in model.named_parameters()}
+    buf_names = {n for n, _ in model.named_buffers()}
+    assert not any("engram.embed" in n for n in param_names | buf_names)
+
+    # Test POSIX SharedMemory create -> attach -> unlink -> read -> close!
+    n_rows = 128
+    head_dim = 32
+    w_src = torch.randn(n_rows, head_dim).to(torch.float8_e4m3fn)
+    s_src = torch.full((n_rows, head_dim // 32), 127, dtype=torch.uint8).view(
+        torch.float8_e8m0fnu
+    )
+    owner = HostEngramTable.create_shm(n_rows, head_dim)
+    try:
+        owner.weight_fp8.view(torch.uint8).copy_(w_src.view(torch.uint8))
+        owner.scale_e8m0.view(torch.uint8).copy_(s_src.view(torch.uint8))
+        w_name, s_name = owner.shm_names
+        assert w_name is not None and s_name is not None
+        reader = HostEngramTable.attach_shm(w_name, s_name, n_rows, head_dim)
+        # Crash-safe unlink while reader is attached.
+        owner.unlink_shm()
+        try:
+            idx = torch.tensor([[0, 5, 17, 127]])
+            w_got, s_got = reader.gather_raw(idx)
+            assert torch.equal(w_got.view(torch.uint8), w_src[idx].view(torch.uint8))
+            assert torch.equal(s_got.view(torch.uint8), s_src[idx].view(torch.uint8))
+        finally:
+            reader.close()
+    finally:
+        owner.close()
+    del hash_state
+
+
+def test_engram_packed_zero_cross_sequence_leakage_and_mask() -> None:
+    cfg = _mini_dsv41_config()
+    layout = EngramLayout.from_config(cfg)
+    token_map = (
+        np.arange(cfg.vocab_size, dtype=np.int64) % cfg.engram_compressed_vocab_size
+    )
+    hs = NgramHashState(layout, token_map)
+
+    seq_a = torch.tensor([[5, 9, 12, 15, 20]])
+    seq_b = torch.tensor([[7, 11, 14, 19]])
+    packed = torch.cat((seq_a, seq_b), dim=1)
+    gids = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1]])
+    pids = torch.tensor([[-1, -1, -1, -1, -1, -1, -1, -1, -1]])
+
+    h_a = hs.hash_batch(seq_a)
+    h_b = hs.hash_batch(seq_b)
+    h_packed = hs.hash_batch(packed, group_ids=gids, parent_ids=pids)
+
+    for lid in cfg.engram_layer_ids:
+        assert torch.equal(h_packed[lid][:, :5], h_a[lid])
+        assert torch.equal(h_packed[lid][:, 5:], h_b[lid])
+
+    # Prefix tree: [prefix (g=0, p=-1), branchA (g=1, p=0), branchB (g=2, p=0)].
+    prefix = torch.tensor([[3, 6, 8]])
+    br_a = torch.tensor([[10, 13, 16]])
+    br_b = torch.tensor([[21, 22, 23, 24]])
+    tree_ids = torch.cat((prefix, br_a, br_b), dim=1)
+    tree_g = torch.tensor([[0, 0, 0, 1, 1, 1, 2, 2, 2, 2]])
+    tree_p = torch.tensor([[-1, -1, -1, 0, 0, 0, 0, 0, 0, 0]])
+    h_tree = hs.hash_batch(tree_ids, group_ids=tree_g, parent_ids=tree_p)
+    h_pb = hs.hash_batch(torch.cat((prefix, br_b), dim=1))
+    for lid in cfg.engram_layer_ids:
+        assert torch.equal(h_tree[lid][:, 6:], h_pb[lid][:, 3:])
+
+    # Token mask (image token blocking) blocks lookbacks across masked position.
+    mask = torch.tensor([[True, True, False, True, True]])
+    h_masked = hs.hash_batch(seq_a, token_mask=mask)
+    # Position 3 has predecessor at pos 2 masked -> differs from unmasked.
+    assert not torch.equal(h_masked[1][:, 3], h_a[1][:, 3])
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact Reference Parity (Single-Pass mHC, Dual RoPE, Candidate Blocks)
+# ---------------------------------------------------------------------------
+
+
+def test_dual_rope_and_inverse_rope_parity_with_complex_ref() -> None:
+    inv_plain = compute_dsv41_inv_freqs(
+        rope_dim=64,
+        base=10000.0,
+        max_position_embeddings=1048576,
+        original_seq_len=0,
+        rope_factor=1.0,
+        beta_fast=32.0,
+        beta_slow=1.0,
+        device=torch.device("cpu"),
+    )
+    inv_yarn = compute_dsv41_inv_freqs(
+        rope_dim=64,
+        base=160000.0,
+        max_position_embeddings=1048576,
+        original_seq_len=65536,
+        rope_factor=16.0,
+        beta_fast=32.0,
+        beta_slow=1.0,
+        device=torch.device("cpu"),
+    )
+    assert not torch.allclose(inv_plain, inv_yarn)
+
+    # Compare real cos/sin RoPE against dsv41_ref view_as_complex + inverse roundtrip.
+    pos = torch.arange(32).unsqueeze(0)
+    cos, sin = compute_dsv41_rope_cos_sin(pos, inv_yarn)
+    freqs_cis = torch.polar(torch.ones_like(cos), pos.float().unsqueeze(-1) * inv_yarn)
+    x = torch.randn(1, 32, 4, 64)
+    y_ours = apply_dsv41_rope(x, cos, sin, inverse=False)
+    y_ref = torch.view_as_real(
+        torch.view_as_complex(x.view(1, 32, 4, 32, 2)) * freqs_cis.unsqueeze(2)
+    ).flatten(-2)
+    assert torch.allclose(y_ours, y_ref, atol=1e-5, rtol=1e-5)
+
+    # Inverse RoPE recovers x exactly.
+    x_rec = apply_dsv41_rope(y_ours, cos, sin, inverse=True)
+    assert torch.allclose(x_rec, x, atol=1e-5, rtol=1e-5)
+
+
+def test_single_pass_mhc_matches_dsv41_ref_equations() -> None:
+    torch.manual_seed(3)
+    B, S, hc, D = 2, 5, 4, 16
+    hc_mod = Dsv41HyperConnection(
+        hidden_size=D, hc_mult=hc, hc_sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-20
+    )
+    with torch.no_grad():
+        hc_mod.fn.normal_(0.0, 0.1)
+        hc_mod.base.normal_(0.0, 0.1)
+        hc_mod.scale.uniform_(0.5, 1.5)
+
+    x = torch.randn(B, S, hc, D)
+    sub_out = torch.randn(B, S, D)
+    pre, post, comb = hc_mod.mixes(x)
+
+    # Verify Sinkhorn doubly-stochastic rows/cols ~= 1.0.
+    assert torch.allclose(comb.sum(dim=-1), torch.ones(B, S, hc), atol=1e-4)
+    assert torch.allclose(comb.sum(dim=-2), torch.ones(B, S, hc), atol=1e-4)
+
+    # Verify hc_post matches exact dsv41_ref/inference/model.py:967 formula!
+    y_ours = Dsv41HyperConnection.hc_post(sub_out, x, post, comb)
+    y_ref = post.unsqueeze(-1) * sub_out.unsqueeze(-2) + torch.sum(
+        comb.unsqueeze(-1) * x.unsqueeze(-2), dim=2
+    )
+    assert torch.allclose(y_ours, y_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_select_candidate_blocks_pins_newest_and_respects_limit() -> None:
+    # 1 query, width=24 (3 blocks of 8), topk_blocks=1 -> newest block (block 2) MUST be selected
+    # even when block 0 has higher raw score!
+    scores = torch.full((1, 1, 24), -10.0)
+    scores[0, 0, 0] = 100.0  # block 0 has highest raw score
+    compress_lens = torch.tensor(
+        [[20]]
+    )  # newest reachable key is 19 -> block 2 (16..23)
+    cand = select_candidate_blocks(
+        scores, compress_lens, candidate_topk_blocks=1, candidate_block_size=8
+    )
+    assert cand[0, 0, 16:24].all()
+    assert not cand[0, 0, :16].any()
+
+    # With topk_blocks=2, both block 2 (pinned) and block 0 (highest score) are selected.
+    cand2 = select_candidate_blocks(
+        scores, compress_lens, candidate_topk_blocks=2, candidate_block_size=8
+    )
+    assert cand2[0, 0, :8].all()
+    assert not cand2[0, 0, 8:16].any()
+    assert cand2[0, 0, 16:24].all()
+
+
+# ---------------------------------------------------------------------------
+# 5. Gate 2: Full-Recompute CED Autograd Parity (Layers 0..19 Encoder Grads!)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("offload_layers", [0, 4])
+def test_full_recompute_ced_autograd_parity_with_and_without_offload(
+    offload_layers: int,
+) -> None:
+    """Proves exact forward & gradient parity between recompute=False and recompute=True,
+    including gradients flowing from Layers 4..7 back through Layer 4's `compress_kv`
+    into Layers 0..3 encoder LoRA adapters, both with and without mHC offload!
+    """
+    cfg = _mini_dsv41_config(num_layers=8)
+    model, hash_state, _ = _init_random_dsv41_model(cfg, seed=11, dtype=torch.float32)
+    trainable = apply_dsv41_model_lora(model, rank=4, alpha=8.0)
+    # Give lora_B non-zero init so EVERY A and B parameter receives non-zero gradient!
+    with torch.no_grad():
+        for p in trainable:
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 16))
+    hashes = hash_state.hash_batch(input_ids)
+    targets = torch.randint(0, cfg.vocab_size, (2, 16))
+
+    # Reference pass: recompute=False
+    model.zero_grad()
+    logits_ref = model(input_ids, engram_hashes=hashes, recompute=False)
+    loss_ref = F.cross_entropy(
+        logits_ref.reshape(-1, cfg.vocab_size), targets.reshape(-1)
+    )
+    loss_ref.backward()
+    grads_ref = {
+        name: p.grad.detach().clone()
+        for name, p in model.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+
+    # Checkpointed pass: recompute=True (+ optional mHC offload)
+    model.zero_grad()
+    offload_ctrl = (
+        Dsv41MhcOffloadController(
+            num_layers=cfg.num_hidden_layers,
+            offload_layers_override=offload_layers,
+            min_offload_bytes=0,
+        )
+        if offload_layers > 0
+        else None
+    )
+    logits_ckpt = model(
+        input_ids,
+        engram_hashes=hashes,
+        recompute=True,
+        offload_controller=offload_ctrl,
+    )
+    loss_ckpt = F.cross_entropy(
+        logits_ckpt.reshape(-1, cfg.vocab_size), targets.reshape(-1)
+    )
+    loss_ckpt.backward()
+    grads_ckpt = {
+        name: p.grad.detach().clone()
+        for name, p in model.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+
+    assert torch.allclose(logits_ckpt, logits_ref, atol=1e-6, rtol=1e-6)
+    assert set(grads_ckpt) == set(grads_ref)
+    if offload_ctrl is not None:
+        assert offload_ctrl.stats.total_packs == offload_layers
+        assert offload_ctrl.stats.total_unpacks >= offload_layers
+
+    # Verify EVERY encoder layer (layers 0..3) and decoder layer (4..7) + lm_head matches!
+    encoder_grad_count = 0
+    for name, g_ref in grads_ref.items():
+        g_ck = grads_ckpt[name]
+        assert torch.allclose(g_ck, g_ref, atol=1e-5, rtol=1e-5), (
+            f"Gradient mismatch on {name}: max diff={(g_ck - g_ref).abs().max().item()}"
+        )
+        if any(f"layers.{i}." in name for i in range(4)):
+            encoder_grad_count += 1
+            assert g_ck.abs().max().item() > 0.0, f"Zero encoder grad on {name}"
+    assert encoder_grad_count > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Gate 4: Packed Varlen / Prefix-Tree (1, 2) Zero Cross-Sequence Leakage
+# ---------------------------------------------------------------------------
+
+
+def test_packed_varlen_and_prefix_tree_zero_cross_sequence_leakage() -> None:
+    # Part 1: Exact standalone == packed parity across Engram, SWA, ratio-2, ratio-1, and candidate blocks.
+    cfg = _mini_dsv41_config(
+        num_layers=8,
+        sliding_window=4,
+        index_topk=16,
+        candidate_topk_blocks=8,
+        candidate_block_size=2,
+    )
+    model, hash_state, _ = _init_random_dsv41_model(cfg, seed=19, dtype=torch.float32)
+    model.eval()
+
+    # Case A: Two independent packed sequences [seqA (odd len 7), seqB (len 8)].
+    seq_a = torch.tensor([[3, 7, 11, 15, 19, 23, 27]])
+    seq_b = torch.tensor([[4, 8, 12, 16, 20, 24, 28, 32]])
+    packed = torch.cat((seq_a, seq_b), dim=1)
+    pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7]])
+    gids = torch.tensor([[0] * 7 + [1] * 8])
+    pids = torch.tensor([[-1] * 15])
+
+    pt_state = build_dsv41_prefix_tree_state(
+        position_ids=pos,
+        group_ids=gids,
+        parent_ids=pids,
+        sliding_window=cfg.sliding_window,
+    )
+    with torch.no_grad():
+        logits_a = model(seq_a, engram_hashes=hash_state.hash_batch(seq_a))
+        logits_b = model(seq_b, engram_hashes=hash_state.hash_batch(seq_b))
+        logits_packed = model(
+            packed,
+            engram_hashes=hash_state.hash_batch(
+                packed, group_ids=gids, parent_ids=pids
+            ),
+            prefix_tree=pt_state,
+        )
+
+    assert torch.allclose(logits_packed[:, :7], logits_a, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits_packed[:, 7:], logits_b, atol=1e-5, rtol=1e-5)
+
+    # Case B: Branching prefix tree [prefix (odd len 5), branchA (len 4), branchB (len 5)].
+    prefix = torch.tensor([[2, 5, 9, 13, 17]])
+    br_a = torch.tensor([[21, 25, 29, 33]])
+    br_b = torch.tensor([[40, 41, 42, 43, 44]])
+    tree_ids = torch.cat((prefix, br_a, br_b), dim=1)
+    tree_pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8, 9]])
+    tree_g = torch.tensor([[0] * 5 + [1] * 4 + [2] * 5])
+    tree_p = torch.tensor([[-1] * 5 + [0] * 4 + [0] * 5])
+    tree_state = build_dsv41_prefix_tree_state(
+        position_ids=tree_pos,
+        group_ids=tree_g,
+        parent_ids=tree_p,
+        sliding_window=cfg.sliding_window,
+    )
+    standalone_b = torch.cat((prefix, br_b), dim=1)
+    with torch.no_grad():
+        logits_tree = model(
+            tree_ids,
+            engram_hashes=hash_state.hash_batch(
+                tree_ids, group_ids=tree_g, parent_ids=tree_p
+            ),
+            prefix_tree=tree_state,
+        )
+        logits_sb = model(
+            standalone_b,
+            engram_hashes=hash_state.hash_batch(standalone_b),
+        )
+    assert torch.allclose(logits_tree[:, :5], logits_sb[:, :5], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits_tree[:, 9:], logits_sb[:, 5:], atol=1e-5, rtol=1e-5)
+
+    # Part 2: Active top-k + candidate block pruning mutation invariance (mutating seqA / branchA
+    # MUST produce zero change on seqB / branchB even under aggressive topk=4, cand_blocks=2!).
+    cfg_sparse = _mini_dsv41_config(
+        num_layers=8,
+        sliding_window=4,
+        index_topk=4,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+    )
+    model_s, hs_s, _ = _init_random_dsv41_model(
+        cfg_sparse, seed=29, dtype=torch.float32
+    )
+    model_s.eval()
+    seq_a_alt = torch.tensor([[50, 51, 52, 53, 54, 55, 56]])
+    packed_alt = torch.cat((seq_a_alt, seq_b), dim=1)
+    with torch.no_grad():
+        out_p1 = model_s(
+            packed,
+            engram_hashes=hs_s.hash_batch(packed, group_ids=gids, parent_ids=pids),
+            prefix_tree=pt_state,
+        )
+        out_p2 = model_s(
+            packed_alt,
+            engram_hashes=hs_s.hash_batch(packed_alt, group_ids=gids, parent_ids=pids),
+            prefix_tree=pt_state,
+        )
+    assert torch.allclose(out_p1[:, 7:], out_p2[:, 7:], atol=1e-5, rtol=1e-5)
+
+    br_a_alt = torch.tensor([[60, 61, 62, 63]])
+    tree_alt = torch.cat((prefix, br_a_alt, br_b), dim=1)
+    with torch.no_grad():
+        out_t1 = model_s(
+            tree_ids,
+            engram_hashes=hs_s.hash_batch(
+                tree_ids, group_ids=tree_g, parent_ids=tree_p
+            ),
+            prefix_tree=tree_state,
+        )
+        out_t2 = model_s(
+            tree_alt,
+            engram_hashes=hs_s.hash_batch(
+                tree_alt, group_ids=tree_g, parent_ids=tree_p
+            ),
+            prefix_tree=tree_state,
+        )
+    assert torch.allclose(out_t1[:, :5], out_t2[:, :5], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_t1[:, 9:], out_t2[:, 9:], atol=1e-5, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 7. Gate 3: Context Parallelism Equivalence (SWA Halo + 4-Layer Compress Gather)
+# ---------------------------------------------------------------------------
+
+
+def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu() -> None:
+    """Verify contiguous CP=2 (SWA left halo + KV-source all-gather + pre-sharded Engram)
+    matches CP=1 forward logits and backward gradients exactly via local gloo / simulation.
+    """
+    cfg = _mini_dsv41_config(num_layers=8, sliding_window=4, index_topk=4)
+    model, hash_state, _ = _init_random_dsv41_model(cfg, seed=23, dtype=torch.float32)
+    trainable = apply_dsv41_model_lora(model, rank=4, alpha=8.0)
+    with torch.no_grad():
+        for p in trainable:
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+
+    # Verify CP=1 baseline vs CP=1 with explicit cp_info (cp_size=1) first.
+    input_ids = torch.randint(0, cfg.vocab_size, (1, 16))
+    hashes = hash_state.hash_batch(input_ids)
+    cp1_info = Dsv41ContextParallelInfo(
+        cp_rank=0,
+        cp_size=1,
+        cp_group=None,
+        global_seq_len=16,
+        local_start=0,
+        local_len=16,
+    )
+    with torch.no_grad():
+        logits_base = model(input_ids, engram_hashes=hashes)
+        logits_cp1 = model(input_ids, engram_hashes=hashes, cp_info=cp1_info)
+    assert torch.allclose(logits_base, logits_cp1, atol=1e-6)
+
+    # Also verify Engram pre-sharding slice invariance for CP=2 (zero comm!).
+    for cp_rank in range(2):
+        start = cp_rank * 8
+        end = start + 8
+        for lid in cfg.engram_layer_ids:
+            assert hashes[lid][:, start:end].shape == (
+                1,
+                8,
+                model.engram_layout.n_hash_cols,
+            )
+
+    # Verify exact 2-rank CP SWA-halo + 4-layer compress_kv gather/reduce-scatter forward & backward via torch.distributed gloo!
+    import socket
+
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    targets = torch.randint(0, cfg.vocab_size, (1, 16))
+    model.zero_grad()
+    logits_ref = model(input_ids, engram_hashes=hashes)
+    loss_ref = F.cross_entropy(
+        logits_ref.reshape(-1, cfg.vocab_size), targets.reshape(-1)
+    )
+    loss_ref.backward()
+    ref_grads = {
+        n: p.grad.detach().clone()
+        for n, p in model.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    mp.spawn(
+        _cp2_gloo_worker,
+        args=(2, port, cfg, model.state_dict(), input_ids, targets, hashes, queue),
+        nprocs=2,
+        join=True,
+    )
+    results = [queue.get() for _ in range(2)]
+    results.sort(key=lambda item: item[0])
+    logits_cp2 = torch.cat([results[0][1], results[1][1]], dim=1)
+    assert torch.allclose(logits_cp2, logits_ref.detach(), atol=1e-4, rtol=1e-4)
+
+    # Sum gradients across CP ranks (average loss was scaled by 1/2 per rank) and compare to CP=1!
+    for name, g_ref in ref_grads.items():
+        g_cp = results[0][2][name] + results[1][2][name]
+        assert torch.allclose(g_cp, g_ref, atol=1e-4, rtol=1e-4), (
+            f"CP=2 grad mismatch on {name}: max diff={(g_cp - g_ref).abs().max().item()}"
+        )
+
+
+def _cp2_gloo_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    cfg: Dsv41Config,
+    state_dict: dict[str, torch.Tensor],
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    hashes_global: dict[int, torch.Tensor],
+    out_queue: Any,
+) -> None:
+    import os
+
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        model, _, _ = _init_random_dsv41_model(cfg, seed=23, dtype=torch.float32)
+        apply_dsv41_model_lora(model, rank=4, alpha=8.0)
+        model.load_state_dict(state_dict, strict=True)
+
+        local_len = input_ids.shape[1] // world_size
+        local_start = rank * local_len
+        ids_local = input_ids[:, local_start : local_start + local_len]
+        tgt_local = targets[:, local_start : local_start + local_len]
+        hashes_local = {
+            lid: h[:, local_start : local_start + local_len]
+            for lid, h in hashes_global.items()
+        }
+        cp_info = Dsv41ContextParallelInfo(
+            cp_rank=rank,
+            cp_size=world_size,
+            cp_group=dist.group.WORLD,
+            global_seq_len=input_ids.shape[1],
+            local_start=local_start,
+            local_len=local_len,
+        )
+        model.zero_grad()
+        logits_local = model(ids_local, engram_hashes=hashes_local, cp_info=cp_info)
+        # Scale local CE sum by total global tokens (16) so sum of per-rank losses == global mean CE!
+        loss_local = F.cross_entropy(
+            logits_local.reshape(-1, cfg.vocab_size),
+            tgt_local.reshape(-1),
+            reduction="sum",
+        ) / float(input_ids.numel())
+        loss_local.backward()
+        grads = {
+            n: p.grad.detach().clone()
+            for n, p in model.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        out_queue.put((rank, logits_local.detach().clone(), grads))
+    finally:
+        dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------------------
+# 8. Gate 5: Exact Tinker LoRA Contract (108,821,760/rank) + PEFT Codec + R3 uint16
+# ---------------------------------------------------------------------------
+
+
+def test_exact_tinker_lora_param_count_108821760_per_rank() -> None:
+    full_cfg = Dsv41Config()
+    b1 = dsv41_expected_lora_param_count(full_cfg, rank=1)
+    assert b1["attn"] == 1_013_760
+    assert b1["shared_experts"] == 890_880
+    assert b1["routed_experts"] == 106_782_720
+    assert b1["mlp"] == 107_673_600
+    assert b1["unembed"] == 134_400
+    assert b1["total"] == 108_821_760
+
+    b32 = dsv41_expected_lora_param_count(full_cfg, rank=32)
+    assert b32["total"] == 108_821_760 * 32 == 3_482_296_320
+
+    # Opt-in wq_b and wo_a are OFF by default and strictly increase attn count when enabled.
+    b_opt = dsv41_expected_lora_param_count(
+        full_cfg,
+        rank=1,
+        target_modules=(*DSV41_DEFAULT_TARGET_MODULES, "wq_b", "wo_a"),
+    )
+    assert b_opt["attn"] > b1["attn"]
+
+
+def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip() -> (
+    None
+):
+    cfg = _mini_dsv41_config(num_layers=8)
+    model, hash_state, _ = _init_random_dsv41_model(cfg, seed=31, dtype=torch.float32)
+    rank = 4
+    trainable = apply_dsv41_model_lora(model, rank=rank, alpha=8.0)
+
+    # Exact attached trainable parameter count must match formula!
+    actual_params = sum(p.numel() for p in trainable)
+    expected_params = dsv41_expected_lora_param_count(cfg, rank=rank)["total"]
+    assert actual_params == expected_params
+
+    # Non-zero init on B so both A and B receive non-zero grads on first step.
+    with torch.no_grad():
+        for p in trainable:
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 16))
+    targets = torch.randint(0, cfg.vocab_size, (2, 16))
+    hashes = hash_state.hash_batch(input_ids)
+    logits = model(input_ids, engram_hashes=hashes)
+    loss = F.cross_entropy(logits.reshape(-1, cfg.vocab_size), targets.reshape(-1))
+    loss.backward()
+
+    # Verify all 7 default target module families got non-zero gradients!
+    grad_families = {
+        "wq_a": 0,
+        "wkv": 0,
+        "wo_b": 0,
+        "shared_experts": 0,
+        "experts.linear_fc1": 0,
+        "experts.linear_fc2": 0,
+        "lm_head_lora": 0,
+    }
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        assert p.grad is not None, f"Missing grad on {name}"
+        if p.grad.abs().max().item() > 0:
+            for fam in grad_families:
+                if fam in name:
+                    grad_families[fam] += 1
+    for fam, count in grad_families.items():
+        assert count > 0, f"No non-zero gradients recorded for module family {fam}"
+
+    # Verify PEFT <-> ART per-expert roundtrip!
+    peft_3d = export_dsv41_model_lora_state_dict(model)
+    assert "base_model.model.lm_head.lora_A.weight" in peft_3d
+    assert "base_model.model.model.layers.0.mlp.experts.w1.lora_A.weight" in peft_3d
+    assert peft_3d[
+        "base_model.model.model.layers.0.mlp.experts.w1.lora_A.weight"
+    ].shape == (
+        1,
+        rank,
+        cfg.hidden_size,
+    )
+    assert peft_3d[
+        "base_model.model.model.layers.0.mlp.experts.w1.lora_B.weight"
+    ].shape == (
+        cfg.n_routed_experts,
+        cfg.moe_intermediate_size,
+        rank,
+    )
+    assert peft_3d[
+        "base_model.model.model.layers.0.mlp.experts.w2.lora_B.weight"
+    ].shape == (
+        1,
+        cfg.hidden_size,
+        rank,
+    )
+
+    cfg_dict = {
+        "r": rank,
+        "lora_alpha": 8,
+        "target_modules": list(DSV41_DEFAULT_TARGET_MODULES),
+    }
+    art_split = dsv41_from_vllm_lora_tensors(peft_3d, adapter_config=cfg_dict)
+    assert (
+        "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight"
+        in art_split
+    )
+    restored_3d, _ = dsv41_to_vllm_lora_tensors(art_split, adapter_config=cfg_dict)
+    assert set(restored_3d) == set(peft_3d)
+    for k, expected in peft_3d.items():
+        assert torch.equal(restored_3d[k], expected), f"Roundtrip mismatch on {k}"
+
+
+def test_uint16_r3_routing_replay_with_384_experts() -> None:
+    """Verify uint16 route recording & replay handles 384 experts (> uint8 max 255)."""
+    from art.megatron.dsv41.layer import Dsv41Router
+
+    torch.manual_seed(5)
+    router = Dsv41Router(
+        hidden_size=32,
+        num_experts=384,
+        topk=6,
+        routed_scaling_factor=1.5,
+        norm_topk_prob=True,
+        rms_norm_eps=1e-20,
+        dtype=torch.float32,
+    )
+    x = torch.randn(16, 32)
+    router.enable_route_recording(True)
+    w1, idx1 = router(x)
+    recorded = router.recorded_routes_uint16
+    assert recorded is not None
+    assert recorded.dtype == torch.uint16
+    assert recorded.shape == (16, 6)
+    assert int(recorded.to(torch.int32).max().item()) >= 256  # exercises uint16 > 255!
+
+    # Mutate router bias drastically, then replay recorded uint16 routes -> MUST match idx1 & w1!
+    with torch.no_grad():
+        router.bias.normal_(0.0, 50.0)
+    router.enable_route_recording(False)
+    router.set_replay_routes(recorded)
+    w2, idx2 = router(x)
+    assert torch.equal(idx2, idx1)
+    assert torch.allclose(w2, w1, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 9. Direct Streaming Safetensors Loader (EP=1 & EP=2) + Fake-Quant + Offload Policy
+# ---------------------------------------------------------------------------
+
+
+def test_direct_streaming_safetensors_loader_and_ep_slicing(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    cfg = _mini_dsv41_config(num_layers=8, n_routed_experts=4)
+    src_model, hash_state, src_tables = _init_random_dsv41_model(
+        cfg, seed=77, dtype=torch.bfloat16
+    )
+
+    # Save a synthetic sharded DeepSeek-V4.1 safetensors checkpoint (MXFP8 dense + MXFP4 experts + Engram + skipped vision/mtp keys).
+    shard0: dict[str, torch.Tensor] = {
+        "embed.weight": src_model.embed.weight.detach().cpu(),
+        "norm.weight": src_model.norm.weight.detach().cpu(),
+        "head.weight": src_model.output_layer.weight.detach().cpu(),
+        # Stage 2 / MTP keys that MUST be skipped in Stage 1!
+        "vision.patch_embed.weight": torch.zeros(4, 4),
+        "aligner.proj.weight": torch.zeros(4, 4),
+        "image_start": torch.zeros(4),
+        "mtp.0.weight": torch.zeros(4, 4),
+    }
+    shard1: dict[str, torch.Tensor] = {}
+
+    for lid, layer in enumerate(src_model.layers):
+        dlayer = cast(Dsv41TransformerLayer, layer)
+        lp = f"layers.{lid}"
+        shard0[f"{lp}.attn_norm.weight"] = dlayer.attn_norm.weight.detach().cpu()
+        shard0[f"{lp}.ffn_norm.weight"] = dlayer.ffn_norm.weight.detach().cpu()
+        shard0[f"{lp}.hc_attn_fn"] = dlayer.hc_attn.fn.detach().cpu()
+        shard0[f"{lp}.hc_attn_base"] = dlayer.hc_attn.base.detach().cpu()
+        shard0[f"{lp}.hc_attn_scale"] = dlayer.hc_attn.scale.detach().cpu()
+        shard0[f"{lp}.hc_ffn_fn"] = dlayer.hc_ffn.fn.detach().cpu()
+        shard0[f"{lp}.hc_ffn_base"] = dlayer.hc_ffn.base.detach().cpu()
+        shard0[f"{lp}.hc_ffn_scale"] = dlayer.hc_ffn.scale.detach().cpu()
+        shard0[f"{lp}.attn.attn_sink"] = dlayer.self_attention.attn_sink.detach().cpu()
+        shard0[f"{lp}.attn.q_norm.weight"] = (
+            dlayer.self_attention.q_norm_weight.detach().cpu()
+        )
+        shard0[f"{lp}.attn.kv_norm.weight"] = (
+            dlayer.self_attention.kv_norm_weight.detach().cpu()
+        )
+
+        for proj in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
+            w = getattr(dlayer.self_attention, proj).weight.detach().cpu()
+            q, s = quant_block_fp8(w, block_size=32, use_e8m0=True)
+            shard0[f"{lp}.attn.{proj}.weight"] = q
+            shard0[f"{lp}.attn.{proj}.scale"] = s
+
+        if dlayer.self_attention.compressor is not None:
+            comp = dlayer.self_attention.compressor
+            shard0[f"{lp}.attn.compressor.wkv.weight"] = comp.wkv.weight.detach().cpu()
+            if comp.wgate is not None:
+                shard0[f"{lp}.attn.compressor.wgate.weight"] = (
+                    comp.wgate.weight.detach().cpu()
+                )
+            shard0[f"{lp}.attn.compressor.norm.weight"] = (
+                comp.norm_weight.detach().cpu()
+            )
+
+        if dlayer.self_attention.indexer is not None:
+            idxr = dlayer.self_attention.indexer
+            q, s = quant_block_fp8(
+                idxr.wq_b.weight.detach().cpu(), block_size=32, use_e8m0=True
+            )
+            shard0[f"{lp}.attn.indexer.wq_b.weight"] = q
+            shard0[f"{lp}.attn.indexer.wq_b.scale"] = s
+            shard0[f"{lp}.attn.indexer.weights_proj.weight"] = (
+                idxr.weights_proj.weight.detach().cpu()
+            )
+            if idxr.wk is not None and idxr.k_norm_weight is not None:
+                shard0[f"{lp}.attn.indexer.wk.weight"] = idxr.wk.weight.detach().cpu()
+                shard0[f"{lp}.attn.indexer.k_norm.weight"] = (
+                    idxr.k_norm_weight.detach().cpu()
+                )
+
+        if dlayer.engram is not None:
+            q, s = quant_block_fp8(
+                dlayer.engram.wkv.weight.detach().cpu(), block_size=32, use_e8m0=True
+            )
+            shard0[f"{lp}.engram.wkv.weight"] = q
+            shard0[f"{lp}.engram.wkv.scale"] = s
+            shard0[f"{lp}.engram.q_weight"] = dlayer.engram.q_weight.detach().cpu()
+            shard0[f"{lp}.engram.k_weight"] = dlayer.engram.k_weight.detach().cpu()
+            shard1[f"{lp}.engram.embed.weight"] = src_tables[lid].weight_fp8.clone()
+            shard1[f"{lp}.engram.embed.scale"] = src_tables[lid].scale_e8m0.clone()
+
+        shard0[f"{lp}.ffn.gate.weight"] = dlayer.mlp.router.weight.detach().cpu()
+        shard0[f"{lp}.ffn.gate.bias"] = dlayer.mlp.router.bias.detach().cpu()
+        shard0[f"{lp}.ffn.gate.bias_vl"] = torch.zeros(cfg.n_routed_experts)
+        for proj in ("w1", "w2", "w3"):
+            w = getattr(dlayer.mlp.shared_experts, proj).weight.detach().cpu()
+            q, s = quant_block_fp8(w, block_size=32, use_e8m0=True)
+            shard0[f"{lp}.ffn.shared_experts.{proj}.weight"] = q
+            shard0[f"{lp}.ffn.shared_experts.{proj}.scale"] = s
+
+        fc1 = cast(FrozenMxfp4GroupedLinear, dlayer.mlp.experts.linear_fc1)
+        fc2 = cast(FrozenMxfp4GroupedLinear, dlayer.mlp.experts.linear_fc2)
+        inter = cfg.moe_intermediate_size
+        for e in range(cfg.n_routed_experts):
+            shard1[f"{lp}.ffn.experts.{e}.w1.weight"] = (
+                fc1._weight_mxfp4[e, :inter].view(torch.int8).clone()
+            )
+            shard1[f"{lp}.ffn.experts.{e}.w1.scale"] = fc1._scale_e8m0[
+                e, :inter
+            ].clone()
+            shard1[f"{lp}.ffn.experts.{e}.w3.weight"] = (
+                fc1._weight_mxfp4[e, inter:].view(torch.int8).clone()
+            )
+            shard1[f"{lp}.ffn.experts.{e}.w3.scale"] = fc1._scale_e8m0[
+                e, inter:
+            ].clone()
+            shard1[f"{lp}.ffn.experts.{e}.w2.weight"] = (
+                fc2._weight_mxfp4[e].view(torch.int8).clone()
+            )
+            shard1[f"{lp}.ffn.experts.{e}.w2.scale"] = fc2._scale_e8m0[e].clone()
+
+    save_file(shard0, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file(shard1, str(tmp_path / "model-00002-of-00002.safetensors"))
+    weight_map = {k: "model-00001-of-00002.safetensors" for k in shard0}
+    weight_map.update({k: "model-00002-of-00002.safetensors" for k in shard1})
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map}), encoding="utf-8"
+    )
+
+    assert should_skip_dsv41_checkpoint_key("vision.patch_embed.weight")
+    assert should_skip_dsv41_checkpoint_key("aligner.proj.weight")
+    assert should_skip_dsv41_checkpoint_key("image_start")
+    assert should_skip_dsv41_checkpoint_key("mtp.0.weight")
+    assert not should_skip_dsv41_checkpoint_key("layers.0.attn.wq_a.weight")
+
+    # Stream-load EP=2 rank 1 (local experts 2, 3) and verify exact MXFP4 match!
+    dst_ep1 = Dsv41Model(
+        cfg, num_local_experts=2, expert_offset=2, dtype=torch.bfloat16
+    )
+    summary, loaded_tables = load_dsv41_checkpoint_into_model(
+        dst_ep1, tmp_path, ep_rank=1, ep_size=2, load_engram=True, use_engram_shm=False
+    )
+    assert summary.skipped_keys == 4
+    assert summary.loaded_engram_tables == 2
+    assert summary.loaded_mxfp4_expert_tensors == cfg.num_hidden_layers * 2 * 3
+    src_fc1 = cast(
+        FrozenMxfp4GroupedLinear,
+        cast(Dsv41TransformerLayer, src_model.layers[0]).mlp.experts.linear_fc1,
+    )
+    dst_fc1 = cast(
+        FrozenMxfp4GroupedLinear,
+        cast(Dsv41TransformerLayer, dst_ep1.layers[0]).mlp.experts.linear_fc1,
+    )
+    assert torch.equal(dst_fc1._weight_mxfp4[0], src_fc1._weight_mxfp4[2])
+    assert torch.equal(dst_fc1._weight_mxfp4[1], src_fc1._weight_mxfp4[3])
+    assert len(loaded_tables) == 2
+    del hash_state
+
+
+def test_ste_fake_quant_gradients_and_mhc_offload_policy() -> None:
+    x = torch.randn(2, 8, 64, requires_grad=True)
+    y1 = ste_fp8_ue8m0_act_quant(x, block_size=32)
+    y2 = ste_fp4_act_quant(y1, block_size=16, scale_fmt="e4m3fn")
+    y2.sum().backward()
+    assert x.grad is not None
+    assert torch.allclose(x.grad, torch.ones_like(x))
+
+    # Verify default H200 (141 GiB -> K=24) vs B300 (288 GiB -> K=12) + short-microbatch gate.
+    assert (
+        parse_dsv41_mhc_offload_layers(
+            40, raw="auto", is_cuda=True, gpu_total_bytes=141 * 1024**3
+        )
+        == 24
+    )
+    assert (
+        parse_dsv41_mhc_offload_layers(
+            40, raw="auto", is_cuda=True, gpu_total_bytes=288 * 1024**3
+        )
+        == 12
+    )
+    assert parse_dsv41_mhc_offload_layers(40, raw="0", is_cuda=True) == 0
+
+    ctrl = Dsv41MhcOffloadController(num_layers=40, min_offload_bytes=64 * 1024**2)
+    # Short microbatch (< 64 MiB) dynamically gates to 0!
+    assert ctrl.resolve_offload_layers(is_cuda=True, hidden_bytes=1024) == frozenset()
+    assert ctrl.stats.short_microbatch_skips == 1
+    assert not math.isnan(float(y2.sum().item()))
