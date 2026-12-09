@@ -2792,7 +2792,10 @@ def apply_lora_adapters(
     target_modules = _configured_lora_target_modules(provider, spec)
     rank = _configured_lora_rank(provider, handler)
     layout = lora_layout or LoraLayout()
-    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key == "glm53"
+    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key in (
+        "glm53",
+        "dsv41",
+    )
     if layout != LoraLayout() and not supports_lora_layout:
         raise ValueError(f"LoRA layout {layout} is unsupported by {handler.key}")
     layout_kwargs = {"lora_layout": layout} if supports_lora_layout else {}
