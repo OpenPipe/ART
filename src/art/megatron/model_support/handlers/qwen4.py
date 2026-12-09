@@ -282,7 +282,13 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         return getattr(base_config, "text_config", base_config)
 
     def compile_workaround_config(self, provider: Any) -> CompileWorkaroundConfig:
-        flags = ("moe_postprocess", "te_triton_permute_with_mask_map")
+        ep1_alltoall = (
+            int(getattr(provider, "expert_model_parallel_size", 1) or 1) == 1
+            and getattr(provider, "moe_token_dispatcher_type", None) == "alltoall"
+        )
+        flags: tuple[str, ...] = ("mlp_forward", "moe_forward")
+        if ep1_alltoall:
+            flags = (*flags, "moe_preprocess")
         return CompileWorkaroundConfig(
             flags=_compile_workaround_flags_for_provider(provider, flags),
             shared_expert_state=self._shared_expert_compile_state(provider),
@@ -312,7 +318,7 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         provider.gdn_gated_output_norm_fusion = False
         provider.mtp_num_layers = None
         provider.mtp_loss_scaling_factor = None
-        provider.moe_router_dtype = None
+        provider.moe_router_dtype = "fp32"
         provider.moe_shared_expert_gate = True
         provider.moe_shared_expert_overlap = False
         provider.bias_activation_fusion = False

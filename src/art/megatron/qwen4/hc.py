@@ -14,13 +14,23 @@ Matches HuggingFace `transformers==5.26.0` `Qwen4MoeTextRMSNorm`,
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.transformer_config import TransformerConfig
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.module import MegatronModule as _BaseFinalMixerModule
+    from megatron.core.transformer.transformer_config import TransformerConfig
+else:
+    try:
+        from megatron.core.transformer.module import (
+            MegatronModule as _BaseFinalMixerModule,
+        )
+    except ImportError:
+        _BaseFinalMixerModule = nn.Module
+    TransformerConfig = Any
 
 
 class Qwen4RMSNorm(nn.Module):
@@ -51,7 +61,8 @@ class Qwen4RMSNorm(nn.Module):
         x_float = x.float()
         if self.group_size is not None:
             orig_shape = x_float.shape
-            grouped = x_float.reshape(*orig_shape[:-1], -1, self.group_size)
+            num_groups = orig_shape[-1] // self.group_size
+            grouped = x_float.reshape(*orig_shape[:-1], num_groups, self.group_size)
             normed = self._norm(grouped).reshape(orig_shape)
         else:
             normed = self._norm(x_float)
@@ -87,6 +98,7 @@ class Qwen4RMSNormGatedWeight(nn.Module):
         return self.weight.to(in_dtype) * normed.to(in_dtype)
 
 
+@torch.compiler.disable
 def expand_hc_streams(hidden_states: Tensor, hc_count: int = 4) -> Tensor:
     """Expand `[S, B, H]` embeddings into `[S, B, hc_count, H]` HC-4 streams."""
     return (
@@ -96,12 +108,18 @@ def expand_hc_streams(hidden_states: Tensor, hc_count: int = 4) -> Tensor:
     )
 
 
+@torch.compiler.disable
 def apply_hc_inject(
     hyper_streams: Tensor,
     sublayer_output: Tensor,
     injection_weights: Tensor,
 ) -> Tensor:
     """Inject `[S, B, H]` sublayer output into `[S, B, hc_count, H]` streams."""
+    if hyper_streams.shape[:-2] != sublayer_output.shape[:-1]:
+        raise ValueError(
+            f"HC inject shape mismatch: hyper_streams={tuple(hyper_streams.shape)}, "
+            f"sublayer_output={tuple(sublayer_output.shape)}"
+        )
     return hyper_streams + sublayer_output.unsqueeze(-2) * injection_weights.unsqueeze(
         -1
     )
@@ -143,6 +161,7 @@ class Qwen4GatedResidual(nn.Module):
             else None
         )
 
+    @torch.compiler.disable
     def forward(self, hyper_streams: Tensor) -> Tensor | tuple[Tensor, Tensor]:
         """Mix `[..., hc_count, H]` (or `[..., hc_count*H]`) streams into `[..., H]`."""
         if hyper_streams.ndim >= 2 and hyper_streams.shape[-1] == self.hidden_size:
@@ -174,7 +193,7 @@ class Qwen4GatedResidual(nn.Module):
         return mixed, injection
 
 
-class Qwen4FinalMixer(MegatronModule):
+class Qwen4FinalMixer(_BaseFinalMixerModule):
     """Final HC-4 stream collapse (`decoder.final_layernorm` -> `hyper_connection_mixer`).
 
     Matches Megatron `TransformerBlock`'s `(config, hidden_size, eps)` constructor
@@ -188,7 +207,11 @@ class Qwen4FinalMixer(MegatronModule):
         hidden_size: int,
         eps: float,
     ) -> None:
-        super().__init__(config=config)
+        if _BaseFinalMixerModule is nn.Module:
+            nn.Module.__init__(self)
+            self.config = config
+        else:
+            super().__init__(config=config)
         hc_count = int(getattr(config, "qwen4_hc_count", 4))
         hc_lowrank = int(getattr(config, "qwen4_hc_lowrank", 256))
         self.hidden_size = int(hidden_size)
@@ -204,6 +227,7 @@ class Qwen4FinalMixer(MegatronModule):
         self.input_mix_weight_down = nn.Linear(hc_hidden_size, hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(hc_lowrank, hc_hidden_size, bias=False)
 
+    @torch.compiler.disable
     def forward(self, hidden_states: Tensor) -> Tensor:
         if hidden_states.ndim == 4:
             hyper_flat = hidden_states.flatten(-2)

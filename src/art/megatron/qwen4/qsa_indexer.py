@@ -22,14 +22,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor, nn
 
-from art.megatron.context_parallel.types import ArtContextParallelState
 from art.megatron.prefix_tree import parse_prefix_tree
 from art.megatron.qwen4.hc import Qwen4RMSNorm
+
+if TYPE_CHECKING:
+    from art.megatron.context_parallel.types import ArtContextParallelState
 
 
 def rotate_half(x: Tensor) -> Tensor:
@@ -155,14 +157,14 @@ def _build_logical_pools_and_ancestors_for_row(
     conv_ancestors: list[list[int]] = [[-1] * conv_kernel_size for _ in range(seq_len)]
 
     for seg in ordered:
-        chain = chain_by_gid[seg.group_id]
+        chain_tuple = chain_by_gid[seg.group_id]
         anc_len = anc_len_by_gid[seg.group_id]
-        segment_info.append((seg.start, seg.end, anc_len, chain))
+        segment_info.append((seg.start, seg.end, anc_len, chain_tuple))
         seg_pools: list[int] = []
 
         # Flat ancestor token list for this segment's prefix chain (only built lazily
         # when walking back across segment boundaries).
-        anc_segments = [by_gid[g] for g in chain[:-1]]
+        anc_segments = [by_gid[g] for g in chain_tuple[:-1]]
 
         def _ancestor_at_offset_from_anc_end(back: int) -> int:
             """Return physical token index `back` steps before end of ancestors (1 = last anc token)."""
@@ -460,18 +462,29 @@ def build_qwen4_context_parallel_state(
         if local_pool_routes
         else torch.empty((0, kp), dtype=torch.int64, device=device)
     )
+    tail_routes_t = (
+        torch.tensor(local_tails, dtype=torch.int32, device=device)
+        if local_tails
+        else torch.empty((0, kp - 1), dtype=torch.int32, device=device)
+    )
+    ngram_anc_t = (
+        torch.tensor(local_ngram_anc, dtype=torch.int64, device="cpu")
+        if local_ngram_anc
+        else torch.empty((0, 3), dtype=torch.int64, device="cpu")
+    )
+    conv_anc_t = (
+        torch.tensor(local_conv_anc, dtype=torch.int64, device=device)
+        if local_conv_anc
+        else torch.empty((0, 4), dtype=torch.int64, device=device)
+    )
     row_plan = Qwen4QsaRowPlan(
         row_index=0,
         valid_tokens=local_q_total,
         pool_token_routes=pool_routes_t,
-        tail_token_routes=torch.tensor(local_tails, dtype=torch.int32, device=device),
+        tail_token_routes=tail_routes_t,
         query_groups=tuple(groups),
-        ple_ngram_ancestors=torch.tensor(
-            local_ngram_anc, dtype=torch.int64, device="cpu"
-        ),
-        ple_conv_ancestors=torch.tensor(
-            local_conv_anc, dtype=torch.int64, device=device
-        ),
+        ple_ngram_ancestors=ngram_anc_t,
+        ple_conv_ancestors=conv_anc_t,
         ple_local_to_global=torch.tensor(
             local_to_global, dtype=torch.int64, device=device
         ),
@@ -557,6 +570,7 @@ class Qwen4QSAIndexer(nn.Module):
         k_normed = self.k_layernorm(k_mean)
         return apply_qwen4_rope(k_normed, cos_start, sin_start)
 
+    @torch.compiler.disable
     @torch.no_grad()
     def forward_contiguous(
         self,
@@ -625,6 +639,7 @@ class Qwen4QSAIndexer(nn.Module):
 
         return out
 
+    @torch.compiler.disable
     @torch.no_grad()
     def forward_with_state(
         self,

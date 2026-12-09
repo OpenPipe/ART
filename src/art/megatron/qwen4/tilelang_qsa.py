@@ -76,11 +76,14 @@ def _preserve_env() -> Iterator[None]:
 
 
 _TILELANG_AVAILABLE = False
+tilelang: Any = None
+T: Any = None
+_tl_nvcc: Any = None
 try:
     with _preserve_env():
-        tilelang: Any = importlib.import_module("tilelang")
-        T: Any = importlib.import_module("tilelang.language")
-        _tl_nvcc: Any = importlib.import_module("tilelang.contrib.nvcc")
+        tilelang = importlib.import_module("tilelang")
+        T = importlib.import_module("tilelang.language")
+        _tl_nvcc = importlib.import_module("tilelang.contrib.nvcc")
         _TILELANG_AVAILABLE = True
 except Exception:
     tilelang = None
@@ -560,6 +563,7 @@ def _qsa_sparse_gqa_reference(
     return torch.cat(out_chunks, dim=1).to(in_dtype)
 
 
+@torch.compiler.disable
 def forward_tilelang(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -607,6 +611,7 @@ def forward_tilelang(
     return out, lse, safe_idx
 
 
+@torch.compiler.disable
 def backward_tilelang(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -734,6 +739,7 @@ class _QsaSparseGqaFn(torch.autograd.Function):
         return grad_q, grad_k, grad_v, None, None
 
 
+@torch.compiler.disable
 def qsa_sparse_gqa(
     q: torch.Tensor,
     k: torch.Tensor,

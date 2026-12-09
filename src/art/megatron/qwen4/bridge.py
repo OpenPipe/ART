@@ -353,7 +353,7 @@ class ArtQwen4MoeTextOnlyBridge(MegatronModelBridge):
                 moe_router_topk=int(text_cfg.num_experts_per_tok),
                 moe_router_score_function="softmax",
                 moe_router_pre_softmax=False,
-                moe_router_dtype=None,
+                moe_router_dtype="fp32",
                 moe_router_load_balancing_type="none",
                 moe_aux_loss_coeff=0.0,
                 moe_grouped_gemm=True,

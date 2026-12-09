@@ -261,12 +261,16 @@ def apply_qwen4_lm_head_lora(
             root = root.module
         gpt = getattr(root, "language_model", root)
         output_layer = getattr(gpt, "output_layer", None)
-        if output_layer is None or hasattr(output_layer, "lora"):
+        if output_layer is None:
+            continue
+        if hasattr(output_layer, "_stark_unembed") or hasattr(
+            output_layer, "lm_head_lora"
+        ):
             continue
         weight = getattr(output_layer, "weight", None)
-        if not isinstance(weight, torch.Tensor):
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
             continue
-        lora = _parallel_lora(
+        lm_head_lora = _parallel_lora(
             adapter_model_prefix="base_model.model.lm_head",
             linear=output_layer,
             out_features=int(weight.shape[0]),
@@ -275,35 +279,37 @@ def apply_qwen4_lm_head_lora(
             layout="column",
             lora_layout=lora_layout,
         )
-        orig_forward = output_layer.forward
+        output_layer.lm_head_lora = lm_head_lora
         tp_group = getattr(output_layer, "tp_group", None)
         tp_size = get_pg_size(tp_group) if tp_group is not None else 1
-        sequence_parallel = bool(getattr(output_layer, "sequence_parallel", False))
 
-        def _wrapped_forward(
-            x: torch.Tensor,
-            *args: Any,
-            _orig=orig_forward,
-            _lora=lora,
-            _sp=sequence_parallel,
-            _tp_group=tp_group,
-            _tp_size=tp_size,
-            **kwargs: Any,
+        def _hook(
+            module: Any,
+            args: tuple[Any, ...],
+            result: Any,
+            _tp_group: Any = tp_group,
+            _tp_size: int = tp_size,
         ) -> Any:
-            out, bias = _orig(x, *args, **kwargs)
-            lora_in = x
-            if _sp and _tp_size > 1:
-                lora_in = gather_from_sequence_parallel_region(
-                    lora_in,
-                    tensor_parallel_output_grad=True,
-                    group=_tp_group,
-                )
-            elif _tp_size > 1:
-                lora_in = copy_to_tensor_model_parallel_region(lora_in, group=_tp_group)
-            return out + _lora(lora_in), bias
+            lora_mod = getattr(module, "lm_head_lora", None)
+            if lora_mod is None or not args:
+                return result
+            inp = args[0]
+            if _tp_size > 1 and _tp_group is not None:
+                if bool(getattr(module, "sequence_parallel", False)):
+                    inp = gather_from_sequence_parallel_region(
+                        inp,
+                        tensor_parallel_output_grad=True,
+                        group=_tp_group,
+                    )
+                else:
+                    inp = copy_to_tensor_model_parallel_region(inp, group=_tp_group)
+            delta = lora_mod(inp)
+            if isinstance(result, tuple):
+                logits, bias = result
+                return logits + delta.to(dtype=logits.dtype), bias
+            return result + delta.to(dtype=result.dtype)
 
-        output_layer.lora = lora
-        output_layer.forward = _wrapped_forward
+        output_layer.register_forward_hook(_hook)
 
 
 def apply_qwen4_lora_adapters(

@@ -28,12 +28,15 @@ class Qwen4GatedDeltaNet(GatedDeltaNet):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._art_custom_gated_norm = True
+        self._keep_fp32_parameters = ("A_log",)
+        if hasattr(self, "A_log") and isinstance(self.A_log, torch.Tensor):
+            setattr(self.A_log, "_keep_fp32", True)
 
     def _apply_gated_norm(self, x: Tensor, gate: Tensor) -> Tensor:
         """Exact HF `Qwen4MoeTextRMSNormGated`: `(w * rmsnorm(x)) * sigmoid(gate)`."""
         in_dtype = x.dtype
         orig_shape = x.shape
-        y = self.out_norm(x.reshape(-1, orig_shape[-1])).reshape(orig_shape)
+        y = self.out_norm(x.flatten(0, -2)).reshape(orig_shape)
         y = y * torch.sigmoid(gate.float())
         return y.to(in_dtype)
 

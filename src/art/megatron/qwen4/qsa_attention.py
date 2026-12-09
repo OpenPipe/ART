@@ -123,19 +123,31 @@ class _ContextParallelQsaSparseGqa(torch.autograd.Function):
             dim=-1,
         ).contiguous()
         combined_kv, _ = _combined_stage_tensor(kv_flat, cp_state)
+        comb_len = int(combined_kv.shape[0])
         k_comb, v_comb = combined_kv.chunk(2, dim=-1)
-        k_comb = k_comb.view(1, -1, num_kv_heads, head_dim).contiguous()
-        v_comb = v_comb.view(1, -1, num_kv_heads, head_dim).contiguous()
+        k_comb = k_comb.view(1, comb_len, num_kv_heads, head_dim).contiguous()
+        v_comb = v_comb.view(1, comb_len, num_kv_heads, head_dim).contiguous()
 
-        out_valid, lse_valid, safe_idx = forward_tilelang(
-            q[:, :valid].contiguous(),
-            k_comb,
-            v_comb,
-            indices[:, :valid].contiguous(),
-            scale=float(scale),
-        )
+        q_valid = q[:, :valid].contiguous()
+        idx_valid = indices[:, :valid].contiguous()
+        if valid == 0:
+            out_valid = torch.empty_like(q_valid)
+            lse_valid = torch.empty(
+                (q_valid.shape[0], 0, q_valid.shape[2]),
+                device=q.device,
+                dtype=torch.float32,
+            )
+            safe_idx = idx_valid
+        else:
+            out_valid, lse_valid, safe_idx = forward_tilelang(
+                q_valid,
+                k_comb,
+                v_comb,
+                idx_valid,
+                scale=float(scale),
+            )
         ctx.save_for_backward(
-            q[:, :valid].contiguous(),
+            q_valid,
             kv_flat,
             safe_idx,
             out_valid.contiguous(),
@@ -166,24 +178,30 @@ class _ContextParallelQsaSparseGqa(torch.autograd.Function):
         head_dim = int(ctx.head_dim)
 
         combined_kv, stage_sizes = _combined_stage_tensor(kv_flat, cp_state)
+        comb_len = int(combined_kv.shape[0])
         k_comb, v_comb = combined_kv.chunk(2, dim=-1)
-        k_comb = k_comb.view(1, -1, num_kv_heads, head_dim).contiguous()
-        v_comb = v_comb.view(1, -1, num_kv_heads, head_dim).contiguous()
+        k_comb = k_comb.view(1, comb_len, num_kv_heads, head_dim).contiguous()
+        v_comb = v_comb.view(1, comb_len, num_kv_heads, head_dim).contiguous()
 
-        dq_valid, dk_comb, dv_comb = backward_tilelang(
-            q_valid,
-            k_comb,
-            v_comb,
-            safe_idx,
-            out_valid,
-            lse_valid,
-            grad_output[:, :valid].contiguous(),
-            scale=float(ctx.scale),
-        )
+        if valid == 0:
+            dq_valid = torch.zeros_like(q_valid)
+            dk_comb = torch.zeros_like(k_comb)
+            dv_comb = torch.zeros_like(v_comb)
+        else:
+            dq_valid, dk_comb, dv_comb = backward_tilelang(
+                q_valid,
+                k_comb,
+                v_comb,
+                safe_idx,
+                out_valid,
+                lse_valid,
+                grad_output[:, :valid].contiguous(),
+                scale=float(ctx.scale),
+            )
         combined_dkv = torch.cat(
             (
-                dk_comb[0].reshape(-1, num_kv_heads * head_dim),
-                dv_comb[0].reshape(-1, num_kv_heads * head_dim),
+                dk_comb[0].reshape(comb_len, num_kv_heads * head_dim),
+                dv_comb[0].reshape(comb_len, num_kv_heads * head_dim),
             ),
             dim=-1,
         ).contiguous()
@@ -392,6 +410,7 @@ class Qwen4QSAAttention(MegatronModule):
             out = out + lora(x_in)
         return out
 
+    @torch.compiler.disable
     def forward(
         self,
         hidden_states: Tensor,  # [S, B, H]
@@ -416,7 +435,9 @@ class Qwen4QSAAttention(MegatronModule):
 
         # Transpose to [B, S, H, D] for norms, RoPE, indexer, and sparse GQA
         q = self.q_norm(q_sbh.transpose(0, 1).contiguous())
-        gate = gate_sbh.transpose(0, 1).reshape(bsz, seq_len, -1)
+        gate = gate_sbh.transpose(0, 1).reshape(
+            bsz, seq_len, self.local_q_heads * self.head_dim
+        )
         k = self.k_norm(
             k_proj_out.view(seq_len, bsz, self.local_kv_heads, self.head_dim)
             .transpose(0, 1)
@@ -466,7 +487,7 @@ class Qwen4QSAAttention(MegatronModule):
                     ),
                     dim=-1,
                 ).contiguous()
-                idx_comb, _ = _combined_stage_tensor(idx_pack, cp_state)
+                idx_comb, _idx_lens = _combined_stage_tensor(idx_pack, cp_state)
                 k_dim = self.indexer.index_head_dim
                 r_dim = int(cos.shape[-1])
                 idx_k_comb, cos_comb, sin_comb = idx_comb.split(
@@ -498,7 +519,9 @@ class Qwen4QSAAttention(MegatronModule):
             attn_out = qsa_sparse_gqa(q, k, v, topk_indices, scale=self.scaling)
 
         # Output sigmoid gate & row-parallel o_proj -> [S, B, H]
-        attn_out = attn_out.reshape(bsz, seq_len, -1) * torch.sigmoid(gate)
+        attn_out = attn_out.reshape(
+            bsz, seq_len, self.local_q_heads * self.head_dim
+        ) * torch.sigmoid(gate)
         attn_sbd = attn_out.transpose(0, 1).contiguous()
         output, bias = self.o_proj(attn_sbd)
         return output, bias

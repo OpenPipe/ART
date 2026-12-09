@@ -20,6 +20,7 @@ from art.megatron.qwen4.hc import (  # noqa: E402
     Qwen4GatedResidual,
     Qwen4RMSNorm,
     Qwen4RMSNormGatedWeight,
+    apply_hc_inject,
 )
 from art.megatron.qwen4.ple import Qwen4PLELayer  # noqa: E402
 from art.megatron.qwen4.qsa_indexer import (  # noqa: E402
@@ -46,6 +47,7 @@ def test_qwen4_registry_and_handler_contract() -> None:
     assert handler.has_recurrent_layers is True
     assert handler.build_gdn_execution_spec is True
     assert handler.cp_supported is True
+    assert handler.supports_lora_layout is True
 
     targets = set(default_target_modules_for_model(model_id))
     assert targets == {
@@ -199,6 +201,36 @@ def test_qwen4_hc4_and_mixer_shapes_and_grads() -> None:
     gout = gnorm(z)
     assert gout.shape == (4, 32)
     assert torch.allclose(gout, ref, atol=1e-5)
+
+    # 0-token CP padding safety for grouped RMSNorm and explicit HC inject mismatch guard
+    grouped_norm = Qwen4RMSNorm(64, eps=1e-6, group_size=16)
+    empty_out = grouped_norm(torch.empty((0, 1, 64)))
+    assert empty_out.shape == (0, 1, 64)
+
+    with pytest.raises(ValueError, match="HC inject shape mismatch"):
+        apply_hc_inject(
+            torch.zeros((1, 1, 4, 32)),
+            torch.zeros((0, 1, 32)),
+            torch.zeros((1, 1, 4)),
+        )
+
+
+def test_qwen4_handler_compile_workaround_config() -> None:
+    class _Provider:
+        def __init__(self, ep: int, dispatcher: str) -> None:
+            self.expert_model_parallel_size = ep
+            self.moe_token_dispatcher_type = dispatcher
+            self.moe_shared_expert_overlap = False
+
+    ep2_cfg = QWEN4_MOE_HANDLER.compile_workaround_config(_Provider(2, "hybridep"))
+    assert "mlp_forward" in ep2_cfg.flags
+    assert "moe_forward" in ep2_cfg.flags
+    assert "moe_preprocess" not in ep2_cfg.flags
+
+    ep1_cfg = QWEN4_MOE_HANDLER.compile_workaround_config(_Provider(1, "alltoall"))
+    assert "mlp_forward" in ep1_cfg.flags
+    assert "moe_forward" in ep1_cfg.flags
+    assert "moe_preprocess" in ep1_cfg.flags
 
 
 def test_qwen4_qsa_indexer_branching_prefix_tree_exact() -> None:

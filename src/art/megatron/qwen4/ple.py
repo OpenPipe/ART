@@ -402,19 +402,23 @@ class Qwen4PLELayer(nn.Module):
             row_plan = state.rows[0]
             assert row_plan.ple_local_to_global is not None
             global_seq_len = row_plan.ple_global_seq_len
-            if int(global_input_ids_cpu.shape[1]) != global_seq_len:
-                cp_group = cp_state.cp_group
-                valid_n = int(row_plan.ple_local_to_global.shape[0])
+            cp_group = cp_state.cp_group
+            valid_n = int(row_plan.ple_local_to_global.shape[0])
+            meta_t = torch.tensor(
+                [valid_n, int(global_input_ids_cpu.shape[1])],
+                dtype=torch.int64,
+                device=device,
+            )
+            all_meta = [torch.empty_like(meta_t) for _ in range(cp_size)]
+            torch.distributed.all_gather(all_meta, meta_t, group=cp_group)
+            if any(int(m[1].item()) != global_seq_len for m in all_meta):
+                max_n = int(max(int(m[0].item()) for m in all_meta))
                 local_ids_gpu = global_input_ids_cpu[0, :valid_n].to(
                     device=device, dtype=torch.int64
                 )
                 local_g_gpu = row_plan.ple_local_to_global.to(
                     device=device, dtype=torch.int64
                 )
-                len_t = torch.tensor([valid_n], dtype=torch.int64, device=device)
-                all_lens = [torch.empty_like(len_t) for _ in range(cp_size)]
-                torch.distributed.all_gather(all_lens, len_t, group=cp_group)
-                max_n = int(max(int(t.item()) for t in all_lens))
                 pad_ids = torch.full((max_n,), eos, dtype=torch.int64, device=device)
                 pad_g = torch.full((max_n,), -1, dtype=torch.int64, device=device)
                 if valid_n > 0:
@@ -440,6 +444,8 @@ class Qwen4PLELayer(nn.Module):
             # anc: [S_local, ngram_size] where anc[:, lag] is global token index at lag (or -1)
             row_ids = global_input_ids_cpu[b]
             n_tok = min(local_seq_len, int(anc.shape[0]))
+            if n_tok == 0:
+                continue
             anc_slice = anc[:n_tok]  # [n_tok, ngram_size]
             valid = anc_slice >= 0
             safe_anc = anc_slice.clamp_min(0)
@@ -533,6 +539,13 @@ class Qwen4PLELayer(nn.Module):
             gathered_x = dist_nn.all_gather(x_pad, group=cp_group)
             gathered_g = [torch.empty_like(g_pad) for _ in range(cp_size)]
             torch.distributed.all_gather(gathered_g, g_pad, group=cp_group)
+            # Anchor every gathered shard in the autograd graph with a zero-valued
+            # dependency so every CP rank (including 0-valid-token ranks) executes
+            # `dist_nn.all_gather`'s backward `reduce_scatter` symmetrically with
+            # non-None grad tensors for all ranks.
+            all_gather_dep = gathered_x[0].reshape(-1)[:1].sum() * 0
+            for shard in gathered_x[1:]:
+                all_gather_dep = all_gather_dep + shard.reshape(-1)[:1].sum() * 0
             global_seq_len = row_plan.ple_global_seq_len
             # Reassemble global `[S_global + 1, C]` with sentinel zero row at end
             global_x = x_bsd.new_zeros((global_seq_len + 1, channels))
@@ -543,13 +556,15 @@ class Qwen4PLELayer(nn.Module):
 
             anc = row_plan.ple_conv_ancestors
             n_tok = min(local_seq_len, int(anc.shape[0]))
-            safe_anc = torch.where(anc[:n_tok] >= 0, anc[:n_tok], global_seq_len)
             acc = x_bsd.new_zeros((n_tok, channels))
-            for k_idx in range(self.conv_kernel_size):
-                acc = acc + global_x[safe_anc[:, k_idx]] * weight[:, k_idx]
+            if n_tok > 0:
+                safe_anc = torch.where(anc[:n_tok] >= 0, anc[:n_tok], global_seq_len)
+                for k_idx in range(self.conv_kernel_size):
+                    acc = acc + global_x[safe_anc[:, k_idx]] * weight[:, k_idx]
             out_valid = F.silu(acc)
             if n_tok < local_seq_len:
                 out_valid = F.pad(out_valid, (0, 0, 0, local_seq_len - n_tok))
+            out_valid = out_valid + all_gather_dep.to(dtype=out_valid.dtype)
             return out_valid.unsqueeze(0)
 
         # CP=1 packed / prefix-tree path (zero communication!)
@@ -569,6 +584,7 @@ class Qwen4PLELayer(nn.Module):
             out_rows.append(F.silu(acc))
         return torch.stack(out_rows, dim=0)
 
+    @torch.compiler.disable
     def forward(
         self,
         hidden_streams: Tensor,  # [S, B, hc_count, H]
