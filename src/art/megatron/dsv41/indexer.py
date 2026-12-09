@@ -306,6 +306,60 @@ def select_candidate_blocks(
     return candidates
 
 
+def select_candidate_block_indices(
+    index_score: Tensor,
+    compress_lens: Tensor,
+    candidate_topk_blocks: int = 2048,
+    candidate_block_size: int = 8,
+) -> Tensor:
+    """Compact `int32` candidate block indices `[B, S, k_blocks]` (`-1` for invalid).
+
+    Bitwise equivalent to `select_candidate_blocks(..., visible_mask=None)` while
+    using `256 MiB` instead of `8.6 GiB` at `S_local = 32768, S_c = 262144`!
+    """
+    width = int(index_score.shape[-1])
+    block_size = int(candidate_block_size)
+    if width == 0:
+        return torch.empty(
+            (*index_score.shape[:-1], 0), dtype=torch.int32, device=index_score.device
+        )
+    padded_width = ((width + block_size - 1) // block_size) * block_size
+    padded = (
+        F.pad(index_score, (0, padded_width - width), value=float("-inf"))
+        if padded_width > width
+        else index_score
+    )
+    block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
+    num_blocks = int(block_scores.shape[-1])
+    last_block = ((compress_lens - 1).clamp_min(0) // block_size).unsqueeze(-1)
+    pin_mask = (compress_lens > 0).unsqueeze(-1)
+    block_scores = torch.where(
+        torch.zeros_like(block_scores, dtype=torch.bool).scatter(
+            -1, last_block, pin_mask
+        ),
+        torch.full_like(block_scores, float("inf")),
+        block_scores,
+    )
+    k = min(int(candidate_topk_blocks), num_blocks)
+    top_vals, top_idx = block_scores.topk(k, dim=-1)
+    valid = top_vals > float("-inf")
+    # Sort selected block ids ascending so downstream key ordering and tie-breaking
+    # match dense `select_candidate_blocks` bit-for-bit!
+    sentinel = num_blocks + 1
+    sort_key = torch.where(valid, top_idx, torch.full_like(top_idx, sentinel))
+    sorted_idx, _ = sort_key.sort(dim=-1)
+    return torch.where(
+        sorted_idx < sentinel,
+        sorted_idx.to(torch.int32),
+        torch.full_like(sorted_idx, -1, dtype=torch.int32),
+    )
+
+
+_INDEXER_Q_CHUNK = 128
+_INDEXER_K_CHUNK = 8192
+_INDEXER_CAND_Q_CHUNK = 32
+
+
 class Dsv41Indexer(nn.Module):
     """DeepSeek-V4.1-Flash two-level sparse attention indexer (no Hadamard rotation).
 
@@ -445,55 +499,153 @@ class Dsv41Indexer(nn.Module):
             q = ste_fp4_act_quant(q, block_size=32, scale_fmt="ue8m0")
 
         weights = self.weights_proj(x).float() * self.softmax_scale  # [B, S, H_idx]
-        # Score in FP32 matching dsv41_ref/inference/model.py:514-516.
-        logits = torch.einsum("bshd,btd->bsht", q.float(), index_k.float())
-        logits = F.relu(logits) * weights.unsqueeze(-1)
-        index_score = logits.sum(dim=2)  # [B, S, S_c]
+        qf = q.float()
+        kf = index_k.float()
+        k_sel = min(self.index_topk, S_c)
+        sentinel = S_c + 1
 
-        # Apply causal + prefix-tree visibility mask.
-        if visible_mask is not None:
-            index_score = index_score.masked_fill(~visible_mask, float("-inf"))
-        else:
+        # Fast path for downstream candidate-guided layers (24, 28, 32, 36) when
+        # `candidates_in` is compact int32 block indices [B, S, k_blocks]:
+        # scores ONLY the <= 2048 * 8 = 16,384 candidate keys per query!
+        if (
+            self.uses_candidates
+            and candidates_in is not None
+            and candidates_in.dtype != torch.bool
+            and visible_mask is None
+        ):
             assert compress_lens is not None
-            k_pos = torch.arange(S_c, device=x.device).view(1, 1, S_c)
-            causal_unreachable = k_pos >= compress_lens.unsqueeze(-1)
-            index_score = index_score.masked_fill(causal_unreachable, float("-inf"))
+            out_idx = torch.full(
+                (B, S, self.index_topk), -1, dtype=torch.int32, device=x.device
+            )
+            block_size = int(self.candidate_block_size)
+            offsets = torch.arange(block_size, device=x.device, dtype=torch.int32)
+            k_cand_total = int(candidates_in.shape[-1]) * block_size
+            k_sel_cand = min(self.index_topk, k_cand_total)
+            for s0 in range(0, S, _INDEXER_CAND_Q_CHUNK):
+                s1 = min(s0 + _INDEXER_CAND_Q_CHUNK, S)
+                qc = s1 - s0
+                blk = candidates_in[:, s0:s1, :]  # [B, qc, k_blocks] int32
+                cand_keys = (blk.unsqueeze(-1) * block_size + offsets).reshape(
+                    B, qc, k_cand_total
+                )
+                clens = compress_lens[:, s0:s1].unsqueeze(-1)
+                valid_key = (blk.unsqueeze(-1) >= 0).expand(
+                    B, qc, blk.shape[-1], block_size
+                ).reshape(B, qc, k_cand_total) & (cand_keys < clens)
+                safe_keys = cand_keys.clamp(0, S_c - 1).to(torch.long)
+                k_gather = torch.gather(
+                    kf,
+                    1,
+                    safe_keys.reshape(B, -1)
+                    .unsqueeze(-1)
+                    .expand(-1, -1, self.index_head_dim),
+                ).reshape(B * qc, k_cand_total, self.index_head_dim)
+                q_c = qf[:, s0:s1].reshape(B * qc, self.n_heads, self.index_head_dim)
+                logits_c = torch.bmm(q_c, k_gather.transpose(1, 2)).view(
+                    B, qc, self.n_heads, k_cand_total
+                )
+                scores_c = (F.relu(logits_c) * weights[:, s0:s1].unsqueeze(-1)).sum(
+                    dim=2
+                )
+                scores_c = scores_c.masked_fill(~valid_key, float("-inf"))
+                top_vals, top_local = scores_c.topk(k_sel_cand, dim=-1)
+                top_keys = cand_keys.gather(-1, top_local).to(torch.long)
+                valid = top_vals > float("-inf")
+                sort_key = torch.where(
+                    valid, top_keys, torch.full_like(top_keys, sentinel)
+                )
+                sorted_idx, _ = sort_key.sort(dim=-1)
+                is_valid = sorted_idx < sentinel
+                out_idx[:, s0:s1, :k_sel_cand] = torch.where(
+                    is_valid,
+                    sorted_idx + int(key_offset),
+                    torch.full_like(sorted_idx, -1),
+                ).to(torch.int32)
+            return out_idx, None
 
+        # Memory-bounded Q/K tiled scoring for layers 2, 8, 14, 20 (and prefix-tree mode).
+        out_idx = torch.full(
+            (B, S, self.index_topk), -1, dtype=torch.int32, device=x.device
+        )
+        use_compact_cand = self.produces_candidates and visible_mask is None
         candidates_out: Tensor | None = None
         if self.produces_candidates:
-            candidates_out = select_candidate_blocks(
-                index_score,
-                compress_lens,
-                self.candidate_topk_blocks,
-                self.candidate_block_size,
-                visible_mask=visible_mask,
-                logical_comp_pos=logical_comp_pos,
-            )
-        if self.uses_candidates and candidates_in is not None:
-            index_score = index_score.masked_fill(~candidates_in, float("-inf"))
+            if use_compact_cand:
+                num_blocks = (
+                    S_c + self.candidate_block_size - 1
+                ) // self.candidate_block_size
+                k_blocks = min(self.candidate_topk_blocks, num_blocks)
+                candidates_out = torch.full(
+                    (B, S, k_blocks), -1, dtype=torch.int32, device=x.device
+                )
+            else:
+                candidates_out = torch.zeros(
+                    (B, S, S_c), dtype=torch.bool, device=x.device
+                )
 
-        k_sel = min(self.index_topk, S_c)
-        top_vals, top_idx = index_score.topk(k_sel, dim=-1)
-        valid = top_vals > float("-inf")
-        # Sort selected indices ascending by compressed position; invalid entries become -1.
-        sentinel = S_c + 1
-        sort_key = torch.where(valid, top_idx, torch.full_like(top_idx, sentinel))
-        sorted_idx, _ = sort_key.sort(dim=-1)
-        is_valid = sorted_idx < sentinel
-        out_idx = torch.where(
-            is_valid,
-            sorted_idx + int(key_offset),
-            torch.full_like(sorted_idx, -1),
-        ).to(torch.int32)
+        k_pos = (
+            torch.arange(S_c, device=x.device).view(1, 1, S_c)
+            if visible_mask is None
+            else None
+        )
+        for s0 in range(0, S, _INDEXER_Q_CHUNK):
+            s1 = min(s0 + _INDEXER_Q_CHUNK, S)
+            qc = s1 - s0
+            q_c = qf[:, s0:s1]  # [B, qc, H, D]
+            w_c = weights[:, s0:s1].unsqueeze(-1)  # [B, qc, H, 1]
+            score_c = torch.empty((B, qc, S_c), dtype=torch.float32, device=x.device)
+            for k0 in range(0, S_c, _INDEXER_K_CHUNK):
+                k1 = min(k0 + _INDEXER_K_CHUNK, S_c)
+                logits_ck = torch.einsum("bshd,btd->bsht", q_c, kf[:, k0:k1])
+                score_c[:, :, k0:k1] = (F.relu(logits_ck) * w_c).sum(dim=2)
 
-        if k_sel < self.index_topk:
-            pad = torch.full(
-                (B, S, self.index_topk - k_sel),
-                -1,
-                dtype=torch.int32,
-                device=x.device,
-            )
-            out_idx = torch.cat((out_idx, pad), dim=-1)
+            if visible_mask is not None:
+                vm_c = visible_mask[:, s0:s1, :]
+                score_c = score_c.masked_fill(~vm_c, float("-inf"))
+            else:
+                assert compress_lens is not None and k_pos is not None
+                clens_c = compress_lens[:, s0:s1]
+                score_c = score_c.masked_fill(
+                    k_pos >= clens_c.unsqueeze(-1), float("-inf")
+                )
+
+            if self.produces_candidates and candidates_out is not None:
+                if use_compact_cand:
+                    assert compress_lens is not None
+                    candidates_out[:, s0:s1, :] = select_candidate_block_indices(
+                        score_c,
+                        compress_lens[:, s0:s1],
+                        self.candidate_topk_blocks,
+                        self.candidate_block_size,
+                    )
+                else:
+                    candidates_out[:, s0:s1, :] = select_candidate_blocks(
+                        score_c,
+                        None if compress_lens is None else compress_lens[:, s0:s1],
+                        self.candidate_topk_blocks,
+                        self.candidate_block_size,
+                        visible_mask=(
+                            None if visible_mask is None else visible_mask[:, s0:s1, :]
+                        ),
+                        logical_comp_pos=logical_comp_pos,
+                    )
+
+            if self.uses_candidates and candidates_in is not None:
+                score_c = score_c.masked_fill(
+                    ~candidates_in[:, s0:s1, :], float("-inf")
+                )
+
+            top_vals, top_idx = score_c.topk(k_sel, dim=-1)
+            valid = top_vals > float("-inf")
+            sort_key = torch.where(valid, top_idx, torch.full_like(top_idx, sentinel))
+            sorted_idx, _ = sort_key.sort(dim=-1)
+            is_valid = sorted_idx < sentinel
+            out_idx[:, s0:s1, :k_sel] = torch.where(
+                is_valid,
+                sorted_idx + int(key_offset),
+                torch.full_like(sorted_idx, -1),
+            ).to(torch.int32)
+
         return out_idx, candidates_out
 
 

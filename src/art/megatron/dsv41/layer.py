@@ -84,6 +84,214 @@ class Dsv41RMSNorm(nn.Module):
         return (self.weight * (xf * rstd)).to(dtype)
 
 
+_MHC_TOKEN_CHUNK: int = 4096
+
+
+class _HcMixProjFn(torch.autograd.Function):
+    """Memory-efficient chunked FP32 RMS-normalized projection for `Dsv41HyperConnection.mixes`.
+
+    Computes `raw = F.linear(flat, fn) * rsqrt(mean(flat^2) + norm_eps)` in exact FP32
+    over chunks of `_MHC_TOKEN_CHUNK` tokens so `S_local = 32,768` never materializes
+    multiple 2.5 GiB FP32 copies of `x [B, S, 4, 5120]` during recompute backward.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        fn: Tensor,
+        norm_eps: float,
+    ) -> Tensor:
+        leading = x.shape[:-2]
+        hc, dim = x.shape[-2], x.shape[-1]
+        in_dim = hc * dim
+        x_2d = x.reshape(-1, in_dim)
+        n_tok = x_2d.shape[0]
+        fn_f = fn.float()
+        out_dim = fn_f.shape[0]
+        raw = torch.empty((n_tok, out_dim), dtype=torch.float32, device=x.device)
+        rsqrt_all = torch.empty((n_tok, 1), dtype=torch.float32, device=x.device)
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            xf = x_2d[i0:i1].float()
+            r = torch.rsqrt(xf.square().mean(-1, keepdim=True) + norm_eps)
+            rsqrt_all[i0:i1] = r
+            raw[i0:i1] = F.linear(xf, fn_f) * r
+        ctx.save_for_backward(x, fn, rsqrt_all)
+        ctx.norm_eps = norm_eps
+        return raw.view(*leading, out_dim)
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: Any
+    ) -> tuple[Tensor | None, Tensor | None, None]:
+        grad_raw: Tensor = grad_outputs[0]
+        x, fn, rsqrt_all = ctx.saved_tensors
+        hc, dim = x.shape[-2], x.shape[-1]
+        in_dim = hc * dim
+        x_2d = x.reshape(-1, in_dim)
+        n_tok = x_2d.shape[0]
+        fn_f = fn.float()
+        g_2d = grad_raw.reshape(n_tok, fn_f.shape[0]).float()
+
+        dx_2d = torch.empty_like(x_2d) if ctx.needs_input_grad[0] else None
+        dfn = torch.zeros_like(fn_f) if ctx.needs_input_grad[1] else None
+        inv_d = 1.0 / float(in_dim)
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            xf = x_2d[i0:i1].float()
+            r = rsqrt_all[i0:i1]
+            gc = g_2d[i0:i1]
+            gc_r = gc * r
+            if dfn is not None:
+                dfn.addmm_(gc_r.t(), xf)
+            if dx_2d is not None:
+                # y = (xf @ fn^T) * r, r = (mean(xf^2) + eps)^(-1/2)
+                # dL/dxf = (gc * r) @ fn - (sum(gc * y, dim=-1, keepdim=True) * r^2 / in_dim) * xf
+                y_no_r = F.linear(xf, fn_f)
+                dot = (gc * y_no_r).sum(dim=-1, keepdim=True)
+                dxf = torch.matmul(gc_r, fn_f) - (dot * (r * r * r) * inv_d) * xf
+                dx_2d[i0:i1] = dxf.to(x.dtype)
+
+        dx = dx_2d.view_as(x) if dx_2d is not None else None
+        dfn_out = dfn.to(fn.dtype) if dfn is not None else None
+        return dx, dfn_out, None
+
+
+class _HcPreFn(torch.autograd.Function):
+    """Chunked FP32 `hc_pre`: collapse `[..., hc, D]` -> `[..., D]` without saving FP32 `x`."""
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, pre_mix: Tensor) -> Tensor:  # type: ignore[override]
+        leading = x.shape[:-2]
+        hc, dim = x.shape[-2], x.shape[-1]
+        x_3d = x.reshape(-1, hc, dim)
+        p_2d = pre_mix.reshape(-1, hc)
+        n_tok = x_3d.shape[0]
+        out = torch.empty((n_tok, dim), dtype=x.dtype, device=x.device)
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            out[i0:i1] = (
+                (p_2d[i0:i1].float().unsqueeze(-1) * x_3d[i0:i1].float())
+                .sum(dim=-2)
+                .to(x.dtype)
+            )
+        ctx.save_for_backward(x, pre_mix)
+        return out.view(*leading, dim)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, Tensor | None]:
+        grad_out: Tensor = grad_outputs[0]
+        x, pre_mix = ctx.saved_tensors
+        hc, dim = x.shape[-2], x.shape[-1]
+        x_3d = x.reshape(-1, hc, dim)
+        p_2d = pre_mix.reshape(-1, hc)
+        g_2d = grad_out.reshape(-1, dim)
+        n_tok = x_3d.shape[0]
+        dx = torch.empty_like(x_3d) if ctx.needs_input_grad[0] else None
+        dpre = (
+            torch.empty_like(p_2d, dtype=torch.float32)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            gf = g_2d[i0:i1].float()
+            if dx is not None:
+                dx[i0:i1] = (p_2d[i0:i1].float().unsqueeze(-1) * gf.unsqueeze(-2)).to(
+                    x.dtype
+                )
+            if dpre is not None:
+                dpre[i0:i1] = (x_3d[i0:i1].float() * gf.unsqueeze(-2)).sum(dim=-1)
+        return (
+            dx.view_as(x) if dx is not None else None,
+            dpre.view_as(pre_mix).to(pre_mix.dtype) if dpre is not None else None,
+        )
+
+
+class _HcPostFn(torch.autograd.Function):
+    """Chunked FP32 `hc_post`: mix `sublayer_out` + `residual` without saving 15 GiB FP32 tensors."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        sublayer_out: Tensor,
+        residual: Tensor,
+        post: Tensor,
+        comb: Tensor,
+    ) -> Tensor:
+        leading = residual.shape[:-2]
+        hc, dim = residual.shape[-2], residual.shape[-1]
+        sub_2d = sublayer_out.reshape(-1, dim)
+        res_3d = residual.reshape(-1, hc, dim)
+        post_2d = post.reshape(-1, hc)
+        comb_3d = comb.reshape(-1, hc, hc)
+        n_tok = res_3d.shape[0]
+        out = torch.empty_like(res_3d)
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            yc = post_2d[i0:i1].float().unsqueeze(-1) * sub_2d[i0:i1].float().unsqueeze(
+                -2
+            ) + torch.matmul(
+                comb_3d[i0:i1].float().transpose(-1, -2),
+                res_3d[i0:i1].float(),
+            )
+            out[i0:i1] = yc.to(sublayer_out.dtype)
+        ctx.save_for_backward(sublayer_out, residual, post, comb)
+        return out.view(*leading, hc, dim)
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: Any
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+        grad_out: Tensor = grad_outputs[0]
+        sublayer_out, residual, post, comb = ctx.saved_tensors
+        hc, dim = residual.shape[-2], residual.shape[-1]
+        sub_2d = sublayer_out.reshape(-1, dim)
+        res_3d = residual.reshape(-1, hc, dim)
+        post_2d = post.reshape(-1, hc)
+        comb_3d = comb.reshape(-1, hc, hc)
+        g_3d = grad_out.reshape(-1, hc, dim)
+        n_tok = res_3d.shape[0]
+
+        dsub = torch.empty_like(sub_2d) if ctx.needs_input_grad[0] else None
+        dres = torch.empty_like(res_3d) if ctx.needs_input_grad[1] else None
+        dpost = (
+            torch.empty_like(post_2d, dtype=torch.float32)
+            if ctx.needs_input_grad[2]
+            else None
+        )
+        dcomb = (
+            torch.empty_like(comb_3d, dtype=torch.float32)
+            if ctx.needs_input_grad[3]
+            else None
+        )
+        for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
+            i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
+            gf = g_3d[i0:i1].float()
+            if dsub is not None:
+                dsub[i0:i1] = (
+                    (gf * post_2d[i0:i1].float().unsqueeze(-1))
+                    .sum(dim=-2)
+                    .to(sublayer_out.dtype)
+                )
+            if dres is not None:
+                dres[i0:i1] = torch.matmul(comb_3d[i0:i1].float(), gf).to(
+                    residual.dtype
+                )
+            if dpost is not None:
+                dpost[i0:i1] = (gf * sub_2d[i0:i1].float().unsqueeze(-2)).sum(dim=-1)
+            if dcomb is not None:
+                # y = comb^T @ res => dL/d(comb^T) = gf @ res^T => dL/d(comb) = res @ gf^T
+                dcomb[i0:i1] = torch.matmul(res_3d[i0:i1].float(), gf.transpose(-1, -2))
+        return (
+            dsub.view_as(sublayer_out) if dsub is not None else None,
+            dres.view_as(residual) if dres is not None else None,
+            dpost.view_as(post).to(post.dtype) if dpost is not None else None,
+            dcomb.view_as(comb).to(comb.dtype) if dcomb is not None else None,
+        )
+
+
 class Dsv41HyperConnection(nn.Module):
     """Single-Pass mHC router matching `dsv41_ref/inference/model.py:909-997`.
 
@@ -121,9 +329,7 @@ class Dsv41HyperConnection(nn.Module):
         """Compute `(pre [..., hc], post [..., hc], comb [..., hc, hc])` in FP32."""
         hc = self.hc_mult
         leading = x.shape[:-2]
-        flat = x.reshape(*leading, hc * self.hidden_size).float()
-        rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.norm_eps)
-        raw = F.linear(flat, self.fn.float()) * rsqrt
+        raw = cast(Tensor, _HcMixProjFn.apply(x, self.fn, self.norm_eps))
         m_pre, m_post, m_comb = raw.split([hc, hc, hc * hc], dim=-1)
         b_pre, b_post, b_comb = self.base.float().split([hc, hc, hc * hc])
         s_pre, s_post, s_comb = self.scale.float().unbind(0)
@@ -145,7 +351,7 @@ class Dsv41HyperConnection(nn.Module):
     @staticmethod
     def hc_pre(x: Tensor, pre_mix: Tensor) -> Tensor:
         """Collapse `[..., hc, D]` -> `[..., D]` using FP32 `pre_mix [..., hc]`."""
-        return (pre_mix.float().unsqueeze(-1) * x.float()).sum(dim=-2).to(x.dtype)
+        return cast(Tensor, _HcPreFn.apply(x, pre_mix))
 
     @staticmethod
     def hc_post(
@@ -159,10 +365,7 @@ class Dsv41HyperConnection(nn.Module):
         Matches `dsv41_ref/inference/model.py:967`:
           `y[..., k, d] = post[..., k] * x[..., d] + sum_j comb[..., j, k] * residual[..., j, d]`
         """
-        y = post.float().unsqueeze(-1) * sublayer_out.float().unsqueeze(
-            -2
-        ) + torch.matmul(comb.float().transpose(-1, -2), residual.float())
-        return y.to(sublayer_out.dtype)
+        return cast(Tensor, _HcPostFn.apply(sublayer_out, residual, post, comb))
 
     @staticmethod
     def expand(hidden_states: Tensor, hc_mult: int) -> Tensor:
@@ -307,6 +510,71 @@ class Dsv41SharedExpertMLP(nn.Module):
         return out
 
 
+class _AllToAllSingleFn(torch.autograd.Function):
+    """Differentiable `dist.all_to_all_single` for sharded EP token dispatch/combine."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        output_split_sizes: list[int],
+        input_split_sizes: list[int],
+        group: Any,
+    ) -> Tensor:
+        import torch.distributed as dist
+
+        ctx.output_split_sizes = output_split_sizes
+        ctx.input_split_sizes = input_split_sizes
+        ctx.group = group
+        out_rows = sum(output_split_sizes)
+        out = x.new_empty((out_rows,) + tuple(x.shape[1:]))
+        dist.all_to_all_single(
+            out,
+            x.contiguous(),
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=group,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor, None, None, None]:
+        import torch.distributed as dist
+
+        grad_out: Tensor = grad_outputs[0]
+        in_rows = sum(ctx.input_split_sizes)
+        grad_in = grad_out.new_empty((in_rows,) + tuple(grad_out.shape[1:]))
+        dist.all_to_all_single(
+            grad_in,
+            grad_out.contiguous(),
+            output_split_sizes=ctx.input_split_sizes,
+            input_split_sizes=ctx.output_split_sizes,
+            group=ctx.group,
+        )
+        return grad_in, None, None, None
+
+
+class _ReplicatedEpAllReduceFn(torch.autograd.Function):
+    """Out-of-place differentiable EP sum for replicated tokens (`CP == 1`)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        group: Any,
+    ) -> Tensor:
+        import torch.distributed as dist
+
+        out = x.clone()
+        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=group)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor, None]:
+        grad_out: Tensor = grad_outputs[0]
+        return grad_out, None
+
+
 class Dsv41MoELayer(nn.Module):
     """DeepSeek-V4.1-Flash MoE layer (384 frozen MXFP4 routed experts + 1 shared expert)."""
 
@@ -368,13 +636,110 @@ class Dsv41MoELayer(nn.Module):
             if hasattr(dispatcher, attr):
                 setattr(dispatcher, attr, None)
 
+    def _run_experts_bounded(
+        self,
+        sorted_x: Tensor,
+        counts: list[int],
+        sorted_probs: Tensor,
+        *,
+        max_chunk_tokens: int = 65_536,
+    ) -> Tensor:
+        """Run `self.experts`, chunking + checkpointing hot EP ranks above `max_chunk_tokens`.
+
+        On imbalanced MoE layers at `S = 262,144` (`EP=CP=8`), a single hot EP rank (or
+        even a single expert) can receive >150K-600K routed tokens. Splitting into
+        chunks strictly bounded by `max_chunk_tokens` (splitting individual hot experts
+        across row slices when needed) keeps `fc1`/`swiglu` peak HBM strictly bounded
+        (`<= ~1.8 GiB`) with bit-exact outputs and gradients.
+        """
+        total_tokens = int(sorted_x.shape[0])
+        if total_tokens <= max_chunk_tokens:
+            out, _ = self.experts(sorted_x, counts, permuted_probs=sorted_probs)
+            return out
+
+        n_exp = len(counts)
+        chunks: list[tuple[list[int], int, int]] = []  # (sub_counts, t0, t1)
+        e0 = 0
+        tok0 = 0
+        acc = 0
+
+        def _flush(end_e: int) -> None:
+            nonlocal e0, tok0, acc
+            if acc > 0:
+                sc = [0] * e0 + counts[e0:end_e] + [0] * (n_exp - end_e)
+                chunks.append((sc, tok0, tok0 + acc))
+                tok0 += acc
+                acc = 0
+            e0 = end_e
+
+        for e, c in enumerate(counts):
+            if c > max_chunk_tokens:
+                _flush(e)
+                rem = c
+                while rem > 0:
+                    step = min(rem, max_chunk_tokens)
+                    sc = [0] * n_exp
+                    sc[e] = step
+                    chunks.append((sc, tok0, tok0 + step))
+                    tok0 += step
+                    rem -= step
+                e0 = e + 1
+            elif acc > 0 and acc + c > max_chunk_tokens:
+                _flush(e)
+                acc = c
+            else:
+                acc += c
+        _flush(n_exp)
+
+        if len(chunks) <= 1:
+            out, _ = self.experts(sorted_x, counts, permuted_probs=sorted_probs)
+            return out
+
+        parts: list[Tensor] = []
+        use_ckpt = torch.is_grad_enabled()
+        for sub_counts, t0, t1 in chunks:
+            sub_x = sorted_x[t0:t1]
+            sub_p = sorted_probs[t0:t1]
+            if use_ckpt:
+
+                def _make_chunk(_sc: list[int]) -> Any:
+                    def _fn(_sx: Tensor, _sp: Tensor) -> Tensor:
+                        _o, _ = self.experts(_sx, _sc, permuted_probs=_sp)
+                        return _o
+
+                    return _fn
+
+                part = cast(
+                    Tensor,
+                    torch_checkpoint(
+                        _make_chunk(sub_counts),
+                        sub_x,
+                        sub_p,
+                        use_reentrant=False,
+                    ),
+                )
+            else:
+                part, _ = self.experts(sub_x, sub_counts, permuted_probs=sub_p)
+            parts.append(part)
+        return torch.cat(parts, dim=0)
+
     def forward(
         self,
         x: Tensor,
         *,
         is_image_mask: Tensor | None = None,
+        ep_tokens_sharded: bool = False,
     ) -> Tensor:
-        """Forward on `[..., D]` (supports both `[B, S, D]` and `[S, B, D]`)."""
+        """Forward on `[..., D]` (supports both `[B, S, D]` and `[S, B, D]`).
+
+        When `ep_group` has world size > 1:
+        - `ep_tokens_sharded=True` (e.g. `EP=CP=8` or `EP=DP=8` where each rank holds a
+          distinct token shard): performs differentiable `all_to_all_single` token
+          dispatch to expert-owning ranks and combine back to token-owning ranks.
+        - `ep_tokens_sharded=False` (replicated tokens across EP ranks, e.g. `CP=1`
+          inference/parity): computes local experts and sums via out-of-place
+          `_ReplicatedEpAllReduceFn`.
+        """
         orig_shape = x.shape
         flat_x = x.reshape(-1, orig_shape[-1])
         N, D = flat_x.shape
@@ -382,40 +747,134 @@ class Dsv41MoELayer(nn.Module):
         weights, indices = self.router(flat_x, is_image_mask=is_image_mask)
         shared_out = self.shared_experts(flat_x)
 
-        # Permute tokens for local routed experts [expert_offset, expert_offset + num_local_experts).
         flat_idx = indices.reshape(-1)  # [N * topk]
         flat_w = weights.reshape(-1)  # [N * topk]
         tok_ids = torch.arange(N, device=x.device).repeat_interleave(self.topk)
 
-        local_mask = (flat_idx >= self.expert_offset) & (
-            flat_idx < self.expert_offset + self.num_local_experts
-        )
-        local_experts = flat_idx[local_mask] - self.expert_offset
-        local_toks = tok_ids[local_mask]
-        local_probs = flat_w[local_mask]
-
-        if local_experts.numel() > 0:
-            order = torch.argsort(local_experts, stable=True)
-            sorted_experts = local_experts[order]
-            sorted_toks = local_toks[order]
-            sorted_probs = local_probs[order]
-            counts = torch.bincount(
-                sorted_experts, minlength=self.num_local_experts
-            ).tolist()
-            permuted_x = flat_x.index_select(0, sorted_toks)
-            expert_out, _ = self.experts(
-                permuted_x, counts, permuted_probs=sorted_probs
-            )
-            routed_out = torch.zeros((N, D), dtype=expert_out.dtype, device=x.device)
-            routed_out.index_add_(0, sorted_toks, expert_out)
-        else:
-            routed_out = torch.zeros((N, D), dtype=x.dtype, device=x.device)
-
+        ep_world = 1
         if self.ep_group is not None:
             import torch.distributed as dist
 
-            if dist.get_world_size(self.ep_group) > 1:
-                dist.all_reduce(routed_out, op=dist.ReduceOp.SUM, group=self.ep_group)
+            ep_world = dist.get_world_size(self.ep_group)
+
+        if ep_world > 1 and ep_tokens_sharded:
+            import torch.distributed as dist
+
+            dst_ranks = torch.div(
+                flat_idx, self.num_local_experts, rounding_mode="floor"
+            )
+            local_e = flat_idx - dst_ranks * self.num_local_experts
+            send_order = torch.argsort(dst_ranks, stable=True)
+            send_toks = tok_ids[send_order]
+            send_local_e = local_e[send_order]
+            send_probs = flat_w[send_order]
+
+            send_counts_t = torch.bincount(dst_ranks, minlength=ep_world)
+            recv_counts_t = torch.empty_like(send_counts_t)
+            dist.all_to_all_single(recv_counts_t, send_counts_t, group=self.ep_group)
+            send_splits = send_counts_t.tolist()
+            recv_splits = recv_counts_t.tolist()
+            total_recv = int(sum(recv_splits))
+
+            recv_local_e = torch.empty(
+                (total_recv,), dtype=send_local_e.dtype, device=x.device
+            )
+            dist.all_to_all_single(
+                recv_local_e,
+                send_local_e.contiguous(),
+                output_split_sizes=recv_splits,
+                input_split_sizes=send_splits,
+                group=self.ep_group,
+            )
+            if send_probs.requires_grad:
+                recv_probs = cast(
+                    Tensor,
+                    _AllToAllSingleFn.apply(
+                        send_probs, recv_splits, send_splits, self.ep_group
+                    ),
+                )
+            else:
+                recv_probs = torch.empty(
+                    (total_recv,), dtype=send_probs.dtype, device=x.device
+                )
+                dist.all_to_all_single(
+                    recv_probs,
+                    send_probs.contiguous(),
+                    output_split_sizes=recv_splits,
+                    input_split_sizes=send_splits,
+                    group=self.ep_group,
+                )
+
+            send_x = flat_x.index_select(0, send_toks)
+            recv_x = cast(
+                Tensor,
+                _AllToAllSingleFn.apply(
+                    send_x, recv_splits, send_splits, self.ep_group
+                ),
+            )
+            del send_x
+
+            if total_recv > 0:
+                e_order = torch.argsort(recv_local_e, stable=True)
+                sorted_e = recv_local_e[e_order]
+                sorted_x = recv_x.index_select(0, e_order)
+                del recv_x
+                sorted_probs = recv_probs.index_select(0, e_order)
+                counts = torch.bincount(
+                    sorted_e, minlength=self.num_local_experts
+                ).tolist()
+                sorted_out = self._run_experts_bounded(sorted_x, counts, sorted_probs)
+                del sorted_x
+                inv_e_order = torch.empty_like(e_order)
+                inv_e_order[e_order] = torch.arange(total_recv, device=x.device)
+                recv_out = sorted_out.index_select(0, inv_e_order)
+                del sorted_out
+            else:
+                recv_out = recv_x.new_empty((0, D))
+                del recv_x
+
+            returned_out = cast(
+                Tensor,
+                _AllToAllSingleFn.apply(
+                    recv_out, send_splits, recv_splits, self.ep_group
+                ),
+            )
+            del recv_out
+            routed_out = torch.zeros(
+                (N, D), dtype=returned_out.dtype, device=x.device
+            ).index_add(0, send_toks, returned_out)
+            del returned_out
+        else:
+            # Permute tokens for local routed experts [expert_offset, expert_offset + num_local_experts).
+            local_mask = (flat_idx >= self.expert_offset) & (
+                flat_idx < self.expert_offset + self.num_local_experts
+            )
+            local_experts = flat_idx[local_mask] - self.expert_offset
+            local_toks = tok_ids[local_mask]
+            local_probs = flat_w[local_mask]
+
+            if local_experts.numel() > 0:
+                order = torch.argsort(local_experts, stable=True)
+                sorted_experts = local_experts[order]
+                sorted_toks = local_toks[order]
+                sorted_probs = local_probs[order]
+                counts = torch.bincount(
+                    sorted_experts, minlength=self.num_local_experts
+                ).tolist()
+                permuted_x = flat_x.index_select(0, sorted_toks)
+                expert_out, _ = self.experts(
+                    permuted_x, counts, permuted_probs=sorted_probs
+                )
+                routed_out = torch.zeros(
+                    (N, D), dtype=expert_out.dtype, device=x.device
+                ).index_add(0, sorted_toks, expert_out)
+            else:
+                routed_out = torch.zeros((N, D), dtype=x.dtype, device=x.device)
+
+            if ep_world > 1:
+                routed_out = cast(
+                    Tensor, _ReplicatedEpAllReduceFn.apply(routed_out, self.ep_group)
+                )
 
         self._release_transient_moe_dispatcher_state()
         return (routed_out + shared_out).reshape(orig_shape)
@@ -520,19 +979,31 @@ class _Dsv41MhcOffloadSession:
     ) -> None:
         self.controller = controller
         self.offload_layers = offload_layers
-        self.candidates: dict[int, int] = {}  # id(tensor) -> layer_idx
+        self._active_layer: int | None = None
+        self._active_tensor: Tensor | None = None
         self.handles: dict[int, _OffloadHandle] = {}
         self.packed_count = 0
         self.packed_bytes = 0
 
     def register_boundary(self, layer_idx: int, hidden_states: Tensor) -> None:
         if layer_idx in self.offload_layers and hidden_states.ndim == 4:
-            self.candidates[id(hidden_states)] = layer_idx
+            self._active_layer = layer_idx
+            self._active_tensor = hidden_states
+        else:
+            self._active_layer = None
+            self._active_tensor = None
+
+    def clear_boundary(self) -> None:
+        self._active_layer = None
+        self._active_tensor = None
 
     def pack_hook(self, tensor: Tensor) -> Any:
-        layer_idx = self.candidates.get(id(tensor))
-        if layer_idx is None:
+        if self._active_layer is None or tensor is not self._active_tensor:
             return tensor
+        layer_idx = self._active_layer
+        existing = self.handles.get(layer_idx)
+        if existing is not None:
+            return existing
         nbytes = tensor.numel() * tensor.element_size()
         if tensor.is_cuda:
             stream = self.controller.get_copy_stream(tensor.device)
@@ -572,13 +1043,16 @@ class _Dsv41MhcOffloadSession:
         if prev is None or prev.prefetched is not None or prev.device.type != "cuda":
             return
         stream = self.controller.get_copy_stream(prev.device)
+        compute_stream = torch.cuda.current_stream(prev.device)
         dst = torch.empty(prev.shape, dtype=prev.dtype, device=prev.device)
+        stream.wait_stream(compute_stream)
         if prev.d2h_event is not None:
             stream.wait_event(prev.d2h_event)
         with torch.cuda.stream(stream):
             dst.copy_(prev.host_buf, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record(stream)
+        dst.record_stream(stream)
         prev.prefetched = (dst, ev)
 
     def unpack_hook(self, packed: Any) -> Tensor:
@@ -800,7 +1274,10 @@ class Dsv41TransformerLayer(nn.Module):
         # Single-Pass mHC FFN sublayer (uses attn_pre computed above).
         ffn_pre, ffn_post, ffn_comb = self.hc_ffn.mixes(x)
         ffn_in = Dsv41HyperConnection.hc_pre(x, attn_pre)
-        ffn_out = self.mlp(self.ffn_norm(ffn_in))
+        ep_tokens_sharded = (
+            shared_ctx.cp_info is not None and shared_ctx.cp_info.cp_size > 1
+        )
+        ffn_out = self.mlp(self.ffn_norm(ffn_in), ep_tokens_sharded=ep_tokens_sharded)
         x = Dsv41HyperConnection.hc_post(ffn_out, x, ffn_post, ffn_comb)
 
         return x, ffn_pre, compress_kv_out
@@ -925,16 +1402,20 @@ def dsv41_decoder_forward(
 
                 return _step
 
-            x, pre_mix, compress_kv = cast(
-                tuple[Tensor, Tensor, Tensor],
-                torch_checkpoint(
-                    _make_step(layer),
-                    x,
-                    pre_mix,
-                    compress_kv,
-                    use_reentrant=False,
-                ),
-            )
+            try:
+                x, pre_mix, compress_kv = cast(
+                    tuple[Tensor, Tensor, Tensor],
+                    torch_checkpoint(
+                        _make_step(layer),
+                        x,
+                        pre_mix,
+                        compress_kv,
+                        use_reentrant=False,
+                    ),
+                )
+            finally:
+                if session is not None:
+                    session.clear_boundary()
     return x, pre_mix
 
 

@@ -161,12 +161,13 @@ if _HAS_TRITON:  # pragma: no cover - exercised on CUDA pods
         BLOCK_M: tl.constexpr,
         GROUPS_K: tl.constexpr,
     ):
-        # Each program decodes [BLOCK_M, GROUPS_K * 32] elements for expert pid_e.
-        pid_e = tl.program_id(0)
-        pid_m = tl.program_id(1)
-        pid_g = tl.program_id(2)
+        # Use int64 index arithmetic so E >= 96 (e.g., EP=4 on 4xB300 where
+        # E * 4608 * 5120 = 2.26e9 > INT32_MAX) never overflows!
+        pid_e = tl.program_id(0).to(tl.int64)
+        pid_m = tl.program_id(1).to(tl.int64)
+        pid_g = tl.program_id(2).to(tl.int64)
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         mask_m = offs_m < M
 
         # Process GROUPS_K groups of 32 elements (= 16 packed bytes per group).
@@ -185,7 +186,7 @@ if _HAS_TRITON:  # pragma: no cover - exercised on CUDA pods
                     float("nan"),
                     tl.exp2(s_u8.to(tl.float32) - 127.0),
                 )
-                offs_byte = g * 16 + tl.arange(0, 16)
+                offs_byte = g * 16 + tl.arange(0, 16).to(tl.int64)
                 packed = tl.load(
                     w_ptr
                     + pid_e * stride_we
@@ -197,7 +198,7 @@ if _HAS_TRITON:  # pragma: no cover - exercised on CUDA pods
                 lo = _decode_fp4_nibble(packed & 0x0F) * scale[:, None]
                 hi = _decode_fp4_nibble((packed >> 4) & 0x0F) * scale[:, None]
 
-                offs_even = (g * 32) + tl.arange(0, 16) * 2
+                offs_even = (g * 32) + tl.arange(0, 16).to(tl.int64) * 2
                 offs_odd = offs_even + 1
                 tl.store(
                     out_ptr
@@ -446,10 +447,99 @@ def quant_mxfp4(weight: Tensor) -> tuple[Tensor, Tensor]:
     return packed, scale_out.contiguous()
 
 
+_SWIGLU_TOKEN_CHUNK = 4096
+
+
+class _SwiGLUWithLimitFn(torch.autograd.Function):
+    """Chunked FP32 clamped SwiGLU (+ optional router prob scaling) for low peak HBM."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        limit: float,
+        probs: Tensor | None,
+    ) -> Tensor:
+        leading = x.shape[:-1]
+        two_h = x.shape[-1]
+        half = two_h // 2
+        x_2d = x.reshape(-1, two_h)
+        n_tok = x_2d.shape[0]
+        p_1d = probs.reshape(-1) if probs is not None else None
+        out = x.new_empty((n_tok, half))
+        for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
+            i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
+            chunk = x_2d[i0:i1]
+            g = chunk[:, :half].float().clamp(max=limit)
+            u = chunk[:, half:].float().clamp(-limit, limit)
+            y = F.silu(g) * u
+            if p_1d is not None:
+                y = y * p_1d[i0:i1].float().unsqueeze(-1)
+            out[i0:i1] = y.to(x.dtype)
+        ctx.limit = limit
+        ctx.has_probs = probs is not None
+        if probs is not None:
+            ctx.save_for_backward(x, probs)
+        else:
+            ctx.save_for_backward(x)
+        return out.view(*leading, half)
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: Any
+    ) -> tuple[Tensor | None, None, Tensor | None]:
+        grad_out: Tensor = grad_outputs[0]
+        if ctx.has_probs:
+            x, probs = ctx.saved_tensors
+            p_1d: Tensor | None = probs.reshape(-1)
+        else:
+            (x,) = ctx.saved_tensors
+            probs = None
+            p_1d = None
+        limit: float = ctx.limit
+        two_h = x.shape[-1]
+        half = two_h // 2
+        x_2d = x.reshape(-1, two_h)
+        g_2d = grad_out.reshape(-1, half)
+        n_tok = x_2d.shape[0]
+
+        dx_2d = torch.empty_like(x_2d) if ctx.needs_input_grad[0] else None
+        dp_1d = (
+            torch.empty_like(p_1d)
+            if (p_1d is not None and ctx.needs_input_grad[2])
+            else None
+        )
+        for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
+            i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
+            chunk = x_2d[i0:i1]
+            g_raw = chunk[:, :half].float()
+            u_raw = chunk[:, half:].float()
+            g_c = g_raw.clamp(max=limit)
+            u_c = u_raw.clamp(-limit, limit)
+            sig = torch.sigmoid(g_c)
+            silu_g = g_c * sig
+            dy = g_2d[i0:i1].float()
+            if dp_1d is not None:
+                dp_1d[i0:i1] = (dy * (silu_g * u_c)).sum(dim=-1).to(dp_1d.dtype)
+            if dx_2d is not None:
+                dy_p = (
+                    dy * p_1d[i0:i1].float().unsqueeze(-1) if p_1d is not None else dy
+                )
+                dsilu = sig * (1.0 + g_c * (1.0 - sig))
+                dg = (dy_p * u_c * dsilu) * (g_raw <= limit)
+                du = (dy_p * silu_g) * ((u_raw >= -limit) & (u_raw <= limit))
+                dx_2d[i0:i1, :half] = dg.to(x.dtype)
+                dx_2d[i0:i1, half:] = du.to(x.dtype)
+        dx = dx_2d.view_as(x) if dx_2d is not None else None
+        dp = dp_1d.view_as(probs) if (dp_1d is not None and probs is not None) else None
+        return dx, None, dp
+
+
 def apply_swiglu_with_limit(
     x: Tensor,
     *,
     limit: float = DEFAULT_SWIGLU_LIMIT,
+    probs: Tensor | None = None,
 ) -> Tensor:
     """DeepSeek-V4.1 clamped SwiGLU in FP32 (`gate <= limit`, `|up| <= limit`).
 
@@ -457,13 +547,11 @@ def apply_swiglu_with_limit(
       - `gate, up = x.chunk(2, dim=-1)`
       - `gate = gate.float().clamp(max=limit)`
       - `up = up.float().clamp(-limit, limit)`
-      - `return (F.silu(gate) * up).to(x.dtype)`
+      - `return (F.silu(gate) * up * probs).to(x.dtype)`
+    Uses chunked FP32 execution (`_SWIGLU_TOKEN_CHUNK = 4096`) to avoid huge
+    temporary FP32 buffers on large MoE microbatches.
     """
-    dtype = x.dtype
-    gate, up = x.chunk(2, dim=-1)
-    gate_f32 = gate.float().clamp(max=limit)
-    up_f32 = up.float().clamp(-limit, limit)
-    return (F.silu(gate_f32) * up_f32).to(dtype)
+    return cast(Tensor, _SwiGLUWithLimitFn.apply(x, float(limit), probs))
 
 
 class StaticMxfp4ScratchPool:
@@ -524,17 +612,16 @@ def _grouped_gemm_forward(
     out_dim = w_bf16.shape[1] if trans_b else w_bf16.shape[2]
     if x.shape[0] == 0:
         return x.new_empty((0, out_dim))
-    splits = x.split(batch_sizes, dim=0)
-    parts: list[Tensor] = []
-    for e_idx, chunk in enumerate(splits):
-        if chunk.shape[0] == 0:
+    out = x.new_empty((x.shape[0], out_dim))
+    offset = 0
+    for e_idx, cnt in enumerate(batch_sizes):
+        if cnt == 0:
             continue
+        end = offset + cnt
         w_e = w_bf16[e_idx]
-        if trans_b:
-            parts.append(F.linear(chunk, w_e))
-        else:
-            parts.append(chunk @ w_e)
-    return torch.cat(parts, dim=0) if parts else x.new_empty((0, out_dim))
+        torch.matmul(x[offset:end], w_e.t() if trans_b else w_e, out=out[offset:end])
+        offset = end
+    return out
 
 
 class _FrozenMxfp4GroupedGemmFn(torch.autograd.Function):
@@ -813,9 +900,9 @@ class FrozenMxfp4TEGroupedMLP(nn.Module):
         permuted_probs: Tensor | None = None,
     ) -> tuple[Tensor, None]:
         fc1_out, _ = self.linear_fc1(permuted_local_hidden_states, tokens_per_expert)
-        act = apply_swiglu_with_limit(fc1_out, limit=self.swiglu_limit)
-        if permuted_probs is not None:
-            act = (act.float() * permuted_probs.float().unsqueeze(-1)).to(act.dtype)
+        act = apply_swiglu_with_limit(
+            fc1_out, limit=self.swiglu_limit, probs=permuted_probs
+        )
         fc2_out, _ = self.linear_fc2(act, tokens_per_expert)
         return fc2_out, None
 

@@ -84,6 +84,161 @@ def _sparse_attn_reference(
     return out.to(q.dtype)
 
 
+_TILELANG_SPARSE_MQA_SMEM_BYTES = 196608
+_CHUNKED_SPARSE_MQA_Q_CHUNK = 256
+
+
+def _tilelang_sparse_mqa_supported(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    try:
+        props = torch.cuda.get_device_properties(device)
+        optin = int(
+            getattr(
+                props,
+                "shared_memory_per_block_optin",
+                getattr(props, "shared_memory_per_block", 0),
+            )
+        )
+        return optin >= _TILELANG_SPARSE_MQA_SMEM_BYTES
+    except Exception:
+        return False
+
+
+class _ChunkedSparseMqaFn(torch.autograd.Function):
+    """Memory-bounded cuBLAS Flash-Sparse-MQA (`O(Q_chunk * K * D)` peak memory).
+
+    Matches `_sparse_attn_reference` and TileLang sparse MQA with exact FP32
+    softmax + `attn_sink` in both forward and backward, while keeping peak
+    intermediate memory `< 256 MiB` even at `S = 262,144` on SM120 GPUs where
+    TileLang's 192 KiB SMEM kernel cannot launch.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        q: Tensor,
+        kv: Tensor,
+        attn_sink: Tensor,
+        topk_idxs: Tensor,
+        sm_scale: float,
+        q_chunk: int = _CHUNKED_SPARSE_MQA_Q_CHUNK,
+    ) -> Tensor:
+        B, S, H, D = q.shape
+        K = int(topk_idxs.shape[-1])
+        out = torch.empty_like(q)
+        compute_dtype = q.dtype
+        kv_compute = kv.to(compute_dtype)
+        sinks_h = attn_sink.float().view(1, 1, H, 1)
+        scale = float(sm_scale)
+
+        for s0 in range(0, S, q_chunk):
+            s1 = min(s0 + q_chunk, S)
+            qc = s1 - s0
+            idx_c = topk_idxs[:, s0:s1, :]
+            valid_c = idx_c >= 0
+            safe_c = idx_c.clamp_min(0).to(torch.long)
+            gathered = torch.gather(
+                kv_compute,
+                1,
+                safe_c.reshape(B, -1).unsqueeze(-1).expand(-1, -1, D),
+            ).reshape(B * qc, K, D)
+            q_c = q[:, s0:s1].reshape(B * qc, H, D)
+            scores = torch.bmm(q_c, gathered.transpose(1, 2)).float() * scale
+            scores = scores.view(B, qc, H, K).masked_fill(
+                ~valid_c.unsqueeze(2), float("-inf")
+            )
+            sinks = sinks_h.expand(B, qc, H, 1)
+            probs = torch.softmax(torch.cat((scores, sinks), dim=-1), dim=-1)
+            attn_probs = probs[..., :-1].to(compute_dtype).reshape(B * qc, H, K)
+            out_c = torch.bmm(attn_probs, gathered).reshape(B, qc, H, D)
+            out[:, s0:s1] = out_c.to(q.dtype)
+
+        ctx.save_for_backward(q, kv, attn_sink, topk_idxs)
+        ctx.sm_scale = scale
+        ctx.q_chunk = int(q_chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
+        grad_out = grad_outputs[0]
+        q, kv, attn_sink, topk_idxs = ctx.saved_tensors
+        scale = float(ctx.sm_scale)
+        q_chunk = int(ctx.q_chunk)
+
+        B, S, H, D = q.shape
+        S_kv = int(kv.shape[1])
+        K = int(topk_idxs.shape[-1])
+        compute_dtype = q.dtype
+        kv_compute = kv.to(compute_dtype)
+        sinks_h = attn_sink.float().view(1, 1, H, 1)
+
+        dq = torch.empty_like(q) if ctx.needs_input_grad[0] else None
+        dkv_fp32 = (
+            torch.zeros((B * S_kv, D), dtype=torch.float32, device=kv.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        d_sink = (
+            torch.zeros(H, dtype=torch.float32, device=attn_sink.device)
+            if ctx.needs_input_grad[2]
+            else None
+        )
+        batch_offsets = (
+            torch.arange(B, device=kv.device, dtype=torch.long).view(B, 1, 1) * S_kv
+        )
+
+        for s0 in range(0, S, q_chunk):
+            s1 = min(s0 + q_chunk, S)
+            qc = s1 - s0
+            idx_c = topk_idxs[:, s0:s1, :]
+            valid_c = idx_c >= 0
+            safe_c = idx_c.clamp_min(0).to(torch.long)
+            gathered = torch.gather(
+                kv_compute,
+                1,
+                safe_c.reshape(B, -1).unsqueeze(-1).expand(-1, -1, D),
+            ).reshape(B * qc, K, D)
+            q_c = q[:, s0:s1].reshape(B * qc, H, D)
+            do_c = grad_out[:, s0:s1].to(compute_dtype).reshape(B * qc, H, D)
+
+            scores = torch.bmm(q_c, gathered.transpose(1, 2)).float() * scale
+            scores = scores.view(B, qc, H, K).masked_fill(
+                ~valid_c.unsqueeze(2), float("-inf")
+            )
+            sinks = sinks_h.expand(B, qc, H, 1)
+            probs = torch.softmax(torch.cat((scores, sinks), dim=-1), dim=-1)
+            attn_probs_f = probs[..., :-1]
+            sink_prob_f = probs[..., -1]
+
+            d_probs = (
+                torch.bmm(do_c, gathered.transpose(1, 2)).float().view(B, qc, H, K)
+            )
+            dot = (attn_probs_f * d_probs).sum(dim=-1, keepdim=True)
+            d_scores = (attn_probs_f * (d_probs - dot) * scale).to(compute_dtype)
+            d_scores_flat = d_scores.reshape(B * qc, H, K)
+
+            if d_sink is not None:
+                d_sink.add_(-(sink_prob_f * dot.squeeze(-1)).sum(dim=(0, 1)))
+            if dq is not None:
+                dq[:, s0:s1] = (
+                    torch.bmm(d_scores_flat, gathered).reshape(B, qc, H, D).to(q.dtype)
+                )
+            if dkv_fp32 is not None:
+                attn_probs_c = attn_probs_f.to(compute_dtype).reshape(B * qc, H, K)
+                d_kv_c = (
+                    torch.bmm(attn_probs_c.transpose(1, 2), do_c).float()
+                    + torch.bmm(d_scores_flat.transpose(1, 2), q_c).float()
+                )
+                d_kv_c = d_kv_c.view(B, qc, K, D) * valid_c.unsqueeze(-1).float()
+                flat_kv_idx = (safe_c + batch_offsets).reshape(-1)
+                dkv_fp32.index_add_(0, flat_kv_idx, d_kv_c.reshape(-1, D))
+
+        dkv = dkv_fp32.view(B, S_kv, D).to(kv.dtype) if dkv_fp32 is not None else None
+        d_sink_out = d_sink.to(attn_sink.dtype) if d_sink is not None else None
+        return dq, dkv, d_sink_out, None, None, None
+
+
 def sparse_mqa_attention(
     q: Tensor,
     kv: Tensor,
@@ -91,8 +246,14 @@ def sparse_mqa_attention(
     topk_idxs: Tensor,
     sm_scale: float,
 ) -> Tensor:
-    """Dispatch TileLang sparse MQA on CUDA BF16, exact FP32 reference otherwise."""
-    if q.is_cuda and q.dtype == torch.bfloat16 and kv.shape[1] > 0:  # pragma: no cover
+    """Dispatch TileLang sparse MQA on SM90/SM100 CUDA BF16, chunked Flash-MQA on CUDA otherwise."""
+    if kv.shape[1] == 0:
+        return torch.zeros_like(q)
+    if (
+        q.is_cuda
+        and q.dtype == torch.bfloat16
+        and _tilelang_sparse_mqa_supported(q.device)
+    ):  # pragma: no cover
         try:
             from art.megatron.dsv4.kernel.tilelang_sparse_mla import (
                 sparse_attn_tilelang,
@@ -107,6 +268,12 @@ def sparse_mqa_attention(
             ).to(q.dtype)
         except Exception:
             pass
+    if q.is_cuda or int(q.shape[1]) > _CHUNKED_SPARSE_MQA_Q_CHUNK:
+        out = _ChunkedSparseMqaFn.apply(
+            q, kv, attn_sink, topk_idxs, float(sm_scale), _CHUNKED_SPARSE_MQA_Q_CHUNK
+        )
+        assert isinstance(out, Tensor)
+        return out
     return _sparse_attn_reference(q, kv, attn_sink, topk_idxs, sm_scale)
 
 
@@ -534,7 +701,7 @@ class Dsv41Compressor(nn.Module):
         w_dtype = torch.float32 if self.ratio > 1 else dtype
         self.wkv = nn.Linear(self.dim, self.head_dim, bias=False, dtype=w_dtype)
         if self.ratio > 1:
-            wgate = nn.Linear(self.dim, 1, bias=False, dtype=torch.float32)
+            wgate = nn.Linear(self.dim, self.head_dim, bias=False, dtype=torch.float32)
             setattr(self.wkv.weight, "_keep_fp32", True)
             setattr(wgate.weight, "_keep_fp32", True)
             self.wgate: nn.Linear | None = wgate
@@ -571,14 +738,14 @@ class Dsv41Compressor(nn.Module):
                 return x.new_empty((B, 0, self.head_dim))
             x_f = x.float()
             kv_all = self.wkv(x_f)  # [B, S, head_dim] FP32
-            score_all = self.wgate(x_f)  # [B, S, 1] FP32
+            score_all = self.wgate(x_f)  # [B, S, head_dim] FP32
             flat_idx = ratio_layout.pair_indices.reshape(B, S_c * self.ratio)
             kv_grp = torch.gather(
                 kv_all, 1, flat_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
             ).reshape(B, S_c, self.ratio, self.head_dim)
-            sc_grp = torch.gather(score_all, 1, flat_idx.unsqueeze(-1)).reshape(
-                B, S_c, self.ratio, 1
-            )
+            sc_grp = torch.gather(
+                score_all, 1, flat_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
+            ).reshape(B, S_c, self.ratio, self.head_dim)
             pooled = (kv_grp * sc_grp.softmax(dim=2)).sum(dim=2).to(out_dtype)
             return _rms_norm_fp32(pooled, self.norm_weight, self.rms_norm_eps)
 

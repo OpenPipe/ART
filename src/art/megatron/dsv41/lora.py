@@ -264,6 +264,166 @@ class Dsv41GroupedWoALoRA(nn.Module):
         return out if self.scale == 1.0 else out * self.scale
 
 
+class _GroupedFC1LoRAAddFn(torch.autograd.Function):
+    """In-place low-rank FC1 LoRA addition onto fresh `base_out` (zero `[N, 2H]` copies)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        base_out: Tensor,
+        h1_all: Tensor,
+        h3_all: Tensor,
+        w1_B: Tensor,
+        w3_B: Tensor,
+        counts: tuple[int, ...],
+        scale: float,
+    ) -> Tensor:
+        ctx.mark_dirty(base_out)
+        half = base_out.shape[-1] // 2
+        dtype = base_out.dtype
+        h1_c = h1_all.to(dtype)
+        h3_c = h3_all.to(dtype)
+        w1_c = w1_B.to(dtype)
+        w3_c = w3_B.to(dtype)
+        offset = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            end = offset + cnt
+            base_out[offset:end, :half].addmm_(
+                h1_c[offset:end], w1_c[e].t(), alpha=scale
+            )
+            base_out[offset:end, half:].addmm_(
+                h3_c[offset:end], w3_c[e].t(), alpha=scale
+            )
+            offset = end
+        ctx.save_for_backward(h1_all, h3_all, w1_B, w3_B)
+        ctx.counts = counts
+        ctx.scale = scale
+        return base_out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
+        grad_out: Tensor = grad_outputs[0]
+        h1_all, h3_all, w1_B, w3_B = ctx.saved_tensors
+        counts: tuple[int, ...] = ctx.counts
+        scale: float = ctx.scale
+        half = grad_out.shape[-1] // 2
+        g_dtype = grad_out.dtype
+
+        gh1 = torch.empty_like(h1_all) if ctx.needs_input_grad[1] else None
+        gh3 = torch.empty_like(h3_all) if ctx.needs_input_grad[2] else None
+        gw1_B = torch.zeros_like(w1_B) if ctx.needs_input_grad[3] else None
+        gw3_B = torch.zeros_like(w3_B) if ctx.needs_input_grad[4] else None
+
+        offset = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            end = offset + cnt
+            g_g = grad_out[offset:end, :half]
+            g_u = grad_out[offset:end, half:]
+            if gh1 is not None:
+                v = torch.matmul(g_g, w1_B[e].to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gh1[offset:end] = v.to(gh1.dtype)
+            if gh3 is not None:
+                v = torch.matmul(g_u, w3_B[e].to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gh3[offset:end] = v.to(gh3.dtype)
+            if gw1_B is not None:
+                v = torch.matmul(g_g.t(), h1_all[offset:end].to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gw1_B[e] = v.to(gw1_B.dtype)
+            if gw3_B is not None:
+                v = torch.matmul(g_u.t(), h3_all[offset:end].to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gw3_B[e] = v.to(gw3_B.dtype)
+            offset = end
+        return grad_out, gh1, gh3, gw1_B, gw3_B, None, None
+
+
+class _GroupedFC2LoRAAddFn(torch.autograd.Function):
+    """In-place low-rank FC2 LoRA addition onto fresh `base_out` (zero `[N, D]` copies)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        base_out: Tensor,
+        h2_all: Tensor,
+        w2_B: Tensor,
+        counts: tuple[int, ...],
+        scale: float,
+        shared_b: bool,
+    ) -> Tensor:
+        ctx.mark_dirty(base_out)
+        dtype = base_out.dtype
+        h2_c = h2_all.to(dtype)
+        w2_c = w2_B.to(dtype)
+        if shared_b:
+            base_out.addmm_(h2_c, w2_c[0].t(), alpha=scale)
+        else:
+            offset = 0
+            for e, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                end = offset + cnt
+                base_out[offset:end].addmm_(h2_c[offset:end], w2_c[e].t(), alpha=scale)
+                offset = end
+        ctx.save_for_backward(h2_all, w2_B)
+        ctx.counts = counts
+        ctx.scale = scale
+        ctx.shared_b = shared_b
+        return base_out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
+        grad_out: Tensor = grad_outputs[0]
+        h2_all, w2_B = ctx.saved_tensors
+        counts: tuple[int, ...] = ctx.counts
+        scale: float = ctx.scale
+        shared_b: bool = ctx.shared_b
+        g_dtype = grad_out.dtype
+
+        gh2 = torch.empty_like(h2_all) if ctx.needs_input_grad[1] else None
+        gw2_B = torch.zeros_like(w2_B) if ctx.needs_input_grad[2] else None
+
+        if shared_b:
+            if gh2 is not None:
+                v = torch.matmul(grad_out, w2_B[0].to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gh2.copy_(v.to(gh2.dtype))
+            if gw2_B is not None:
+                v = torch.matmul(grad_out.t(), h2_all.to(g_dtype))
+                if scale != 1.0:
+                    v = v * scale
+                gw2_B[0].copy_(v.to(gw2_B.dtype))
+        else:
+            offset = 0
+            for e, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                end = offset + cnt
+                g_e = grad_out[offset:end]
+                if gh2 is not None:
+                    v = torch.matmul(g_e, w2_B[e].to(g_dtype))
+                    if scale != 1.0:
+                        v = v * scale
+                    gh2[offset:end] = v.to(gh2.dtype)
+                if gw2_B is not None:
+                    v = torch.matmul(g_e.t(), h2_all[offset:end].to(g_dtype))
+                    if scale != 1.0:
+                        v = v * scale
+                    gw2_B[e] = v.to(gw2_B.dtype)
+                offset = end
+        return grad_out, gh2, gw2_B, None, None, None
+
+
 class Dsv41SharedOuterExpertFC1LoRA(nn.Module):
     """Wraps `FrozenMxfp4ColumnParallelGroupedLinear` with separate `w1` & `w3` shared-A LoRA.
 
@@ -332,42 +492,43 @@ class Dsv41SharedOuterExpertFC1LoRA(nn.Module):
         base_out, _ = self.linear_fc1(x, tokens_per_expert)
         if x.shape[0] == 0:
             return base_out, None
-        counts = (
-            [int(v) for v in tokens_per_expert.tolist()]
-            if isinstance(tokens_per_expert, Tensor)
-            else [int(v) for v in tokens_per_expert]
+        counts = tuple(
+            int(v)
+            for v in (
+                tokens_per_expert.tolist()
+                if isinstance(tokens_per_expert, Tensor)
+                else tokens_per_expert
+            )
         )
+        if not any(counts):
+            return base_out, None
         if self.expert_layout == "shared_outer":
             h1_all = torch.matmul(x, self.w1_A[0].t())  # [N, r]
             h3_all = torch.matmul(x, self.w3_A[0].t())  # [N, r]
-            h1_splits = h1_all.split(counts, dim=0)
-            h3_splits = h3_all.split(counts, dim=0)
-            deltas: list[Tensor] = []
-            for e, (h1, h3) in enumerate(zip(h1_splits, h3_splits, strict=True)):
-                if h1.shape[0] == 0:
-                    continue
-                g = torch.matmul(h1, self.w1_B[e].t())
-                u = torch.matmul(h3, self.w3_B[e].t())
-                deltas.append(torch.cat((g, u), dim=-1))
         else:
             x_splits = x.split(counts, dim=0)
-            deltas = []
+            h1_parts: list[Tensor] = []
+            h3_parts: list[Tensor] = []
             for e, chunk in enumerate(x_splits):
                 if chunk.shape[0] == 0:
                     continue
-                g = torch.matmul(
-                    torch.matmul(chunk, self.w1_A[e].t()), self.w1_B[e].t()
-                )
-                u = torch.matmul(
-                    torch.matmul(chunk, self.w3_A[e].t()), self.w3_B[e].t()
-                )
-                deltas.append(torch.cat((g, u), dim=-1))
-        if not deltas:
-            return base_out, None
-        delta = torch.cat(deltas, dim=0)
-        if self.scale != 1.0:
-            delta = delta * self.scale
-        return base_out + delta, None
+                h1_parts.append(torch.matmul(chunk, self.w1_A[e].t()))
+                h3_parts.append(torch.matmul(chunk, self.w3_A[e].t()))
+            h1_all = torch.cat(h1_parts, dim=0)
+            h3_all = torch.cat(h3_parts, dim=0)
+        out = cast(
+            Tensor,
+            _GroupedFC1LoRAAddFn.apply(
+                base_out,
+                h1_all,
+                h3_all,
+                self.w1_B,
+                self.w3_B,
+                counts,
+                self.scale,
+            ),
+        )
+        return out, None
 
 
 class Dsv41SharedOuterExpertFC2LoRA(nn.Module):
@@ -423,37 +584,37 @@ class Dsv41SharedOuterExpertFC2LoRA(nn.Module):
         base_out, _ = self.linear_fc2(x, tokens_per_expert)
         if x.shape[0] == 0:
             return base_out, None
-        counts = (
-            [int(v) for v in tokens_per_expert.tolist()]
-            if isinstance(tokens_per_expert, Tensor)
-            else [int(v) for v in tokens_per_expert]
+        counts = tuple(
+            int(v)
+            for v in (
+                tokens_per_expert.tolist()
+                if isinstance(tokens_per_expert, Tensor)
+                else tokens_per_expert
+            )
         )
+        if not any(counts):
+            return base_out, None
         x_splits = x.split(counts, dim=0)
-        if self.expert_layout == "shared_outer":
-            h_parts: list[Tensor] = []
-            for e, chunk in enumerate(x_splits):
-                if chunk.shape[0] == 0:
-                    continue
-                h_parts.append(torch.matmul(chunk, self.w2_A[e].t()))
-            if not h_parts:
-                return base_out, None
-            delta = torch.matmul(torch.cat(h_parts, dim=0), self.w2_B[0].t())
-        else:
-            d_parts: list[Tensor] = []
-            for e, chunk in enumerate(x_splits):
-                if chunk.shape[0] == 0:
-                    continue
-                d_parts.append(
-                    torch.matmul(
-                        torch.matmul(chunk, self.w2_A[e].t()), self.w2_B[e].t()
-                    )
-                )
-            if not d_parts:
-                return base_out, None
-            delta = torch.cat(d_parts, dim=0)
-        if self.scale != 1.0:
-            delta = delta * self.scale
-        return base_out + delta, None
+        h_parts: list[Tensor] = []
+        for e, chunk in enumerate(x_splits):
+            if chunk.shape[0] == 0:
+                continue
+            h_parts.append(torch.matmul(chunk, self.w2_A[e].t()))
+        if not h_parts:
+            return base_out, None
+        h2_all = torch.cat(h_parts, dim=0)
+        out = cast(
+            Tensor,
+            _GroupedFC2LoRAAddFn.apply(
+                base_out,
+                h2_all,
+                self.w2_B,
+                counts,
+                self.scale,
+                self.expert_layout == "shared_outer",
+            ),
+        )
+        return out, None
 
 
 def apply_dsv41_model_lora(

@@ -1313,3 +1313,432 @@ def test_ste_fake_quant_gradients_and_mhc_offload_policy() -> None:
     assert ctrl.resolve_offload_layers(is_cuda=True, hidden_bytes=1024) == frozenset()
     assert ctrl.stats.short_microbatch_skips == 1
     assert not math.isnan(float(y2.sum().item()))
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression Tests for Live GPU Verification Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_compressor_per_channel_wgate_shape_and_forward() -> None:
+    """Real DeepSeek-V4.1-Flash checkpoint stores `compressor.wgate.weight` as `(head_dim, hidden_size)`."""
+    from art.megatron.dsv41.attention import Dsv41Compressor
+
+    comp_r2 = Dsv41Compressor(
+        hidden_size=64,
+        head_dim=32,
+        compress_ratio=2,
+        rms_norm_eps=1e-20,
+        dtype=torch.float32,
+    )
+    assert comp_r2.wgate is not None
+    assert tuple(comp_r2.wgate.weight.shape) == (32, 64)
+    x = torch.randn(2, 10, 64, requires_grad=True)
+    y = comp_r2(x)
+    assert tuple(y.shape) == (2, 5, 32)
+    y.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    comp_r1 = Dsv41Compressor(
+        hidden_size=64,
+        head_dim=32,
+        compress_ratio=1,
+        rms_norm_eps=1e-20,
+        dtype=torch.float32,
+    )
+    assert comp_r1.wgate is None
+
+
+def test_chunked_sparse_mqa_forward_and_backward_matches_reference() -> None:
+    """`_ChunkedSparseMqaFn` (SM120 fallback) must match `_sparse_attn_reference` in fwd & bwd."""
+    from art.megatron.dsv41.attention import (
+        _ChunkedSparseMqaFn,
+        _sparse_attn_reference,
+    )
+
+    torch.manual_seed(7)
+    q1 = torch.randn(1, 19, 4, 32, requires_grad=True)
+    kv1 = torch.randn(1, 24, 32, requires_grad=True)
+    sink1 = torch.randn(4, requires_grad=True)
+    q2 = q1.detach().clone().requires_grad_(True)
+    kv2 = kv1.detach().clone().requires_grad_(True)
+    sink2 = sink1.detach().clone().requires_grad_(True)
+
+    topk = torch.randint(0, 24, (1, 19, 8), dtype=torch.int32)
+    topk[:, :3, 4:] = -1  # exercise causal -1 sentinel padding
+    sm_scale = 32**-0.5
+
+    out_ref = _sparse_attn_reference(q1, kv1, sink1, topk, sm_scale)
+    out_chk = cast(
+        torch.Tensor, _ChunkedSparseMqaFn.apply(q2, kv2, sink2, topk, sm_scale, 7)
+    )
+    assert torch.allclose(out_chk, out_ref, atol=1e-5, rtol=1e-5)
+
+    g = torch.randn_like(out_ref)
+    out_ref.backward(g)
+    out_chk.backward(g)
+    assert q1.grad is not None and q2.grad is not None
+    assert kv1.grad is not None and kv2.grad is not None
+    assert sink1.grad is not None and sink2.grad is not None
+    assert torch.allclose(q2.grad, q1.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(kv2.grad, kv1.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(sink2.grad, sink1.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_candidate_block_indices_sorted_ascending_matches_dense_mask() -> None:
+    """`select_candidate_block_indices` must match `select_candidate_blocks` even under score ties."""
+    from art.megatron.dsv41.indexer import (
+        Dsv41Indexer,
+        select_candidate_block_indices,
+        select_candidate_blocks,
+    )
+
+    torch.manual_seed(11)
+    B, S, W = 1, 20, 64
+    block_size = 4
+    topk_blocks = 5
+    scores = torch.randn(B, S, W)
+    # Introduce deliberate exact score ties across distant blocks!
+    scores[:, :, 0:4] = 1.5
+    scores[:, :, 16:20] = 1.5
+    scores[:, :, 32:36] = 1.5
+    comp_lens = torch.arange(1, S + 1).unsqueeze(0).clamp(max=W)
+    scores = scores.masked_fill(
+        torch.arange(W).view(1, 1, W) >= comp_lens.unsqueeze(-1), float("-inf")
+    )
+
+    dense_mask = select_candidate_blocks(scores, comp_lens, topk_blocks, block_size)
+    cand_idx = select_candidate_block_indices(
+        scores, comp_lens, topk_blocks, block_size
+    )
+    # Verify ascending order on valid block indices.
+    valid = cand_idx >= 0
+    for s in range(S):
+        row = cand_idx[0, s][valid[0, s]].tolist()
+        assert row == sorted(row)
+
+    # Verify compact-candidate select_topk matches dense-mask select_topk identically!
+    indexer = Dsv41Indexer(
+        layer_id=24,
+        hidden_size=32,
+        q_lora_rank=16,
+        head_dim=16,
+        n_heads=4,
+        index_head_dim=16,
+        qk_rope_head_dim=8,
+        index_topk=8,
+        owns_k=False,
+        produces_candidates=False,
+        uses_candidates=True,
+        candidate_topk_blocks=topk_blocks,
+        candidate_block_size=block_size,
+        dtype=torch.float32,
+    )
+    x = torch.randn(B, S, 32)
+    qr = torch.randn(B, S, 16)
+    k_all = torch.randn(B, W, 16)
+    cos = torch.ones(B, S, 4)
+    sin = torch.zeros(B, S, 4)
+    idx_dense, _ = indexer.select_topk(
+        x=x,
+        qr=qr,
+        index_k=k_all,
+        q_cos=cos,
+        q_sin=sin,
+        compress_lens=comp_lens,
+        visible_mask=None,
+        candidates_in=dense_mask,
+    )
+    idx_compact, _ = indexer.select_topk(
+        x=x,
+        qr=qr,
+        index_k=k_all,
+        q_cos=cos,
+        q_sin=sin,
+        compress_lens=comp_lens,
+        visible_mask=None,
+        candidates_in=cand_idx,
+    )
+    assert torch.equal(idx_compact, idx_dense)
+
+
+def test_chunked_mhc_autograd_matches_eager_fp32() -> None:
+    """Chunked `_HcMixProjFn`, `_HcPreFn`, and `_HcPostFn` match eager FP32 fwd & bwd."""
+    from art.megatron.dsv41.layer import _HcMixProjFn, _HcPostFn, _HcPreFn
+
+    torch.manual_seed(17)
+    x1 = torch.randn(2, 13, 4, 32, requires_grad=True)
+    fn1 = torch.randn(24, 128, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    fn2 = fn1.detach().clone().requires_grad_(True)
+    y1 = cast(torch.Tensor, _HcMixProjFn.apply(x1, fn1, 1e-20))
+    flat = x2.reshape(2, 13, 128)
+    y2 = F.linear(flat, fn2) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-20)
+    g = torch.randn_like(y1)
+    y1.backward(g)
+    y2.backward(g)
+    assert torch.allclose(y1, y2, atol=1e-5, rtol=1e-5)
+    assert x1.grad is not None and x2.grad is not None
+    assert fn1.grad is not None and fn2.grad is not None
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(fn1.grad, fn2.grad, atol=1e-5, rtol=1e-5)
+
+    p1 = torch.randn(2, 13, 4, requires_grad=True)
+    p2 = p1.detach().clone().requires_grad_(True)
+    xa = torch.randn(2, 13, 4, 32, requires_grad=True)
+    xb = xa.detach().clone().requires_grad_(True)
+    yp1 = cast(torch.Tensor, _HcPreFn.apply(xa, p1))
+    yp2 = (p2.unsqueeze(-1) * xb).sum(dim=-2)
+    gp = torch.randn_like(yp1)
+    yp1.backward(gp)
+    yp2.backward(gp)
+    assert torch.allclose(yp1, yp2, atol=1e-5, rtol=1e-5)
+    assert xa.grad is not None and xb.grad is not None
+    assert p1.grad is not None and p2.grad is not None
+    assert torch.allclose(xa.grad, xb.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5)
+
+    s1 = torch.randn(2, 13, 32, requires_grad=True)
+    s2 = s1.detach().clone().requires_grad_(True)
+    r1 = torch.randn(2, 13, 4, 32, requires_grad=True)
+    r2 = r1.detach().clone().requires_grad_(True)
+    po1 = torch.randn(2, 13, 4, requires_grad=True)
+    po2 = po1.detach().clone().requires_grad_(True)
+    c1 = torch.randn(2, 13, 4, 4, requires_grad=True)
+    c2 = c1.detach().clone().requires_grad_(True)
+    yo1 = cast(torch.Tensor, _HcPostFn.apply(s1, r1, po1, c1))
+    yo2 = po2.unsqueeze(-1) * s2.unsqueeze(-2) + torch.matmul(c2.transpose(-1, -2), r2)
+    go = torch.randn_like(yo1)
+    yo1.backward(go)
+    yo2.backward(go)
+    assert torch.allclose(yo1, yo2, atol=1e-5, rtol=1e-5)
+    assert s1.grad is not None and s2.grad is not None
+    assert r1.grad is not None and r2.grad is not None
+    assert po1.grad is not None and po2.grad is not None
+    assert c1.grad is not None and c2.grad is not None
+    assert torch.allclose(s1.grad, s2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(r1.grad, r2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(po1.grad, po2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(c1.grad, c2.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_mhc_offload_session_no_id_reuse_aliasing() -> None:
+    """Offload session matches active boundary by object identity, preventing id() reuse bugs."""
+    from art.megatron.dsv41.layer import Dsv41MhcOffloadController, _OffloadHandle
+
+    ctrl = Dsv41MhcOffloadController(num_layers=4, offload_layers_override=3)
+    with ctrl.checkpointed_forward_scope(is_cuda=False) as session:
+        assert session is not None
+        t1 = torch.full((1, 4, 4, 8), 1.0)
+        session.register_boundary(1, t1)
+        h1 = session.pack_hook(t1)
+        assert isinstance(h1, _OffloadHandle)
+        # Re-packing the same active boundary returns the same handle without double copy.
+        assert session.pack_hook(t1) is h1
+        session.clear_boundary()
+        # Free t1 and allocate fresh tensors that may reuse its Python id().
+        del t1
+        for val in (2.0, 3.0, 4.0):
+            other = torch.full((1, 4, 4, 8), val)
+            packed = session.pack_hook(other)
+            assert packed is other
+        # Original handle for layer 1 must still unpack exact 1.0 values!
+        unpacked = session.unpack_hook(h1)
+        assert torch.equal(unpacked, torch.full((1, 4, 4, 8), 1.0))
+
+
+def test_chunked_swiglu_with_limit_and_probs_matches_eager_fp32() -> None:
+    """Chunked `_SwiGLUWithLimitFn` matches eager FP32 fwd & bwd including clamp boundaries."""
+    from art.megatron.dsv41.mxfp4_experts import apply_swiglu_with_limit
+
+    torch.manual_seed(41)
+    # Include values well above +limit and below -limit to exercise clamp subgradients.
+    x1 = (torch.randn(19, 32) * 12.0).requires_grad_(True)
+    p1 = torch.rand(19, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    p2 = p1.detach().clone().requires_grad_(True)
+
+    y1 = apply_swiglu_with_limit(x1, limit=7.0, probs=p1)
+    g2, u2 = x2.chunk(2, dim=-1)
+    y2 = F.silu(g2.float().clamp(max=7.0)) * u2.float().clamp(-7.0, 7.0)
+    y2 = (y2 * p2.float().unsqueeze(-1)).to(x2.dtype)
+
+    grad = torch.randn_like(y1)
+    y1.backward(grad)
+    y2.backward(grad)
+    assert torch.allclose(y1, y2, atol=1e-5, rtol=1e-5)
+    assert x1.grad is not None and x2.grad is not None
+    assert p1.grad is not None and p2.grad is not None
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_grouped_expert_lora_inplace_add_matches_eager_autograd() -> None:
+    """Zero-extra-copy FC1/FC2 grouped expert LoRA matches naive eager fwd & bwd."""
+    from art.megatron.dsv41.lora import (
+        Dsv41SharedOuterExpertFC1LoRA,
+        Dsv41SharedOuterExpertFC2LoRA,
+    )
+    from art.megatron.dsv41.mxfp4_experts import (
+        FrozenMxfp4ColumnParallelGroupedLinear,
+        FrozenMxfp4RowParallelGroupedLinear,
+        quant_mxfp4,
+    )
+
+    torch.manual_seed(99)
+    E, D, I, r = 4, 64, 32, 4
+    counts = [3, 0, 5, 2]
+    N = sum(counts)
+    fc1_base = FrozenMxfp4ColumnParallelGroupedLinear(
+        num_gemms=E, input_size=D, output_size=2 * I
+    )
+    fc2_base = FrozenMxfp4RowParallelGroupedLinear(
+        num_gemms=E, input_size=I, output_size=D
+    )
+    for e in range(E):
+        p1, s1 = quant_mxfp4(torch.randn(2 * I, D))
+        fc1_base.load_expert_mxfp4(e, p1, s1)
+        p2, s2 = quant_mxfp4(torch.randn(D, I))
+        fc2_base.load_expert_mxfp4(e, p2, s2)
+
+    for layout in ("shared_outer", "per_expert"):
+        fc1 = Dsv41SharedOuterExpertFC1LoRA(
+            adapter_model_prefix="m",
+            linear_fc1=fc1_base,
+            num_local_experts=E,
+            rank=r,
+            alpha=8.0,  # non-unit scale = 2.0
+            expert_layout=layout,
+            dtype=torch.float32,
+        )
+        fc2 = Dsv41SharedOuterExpertFC2LoRA(
+            adapter_model_prefix="m",
+            linear_fc2=fc2_base,
+            num_local_experts=E,
+            rank=r,
+            alpha=8.0,
+            expert_layout=layout,
+            dtype=torch.float32,
+        )
+        with torch.no_grad():
+            fc1.w1_B.normal_(0.0, 0.2)
+            fc1.w3_B.normal_(0.0, 0.2)
+            fc2.w2_B.normal_(0.0, 0.2)
+
+        x1 = torch.randn(N, D, requires_grad=True)
+        out1, _ = fc1(x1, counts)
+        out2, _ = fc2(out1[:, :I], counts)
+        g_out = torch.randn_like(out2)
+        out2.backward(g_out)
+
+        # Compare against explicit naive eager reference.
+        x_ref = x1.detach().clone().requires_grad_(True)
+        w1_A = fc1.w1_A.detach().clone().requires_grad_(True)
+        w3_A = fc1.w3_A.detach().clone().requires_grad_(True)
+        w1_B = fc1.w1_B.detach().clone().requires_grad_(True)
+        w3_B = fc1.w3_B.detach().clone().requires_grad_(True)
+        w2_A = fc2.w2_A.detach().clone().requires_grad_(True)
+        w2_B = fc2.w2_B.detach().clone().requires_grad_(True)
+
+        base1, _ = fc1_base(x_ref, counts)
+        d1_parts = []
+        for e, chunk in enumerate(x_ref.split(counts, dim=0)):
+            if chunk.shape[0] == 0:
+                continue
+            a1 = w1_A[0] if layout == "shared_outer" else w1_A[e]
+            a3 = w3_A[0] if layout == "shared_outer" else w3_A[e]
+            g = (chunk @ a1.t()) @ w1_B[e].t()
+            u = (chunk @ a3.t()) @ w3_B[e].t()
+            d1_parts.append(torch.cat((g, u), dim=-1) * 2.0)
+        ref_fc1 = base1 + torch.cat(d1_parts, dim=0)
+
+        base2, _ = fc2_base(ref_fc1[:, :I], counts)
+        d2_parts = []
+        for e, chunk in enumerate(ref_fc1[:, :I].split(counts, dim=0)):
+            if chunk.shape[0] == 0:
+                continue
+            b2 = w2_B[0] if layout == "shared_outer" else w2_B[e]
+            d2_parts.append(((chunk @ w2_A[e].t()) @ b2.t()) * 2.0)
+        ref_out = base2 + torch.cat(d2_parts, dim=0)
+        ref_out.backward(g_out)
+
+        assert torch.allclose(out2, ref_out, atol=1e-4, rtol=1e-4)
+        for p_got, p_ref in (
+            (x1, x_ref),
+            (fc1.w1_A, w1_A),
+            (fc1.w3_A, w3_A),
+            (fc1.w1_B, w1_B),
+            (fc1.w3_B, w3_B),
+            (fc2.w2_A, w2_A),
+            (fc2.w2_B, w2_B),
+        ):
+            assert p_got.grad is not None and p_ref.grad is not None
+            assert torch.allclose(p_got.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_moe_bounded_expert_chunking_matches_unchunked_autograd() -> None:
+    """`_run_experts_bounded` chunked+checkpointed path matches unchunked fwd & bwd."""
+    from art.megatron.dsv41.layer import Dsv41Model, Dsv41TransformerLayer
+    from art.megatron.dsv41.lora import apply_dsv41_model_lora
+
+    torch.manual_seed(123)
+    cfg = Dsv41Config(
+        vocab_size=128,
+        hidden_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        qk_rope_head_dim=16,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=2,
+        n_routed_experts=6,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        sliding_window=8,
+        compress_ratios=(0, 0),
+        kv_source_layer_ids=(),
+        index_source_layer_ids=(),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+    )
+    model = Dsv41Model(cfg, dtype=torch.float32)
+    apply_dsv41_model_lora(model, rank=4, alpha=4.0)
+    moe = cast(Dsv41TransformerLayer, model.layers[0]).mlp
+    with torch.no_grad():
+        for p in moe.parameters():
+            if p.requires_grad:
+                p.normal_(0.0, 0.1)
+
+    counts = [3, 4, 0, 5, 2, 3]
+    N = sum(counts)
+    x1 = torch.randn(N, 64, requires_grad=True)
+    p1 = torch.rand(N, requires_grad=True)
+    out_full = moe._run_experts_bounded(x1, counts, p1, max_chunk_tokens=1000)
+    g = torch.randn_like(out_full)
+    out_full.backward(g)
+    grads_full = {
+        n: p.grad.detach().clone()
+        for n, p in moe.experts.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+    x1_grad = x1.grad.detach().clone() if x1.grad is not None else None
+    p1_grad = p1.grad.detach().clone() if p1.grad is not None else None
+
+    moe.zero_grad(set_to_none=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    p2 = p1.detach().clone().requires_grad_(True)
+    out_chunked = moe._run_experts_bounded(x2, counts, p2, max_chunk_tokens=3)
+    out_chunked.backward(g)
+
+    assert torch.allclose(out_chunked, out_full, atol=1e-5, rtol=1e-5)
+    assert x1_grad is not None and x2.grad is not None
+    assert p1_grad is not None and p2.grad is not None
+    assert torch.allclose(x2.grad, x1_grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(p2.grad, p1_grad, atol=1e-5, rtol=1e-5)
+    for n, p in moe.experts.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None
+            assert torch.allclose(p.grad, grads_full[n], atol=1e-5, rtol=1e-5)

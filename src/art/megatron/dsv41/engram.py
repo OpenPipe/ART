@@ -504,6 +504,17 @@ class HostEngramTable:
         )
         w_t = torch.from_numpy(w_np).view(torch.float8_e4m3fn)
         s_t = torch.from_numpy(s_np).view(scale_dtype)
+        # Attaching ranks do not own the POSIX shm segment; unregister from Python's
+        # resource_tracker so it does not warn after the owner unlinks the segment.
+        try:
+            from multiprocessing import resource_tracker
+
+            for shm in (shm_w, shm_s):
+                name = getattr(shm, "_name", None)
+                if name is not None:
+                    resource_tracker.unregister(name, "shared_memory")
+        except Exception:
+            pass
         return cls(w_t, s_t, shm_weight=shm_w, shm_scale=shm_s, owns_shm=False)
 
     def unlink_shm(self) -> None:
@@ -585,7 +596,9 @@ class EngramPrefetchManager:
 
     def __init__(self) -> None:
         self._copy_stream: Any = None
-        self._pending: dict[int, tuple[Tensor, Tensor, Any]] = {}
+        self._pending: dict[
+            int, tuple[Tensor, Tensor, Any, tuple[Tensor, Tensor] | None]
+        ] = {}
 
     def _ensure_stream(self, device: torch.device) -> Any:
         if self._copy_stream is None and device.type == "cuda":
@@ -601,7 +614,7 @@ class EngramPrefetchManager:
     ) -> None:
         w_cpu, s_cpu = table.gather_raw(hash_ids)
         if device.type != "cuda":
-            self._pending[layer_id] = (w_cpu, s_cpu, None)
+            self._pending[layer_id] = (w_cpu, s_cpu, None, None)
             return
         stream = self._ensure_stream(device)
         w_pin = w_cpu.pin_memory()
@@ -611,7 +624,7 @@ class EngramPrefetchManager:
             s_gpu = s_pin.to(device=device, non_blocking=True)
             event = torch.cuda.Event()
             event.record(stream)
-        self._pending[layer_id] = (w_gpu, s_gpu, event)
+        self._pending[layer_id] = (w_gpu, s_gpu, event, (w_pin, s_pin))
 
     def consume(
         self,
@@ -622,7 +635,7 @@ class EngramPrefetchManager:
     ) -> tuple[Tensor, Tensor]:
         entry = self._pending.pop(layer_id, None)
         if entry is not None:
-            w, s, event = entry
+            w, s, event, _pinned = entry
             if event is not None and device.type == "cuda":
                 torch.cuda.current_stream(device).wait_event(event)
                 w.record_stream(torch.cuda.current_stream(device))
