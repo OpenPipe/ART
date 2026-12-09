@@ -494,6 +494,68 @@ def _decode_rgb_image(image_bytes: bytes) -> Any:
         return opened.convert("RGB")
 
 
+def _decode_preserving_alpha_image(image_bytes: bytes) -> Any:
+    """Decode image bytes to RGB or RGBA so Inkling2 composites alpha identically to HF/vLLM."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image_bytes)) as opened:
+        mode = "RGBA" if getattr(opened, "has_transparency_data", False) else "RGB"
+        return opened.convert(mode)
+
+
+def _remap_inkling2_visual_state_dict(
+    raw_state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Normalize raw `model.visual.*` checkpoint keys to HF `Inkling2VisionModel` keys."""
+    remapped: dict[str, torch.Tensor] = {}
+    for key, tensor in raw_state_dict.items():
+        new_key = key
+        if new_key == "backbone.embeddings.position_embedding":
+            new_key = "embeddings.position_embedding.weight"
+        elif new_key.startswith("backbone.embeddings."):
+            new_key = "embeddings." + new_key[len("backbone.embeddings.") :]
+        elif new_key.startswith("backbone.ln_pre."):
+            new_key = "pre_layernorm." + new_key[len("backbone.ln_pre.") :]
+        elif new_key.startswith("backbone.layers."):
+            new_key = "layers." + new_key[len("backbone.layers.") :]
+            new_key = (
+                new_key.replace(".ln_1.", ".layernorm_before.")
+                .replace(".ln_2.", ".layernorm_after.")
+                .replace(".mlp.c_fc.", ".mlp.fc1.")
+                .replace(".mlp.c_proj.", ".mlp.fc2.")
+            )
+            if new_key.endswith(".ls_1.gamma"):
+                new_key = new_key[: -len(".ls_1.gamma")] + ".lambda_1"
+            elif new_key.endswith(".ls_2.gamma"):
+                new_key = new_key[: -len(".ls_2.gamma")] + ".lambda_2"
+        elif new_key.startswith("proj_in."):
+            new_key = "merger.linear_1." + new_key[len("proj_in.") :]
+        elif new_key.startswith("proj_out."):
+            new_key = "merger.linear_2." + new_key[len("proj_out.") :]
+        remapped[new_key] = tensor
+    return remapped
+
+
+def _load_inkling2_image_processor(model_name_or_path: str) -> Any:
+    try:
+        from transformers.models.inkling2.image_processing_inkling2 import (
+            Inkling2ImageProcessor,
+        )
+
+        return Inkling2ImageProcessor.from_pretrained(model_name_or_path)
+    except (ImportError, OSError, ValueError):
+        try:
+            from transformers.models.inkling2.image_processing_inkling2 import (
+                Inkling2ImageProcessor,
+            )
+
+            return Inkling2ImageProcessor()
+        except ImportError as exc:
+            raise NotImplementedError(
+                "Inkling2VisionSidecar requires transformers with Inkling2ImageProcessor"
+            ) from exc
+
+
 def _load_qwen2vl_image_processor(model_name_or_path: str) -> Any:
     """Load fast torchvision ``Qwen2VLImageProcessor`` (matching vLLM), falling back to PIL."""
     try:
@@ -858,9 +920,192 @@ class Glm5NextVisionSidecar(VisionSidecar):
         )
 
 
+class Inkling2VisionSidecar(VisionSidecar):
+    """Frozen BF16 HF ``Inkling2VisionModel`` sidecar for Inkling 2 (``inkling2`` / ``inkling2_loop``)."""
+
+    uses_mrope = False
+
+    def __init__(
+        self,
+        *,
+        model_type: str,
+        vision_model: torch.nn.Module,
+        image_processor: Any,
+        spatial_merge_size: int = 2,
+        image_token_id: int | None = 200054,
+        vision_start_token_id: int | None = 200005,
+        vision_end_token_id: int | None = None,
+    ) -> None:
+        self.model_type = model_type
+        self.vision_model = vision_model
+        self.image_processor = image_processor
+        self.spatial_merge_size = int(spatial_merge_size)
+        self.image_token_id = image_token_id
+        self.vision_start_token_id = vision_start_token_id
+        self.vision_end_token_id = vision_end_token_id
+        self.vision_model.eval()
+        self.vision_model.requires_grad_(False)
+
+    @classmethod
+    def from_hf_pretrained(
+        cls,
+        model_name_or_path: str,
+        *,
+        hf_config: Any,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> Inkling2VisionSidecar:
+        import transformers
+
+        vision_cls = getattr(transformers, "Inkling2VisionModel", None)
+        vision_cfg_cls = getattr(transformers, "Inkling2VisionConfig", None)
+        if vision_cls is None:
+            raise NotImplementedError(
+                "Inkling2VisionSidecar requires transformers with Inkling2VisionModel."
+            )
+        vision_config = getattr(hf_config, "vision_config", None)
+        if vision_config is None:
+            raise ValueError(
+                f"HF config for {model_name_or_path!r} does not define vision_config"
+            )
+        if isinstance(vision_config, dict) and vision_cfg_cls is not None:
+            vision_config = vision_cfg_cls(**vision_config)
+        elif vision_cfg_cls is not None and not isinstance(
+            vision_config, vision_cfg_cls
+        ):
+            raw_dict = (
+                vision_config.to_dict()
+                if hasattr(vision_config, "to_dict")
+                else vars(vision_config)
+            )
+            vision_config = vision_cfg_cls(
+                **{
+                    k: v
+                    for k, v in raw_dict.items()
+                    if not str(k).startswith("_") and k != "transformers_version"
+                }
+            )
+        if getattr(vision_config, "_attn_implementation", None) in (None, ""):
+            vision_config._attn_implementation = "sdpa"
+
+        target_device = torch.device(device)
+        vision_model = cast(torch.nn.Module, vision_cls(vision_config))
+        raw_state = _load_visual_state_dict(
+            model_name_or_path,
+            key_prefixes=(
+                "model.visual.",
+                "model.vision_tower.",
+                "vision_tower.",
+                "visual.",
+            ),
+            device=target_device,
+            dtype=dtype,
+        )
+        state_dict = _remap_inkling2_visual_state_dict(raw_state)
+        vision_model.load_state_dict(state_dict, strict=True, assign=True)
+        vision_model.to(device=target_device)
+        vision_model.eval()
+        vision_model.requires_grad_(False)
+
+        image_processor = _load_inkling2_image_processor(model_name_or_path)
+        return cls(
+            model_type=str(getattr(hf_config, "model_type", "inkling2")),
+            vision_model=vision_model,
+            image_processor=image_processor,
+            spatial_merge_size=int(
+                getattr(
+                    vision_config,
+                    "spatial_merge_size",
+                    getattr(vision_config, "adapter_merge_size", 2),
+                )
+            ),
+            image_token_id=_resolve_config_token_id(hf_config, "image_token_id")
+            or 200054,
+            vision_start_token_id=_resolve_config_token_id(
+                hf_config, "vision_start_token_id", "image_start_token_id"
+            )
+            or 200005,
+            vision_end_token_id=_resolve_config_token_id(
+                hf_config, "vision_end_token_id", "image_end_token_id"
+            ),
+        )
+
+    def encode_images(
+        self,
+        images: Sequence[ImageInput],
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
+        max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+    ) -> dict[str, torch.Tensor]:
+        if not images:
+            return {}
+
+        unique_images = _deduplicate_image_inputs(images)
+        target_device = torch.device(device)
+        model_param = next(self.vision_model.parameters(), None)
+        model_device = model_param.device if model_param is not None else target_device
+        model_dtype = model_param.dtype if model_param is not None else dtype
+        embeddings_by_sha: dict[str, torch.Tensor] = {}
+
+        with torch.no_grad():
+            for chunk in _chunk_unique_images(
+                unique_images,
+                max_chunk_images=max_chunk_images,
+                max_chunk_patches=max_chunk_patches,
+            ):
+                pil_images = [
+                    _decode_preserving_alpha_image(img.image_bytes) for img in chunk
+                ]
+                processed = self.image_processor(
+                    images=pil_images,
+                    return_tensors="pt",
+                )
+                raw_grid_thw = processed["image_grid_thw"]
+                _validate_processor_image_grid_thw(chunk, raw_grid_thw)
+                pixel_values = processed["pixel_values"].to(
+                    device=model_device,
+                    dtype=model_dtype,
+                    non_blocking=True,
+                )
+                image_grid_thw = raw_grid_thw.to(
+                    device=model_device,
+                    dtype=torch.long,
+                    non_blocking=True,
+                )
+                vision_out = self.vision_model(
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    return_dict=True,
+                )
+                merged = getattr(vision_out, "pooler_output", vision_out)
+                # Inkling2 image_grid_thw is already post-merge: (1, rows, cols).
+                split_sizes = [
+                    int(img.grid_thw[0] * img.grid_thw[1] * img.grid_thw[2])
+                    for img in chunk
+                ]
+                split_embeds = torch.split(merged, split_sizes, dim=0)
+                for img, embed in zip(chunk, split_embeds, strict=True):
+                    if int(embed.shape[0]) != img.num_tokens:
+                        raise ValueError(
+                            f"Inkling2 vision encoder produced {int(embed.shape[0])} tokens for "
+                            f"sha256={img.sha256!r}, expected {img.num_tokens}"
+                        )
+                    embeddings_by_sha[img.sha256] = (
+                        embed.detach()
+                        .to(device=target_device, dtype=dtype, non_blocking=True)
+                        .contiguous()
+                    )
+
+        return embeddings_by_sha
+
+
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("glm5_next", Glm5NextVisionSidecar.from_hf_pretrained)
+register_vision_sidecar("inkling2", Inkling2VisionSidecar.from_hf_pretrained)
+register_vision_sidecar("inkling2_loop", Inkling2VisionSidecar.from_hf_pretrained)
 
 
 def load_vision_sidecar(
@@ -943,6 +1188,7 @@ def load_vision_sidecar_for_runtime(
 __all__ = [
     "Glm5NextVisionSidecar",
     "ImageInput",
+    "Inkling2VisionSidecar",
     "Qwen35VisionSidecar",
     "VisionSidecar",
     "VisionSidecarFactory",

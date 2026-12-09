@@ -350,10 +350,6 @@ def load_unique_hf_keys_once(
             continue
         for key in _iter_hf_param_names(task.mapping.hf_param):
             prefetch_task_by_key.setdefault(key, task)
-    if extra_keys is not None:
-        for key in extra_keys(tuple(sorted(prefetch_task_by_key)), hf_state_dict):
-            prefetch_task_by_key.setdefault(key, None)
-    keys = sorted(prefetch_task_by_key)
     expert_slice_ranges: dict[str, tuple[int, int]] = {}
     expert_slice_task_by_key: dict[str, Any] = {}
     for task in task_list:
@@ -370,6 +366,36 @@ def load_unique_hf_keys_once(
                 else (min(previous[0], start), max(previous[1], stop))
             )
             expert_slice_task_by_key.setdefault(key, task)
+    companion_keys_fn = getattr(bridge, "art_hf_companion_keys", None)
+    if companion_keys_fn is not None and (prefetch_task_by_key or expert_slice_ranges):
+        companion_map = companion_keys_fn(
+            tuple(sorted(set(prefetch_task_by_key) | set(expert_slice_ranges))),
+            hf_state_dict,
+        )
+        for key, (start, stop) in list(expert_slice_ranges.items()):
+            sliced_comp, direct_comp = companion_map.get(key, ((), ()))
+            task = expert_slice_task_by_key.get(key)
+            for ck in sliced_comp:
+                previous = expert_slice_ranges.get(ck)
+                expert_slice_ranges[ck] = (
+                    (start, stop)
+                    if previous is None
+                    else (min(previous[0], start), max(previous[1], stop))
+                )
+                expert_slice_task_by_key.setdefault(ck, task)
+            for ck in direct_comp:
+                prefetch_task_by_key.setdefault(ck, None)
+        for key in list(prefetch_task_by_key):
+            sliced_comp, direct_comp = companion_map.get(key, ((), ()))
+            for ck in (*sliced_comp, *direct_comp):
+                prefetch_task_by_key.setdefault(ck, None)
+    elif extra_keys is not None:
+        all_prefetch_seeds = tuple(
+            sorted(set(prefetch_task_by_key) | set(expert_slice_ranges))
+        )
+        for key in extra_keys(all_prefetch_seeds, hf_state_dict):
+            prefetch_task_by_key.setdefault(key, None)
+    keys = sorted(prefetch_task_by_key)
     cache: dict[str, torch.Tensor | ExpertTensorSlice] = {}
     direct_physical_by_logical: dict[str, str] = {}
     materialized_source_by_key: dict[str, tuple[HfWeightSource, tuple[str, ...]]] = {}
@@ -481,6 +507,9 @@ class _CachedStateLookup(Mapping[str, torch.Tensor | ExpertTensorSlice]):
         self._cache = cache
         self._source = source
         self._device = device
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._cache or key in self._source
 
     def __getitem__(self, key: str) -> torch.Tensor | ExpertTensorSlice:
         if key in self._cache:

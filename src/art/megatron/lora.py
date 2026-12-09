@@ -2791,9 +2791,18 @@ def apply_lora_adapters(
     spec = provider._art_model_support_spec
     target_modules = _configured_lora_target_modules(provider, spec)
     rank = _configured_lora_rank(provider, handler)
-    layout = lora_layout or LoraLayout()
-    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key == "glm53"
-    if layout != LoraLayout() and not supports_lora_layout:
+    default_layout = (
+        LoraLayout(expert="shared_outer")
+        if handler.key.startswith("inkling2")
+        else LoraLayout()
+    )
+    layout = lora_layout or default_layout
+    supports_lora_layout = (
+        handler.key.startswith("qwen3_5_")
+        or handler.key == "glm53"
+        or handler.key.startswith("inkling2")
+    )
+    if layout != default_layout and not supports_lora_layout:
         raise ValueError(f"LoRA layout {layout} is unsupported by {handler.key}")
     layout_kwargs = {"lora_layout": layout} if supports_lora_layout else {}
     handler.apply_lora_adapters(

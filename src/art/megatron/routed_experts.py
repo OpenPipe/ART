@@ -17,6 +17,8 @@ import torch
 class RoutingContext:
     targets: dict[int, dict[str, torch.Tensor]]
     layout: str = "attention"
+    visit_index: int | None = None
+    visit_targets: dict[int, dict[int, dict[str, torch.Tensor]]] | None = None
 
 
 CURRENT_ROUTES: ContextVar[RoutingContext | None] = ContextVar(
@@ -27,6 +29,19 @@ CURRENT_ROUTES: ContextVar[RoutingContext | None] = ContextVar(
 @contextmanager
 def use_routes(context: RoutingContext | None):
     token = CURRENT_ROUTES.set(context)
+    try:
+        yield
+    finally:
+        CURRENT_ROUTES.reset(token)
+
+
+@contextmanager
+def use_route_visit(visit_index: int):
+    context = CURRENT_ROUTES.get()
+    if context is None:
+        yield
+        return
+    token = CURRENT_ROUTES.set(replace(context, visit_index=int(visit_index)))
     try:
         yield
     finally:
@@ -58,7 +73,16 @@ def _routing(router: Any, logits: torch.Tensor, *args: Any, **kwargs: Any):
         return original(logits, *args, **kwargs)
     from megatron.core.transformer.moe.router_replay import RouterReplayAction
 
-    indices = context.targets[id(router)][context.layout]
+    if context.visit_targets is not None and id(router) in context.visit_targets:
+        if context.visit_index is None:
+            raise ValueError(
+                "routed_experts visit_targets require an active use_route_visit(visit_index)"
+            )
+        indices = context.visit_targets[id(router)][int(context.visit_index)][
+            context.layout
+        ]
+    else:
+        indices = context.targets[id(router)][context.layout]
     if indices.shape != (logits.numel() // logits.shape[-1], router.topk):
         raise ValueError("routed_experts do not match local router input rows")
     replay = router.router_replay
@@ -316,16 +340,23 @@ def validate_routes(
     for router, layer in bindings:
         if topk != router.topk:
             raise ValueError("routed_experts does not match model expert count/top-k")
-        layer_index = layer if layer >= 0 else layers + layer
-        if not 0 <= layer_index < layers:
-            raise IndexError(
-                f"routed_experts layer index {layer} out of range for {layers} layers"
-            )
         num_experts = int(router.config.num_moe_experts)
-        previous = experts_by_layer.get(layer_index)
-        experts_by_layer[layer_index] = (
-            num_experts if previous is None else min(previous, num_experts)
+        visit_indices = getattr(router, "_art_route_visit_indices", None)
+        target_indices = (
+            tuple(int(v) for v in visit_indices)
+            if visit_indices is not None
+            else (layer,)
         )
+        for target_layer in target_indices:
+            layer_index = target_layer if target_layer >= 0 else layers + target_layer
+            if not 0 <= layer_index < layers:
+                raise IndexError(
+                    f"routed_experts layer index {target_layer} out of range for {layers} layers"
+                )
+            previous = experts_by_layer.get(layer_index)
+            experts_by_layer[layer_index] = (
+                num_experts if previous is None else min(previous, num_experts)
+            )
 
     # Check whether the leading prefix of our owned snapshot is byte-identical
     # to an already-validated snapshot from the same batch (e.g. shared GRPO
@@ -428,34 +459,47 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
     ] = {}
     placeholder_by_topk: dict[int, torch.Tensor] = {}
     targets = {}
+    visit_targets: dict[int, dict[int, dict[str, torch.Tensor]]] = {}
     for router, layer in bindings:
         sp = bool(router.config.sequence_parallel)
         placeholder = placeholder_by_topk.get(router.topk)
         if placeholder is None:
             placeholder = torch.arange(router.topk, dtype=torch.int64)
             placeholder_by_topk[router.topk] = placeholder
-        layer_routes = routes[:, layer]
-        layouts = {}
-        for layout, uids in uid_sets.items():
-            assert uids is not None
-            cache_key = (sp, layout)
-            cached_local = local_indices_cache.get(cache_key)
-            if cached_local is None:
-                local = MoeRoutingReplayController._token_uids_for_router_binding(
-                    uids, sequence_parallel=sp
-                )
-                valid = (local >= 0) & (local < route_count)
-                clamped = local.clamp(0, route_count - 1)
-                invalid = None if bool(valid.all()) else ~valid
-                cached_local = (clamped, invalid)
-                local_indices_cache[cache_key] = cached_local
-            clamped, invalid = cached_local
-            # Convert only the compact packed/local slice to int64 for
-            # Megatron's router replay target_topk_idx.
-            indices = layer_routes.index_select(0, clamped).to(dtype=torch.int64)
-            # Only physical TP/CP padding may use placeholder routes.
-            if invalid is not None:
-                indices[invalid] = placeholder
-            layouts[layout] = indices.to(device=device)
-        targets[id(router)] = layouts
-    return RoutingContext(targets)
+        visit_indices = getattr(router, "_art_route_visit_indices", None)
+        target_indices = (
+            tuple(int(v) for v in visit_indices)
+            if visit_indices is not None
+            else (int(layer),)
+        )
+        for target_idx in target_indices:
+            layer_routes = routes[:, target_idx]
+            layouts = {}
+            for layout, uids in uid_sets.items():
+                assert uids is not None
+                cache_key = (sp, layout)
+                cached_local = local_indices_cache.get(cache_key)
+                if cached_local is None:
+                    local = MoeRoutingReplayController._token_uids_for_router_binding(
+                        uids, sequence_parallel=sp
+                    )
+                    valid = (local >= 0) & (local < route_count)
+                    clamped = local.clamp(0, route_count - 1)
+                    invalid = None if bool(valid.all()) else ~valid
+                    cached_local = (clamped, invalid)
+                    local_indices_cache[cache_key] = cached_local
+                clamped, invalid = cached_local
+                # Convert only the compact packed/local slice to int64 for
+                # Megatron's router replay target_topk_idx.
+                indices = layer_routes.index_select(0, clamped).to(dtype=torch.int64)
+                # Only physical TP/CP padding may use placeholder routes.
+                if invalid is not None:
+                    indices[invalid] = placeholder
+                layouts[layout] = indices.to(device=device)
+            if visit_indices is not None:
+                visit_targets.setdefault(id(router), {})[target_idx] = layouts
+            targets.setdefault(id(router), layouts)
+    return RoutingContext(
+        targets,
+        visit_targets=visit_targets or None,
+    )

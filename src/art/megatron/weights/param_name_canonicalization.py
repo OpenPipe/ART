@@ -22,6 +22,12 @@ def is_art_adapter_param_name(name: str) -> bool:
             ".z_lora.",
             ".gate_lora.",
             ".up_lora.",
+            ".wq_du_lora.",
+            ".wr_du_lora.",
+            ".gate_attn_lora.",
+            ".wk_dv_lora.",
+            ".wv_dv_lora.",
+            ".wo_ud_lora.",
         )
     )
 

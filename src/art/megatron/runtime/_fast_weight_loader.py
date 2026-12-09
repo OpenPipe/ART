@@ -225,14 +225,22 @@ def partition_load_tasks(
                 if pid not in edp_seen:
                     edp_seen.add(pid)
                     edp_bcast_params.append(pw.data)
-                # Frozen FP8 expert modules pair each `weight{e}` buffer with a
-                # `scale_inv{e}` buffer loaded in the same task; broadcast both.
+                # Frozen expert modules pair each `weight{e}` buffer with scale /
+                # amax / outer_scale_denominator buffers loaded in the same task;
+                # broadcast every paired buffer across EDP ranks.
                 scale_buf = getattr(pw, "_art_paired_scale_inv", None)
                 if scale_buf is not None:
                     sid = id(scale_buf)
                     if sid not in edp_seen:
                         edp_seen.add(sid)
                         edp_bcast_params.append(scale_buf.data)
+                for paired_buf in getattr(pw, "_art_paired_buffers", ()):
+                    if paired_buf is None:
+                        continue
+                    bid = id(paired_buf)
+                    if bid not in edp_seen:
+                        edp_seen.add(bid)
+                        edp_bcast_params.append(paired_buf.data)
         else:
             if dp_cp_rank == 0:
                 local_tasks.append(task)
@@ -360,27 +368,91 @@ def _load_task_group_in_waves(
                     all_phys_shards.add(phys_fn)
         task_shards.append(tshards)
 
-    extra_keys_fn = getattr(bridge, "art_extra_hf_prefetch_keys", None)
-    if extra_keys_fn is not None and all_group_keys:
-        for key in extra_keys_fn(tuple(sorted(all_group_keys)), hf_state_dict):
-            fn = key_to_filename.get(key)
-            if fn is not None:
-                all_phys_shards.add(fn)
+    def _shards_for_logical_key(key: str) -> tuple[str, ...]:
+        fn = key_to_filename.get(key)
+        if fn is not None:
+            return (fn,)
+        src = br._planned_hf_weight_source(bridge, key, task=None)
+        opt = br._select_physical_key_option(src, hf_state_dict)
+        return tuple(
+            phys_fn
+            for phys in opt
+            if (phys_fn := key_to_filename.get(phys)) is not None
+        )
+
+    companion_keys_fn = getattr(bridge, "art_hf_companion_keys", None)
+    companion_map: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    if companion_keys_fn is not None and all_group_keys:
+        raw_map = companion_keys_fn(tuple(sorted(all_group_keys)), hf_state_dict)
+        companion_shards_by_key: dict[str, tuple[str, ...]] = {}
+        for k, (sliced_c, direct_c) in raw_map.items():
+            s_tuple = tuple(sliced_c)
+            d_tuple = tuple(direct_c)
+            if not s_tuple and not d_tuple:
                 continue
-            src = br._planned_hf_weight_source(bridge, key, task=None)
-            opt = br._select_physical_key_option(src, hf_state_dict)
-            for phys in opt:
-                phys_fn = key_to_filename.get(phys)
-                if phys_fn is not None:
-                    all_phys_shards.add(phys_fn)
+            companion_map[k] = (s_tuple, d_tuple)
+            cshards: list[str] = []
+            for ck in (*s_tuple, *d_tuple):
+                for sfn in _shards_for_logical_key(ck):
+                    all_phys_shards.add(sfn)
+                    cshards.append(sfn)
+            if cshards:
+                companion_shards_by_key[k] = tuple(cshards)
+        for ti, task in enumerate(group_tasks):
+            for key in br._iter_hf_param_names(task.mapping.hf_param):
+                cshards_t = companion_shards_by_key.get(key)
+                if cshards_t:
+                    task_shards[ti].update(cshards_t)
+
+    extra_keys_fn = getattr(bridge, "art_extra_hf_prefetch_keys", None)
+    if not companion_map and extra_keys_fn is not None and all_group_keys:
+        for key in extra_keys_fn(tuple(sorted(all_group_keys)), hf_state_dict):
+            all_phys_shards.update(_shards_for_logical_key(key))
 
     prefetch_task_by_key: dict[str, Any] = {}
     for task in group_tasks:
         if br._needs_local_hf_prefetch(task):
             for key in br._iter_hf_param_names(task.mapping.hf_param):
                 prefetch_task_by_key.setdefault(key, task)
-    if extra_keys_fn is not None and prefetch_task_by_key:
-        for key in extra_keys_fn(tuple(sorted(prefetch_task_by_key)), hf_state_dict):
+
+    expert_slices_needed: dict[str, tuple[int, int, Any]] = {}
+    for task in group_tasks:
+        if not br._needs_expert_slice_prefetch(task):
+            continue
+        start, stop = br._expert_slice_range(task)
+        for key in br._iter_hf_param_names(task.mapping.hf_param):
+            prev = expert_slices_needed.get(key)
+            if prev is None:
+                expert_slices_needed[key] = (start, stop, task)
+            else:
+                expert_slices_needed[key] = (
+                    min(prev[0], start),
+                    max(prev[1], stop),
+                    prev[2],
+                )
+
+    if companion_map:
+        for key, (start, stop, task) in list(expert_slices_needed.items()):
+            sliced_c, direct_c = companion_map.get(key, ((), ()))
+            for ck in sliced_c:
+                prev = expert_slices_needed.get(ck)
+                if prev is None:
+                    expert_slices_needed[ck] = (start, stop, task)
+                else:
+                    expert_slices_needed[ck] = (
+                        min(prev[0], start),
+                        max(prev[1], stop),
+                        prev[2],
+                    )
+            for ck in direct_c:
+                prefetch_task_by_key.setdefault(ck, None)
+        for key in list(prefetch_task_by_key):
+            sliced_c, direct_c = companion_map.get(key, ((), ()))
+            for ck in (*sliced_c, *direct_c):
+                prefetch_task_by_key.setdefault(ck, None)
+    elif extra_keys_fn is not None and (prefetch_task_by_key or expert_slices_needed):
+        seed_keys = tuple(sorted(set(prefetch_task_by_key) | set(expert_slices_needed)))
+        for key in extra_keys_fn(seed_keys, hf_state_dict):
             prefetch_task_by_key.setdefault(key, None)
 
     direct_phys_by_logical: dict[str, str] = {}
@@ -399,22 +471,6 @@ def _load_task_group_in_waves(
             direct_phys_by_logical[key] = opt[0]
         else:
             materialized_sources[key] = (src, opt)
-
-    expert_slices_needed: dict[str, tuple[int, int, Any]] = {}
-    for task in group_tasks:
-        if not br._needs_expert_slice_prefetch(task):
-            continue
-        start, stop = br._expert_slice_range(task)
-        for key in br._iter_hf_param_names(task.mapping.hf_param):
-            prev = expert_slices_needed.get(key)
-            if prev is None:
-                expert_slices_needed[key] = (start, stop, task)
-            else:
-                expert_slices_needed[key] = (
-                    min(prev[0], start),
-                    max(prev[1], stop),
-                    prev[2],
-                )
 
     shard_direct: dict[str, list[str]] = defaultdict(list)
     seen_phys: set[str] = set()
@@ -440,6 +496,12 @@ def _load_task_group_in_waves(
     key_use_count: dict[str, int] = defaultdict(int)
     for task in group_tasks:
         tkeys = set(br._iter_hf_param_names(task.mapping.hf_param))
+        if companion_map:
+            for k in list(tkeys):
+                comp = companion_map.get(k)
+                if comp is not None:
+                    tkeys.update(comp[0])
+                    tkeys.update(comp[1])
         task_needed_keys.append(tkeys)
         for k in tkeys:
             key_use_count[k] += 1
