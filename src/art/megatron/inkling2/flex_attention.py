@@ -305,6 +305,156 @@ def _plan_flex_head_chunks(
     ]
 
 
+def _make_relative_score_mod(
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    rel_logits: Tensor,
+    extent: int,
+    *,
+    batch: int,
+) -> Any:
+    if batch == 1:
+        rl_3d = rel_logits[0]
+
+        def score_mod_b1(score, b, h, q_idx, kv_idx):
+            dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
+            bias = rl_3d[h, q_idx, torch.clamp(dist, 0, extent - 1)]
+            return score + torch.where(
+                (dist >= 0) & (dist < extent), bias.to(score.dtype), 0.0
+            )
+
+        return score_mod_b1
+
+    def score_mod_batched(score, b, h, q_idx, kv_idx):
+        dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
+        bias = rel_logits[b, h, q_idx, torch.clamp(dist, 0, extent - 1)]
+        return score + torch.where(
+            (dist >= 0) & (dist < extent), bias.to(score.dtype), 0.0
+        )
+
+    return score_mod_batched
+
+
+def _run_flex_head_chunk(
+    q_c: Tensor,
+    k_c: Tensor,
+    v_c: Tensor,
+    rl_c: Tensor,
+    sink_c: Tensor,
+    *,
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    extent: int,
+    batch: int,
+    head_dim: int,
+    block_mask: Any,
+    kernel_opts: dict[str, Any] | None,
+    flex_fn: Any,
+) -> Tensor:
+    score_mod = _make_relative_score_mod(q_depths, kv_depths, rl_c, extent, batch=batch)
+    out_c, lse_c = flex_fn(
+        q_c,
+        k_c,
+        v_c,
+        score_mod=score_mod,
+        block_mask=block_mask,
+        enable_gqa=True,
+        scale=head_dim**-0.5,
+        return_lse=True,
+        kernel_options=kernel_opts,
+    )
+    sink_scale = torch.sigmoid(lse_c.float() - sink_c.float()).unsqueeze(-1)
+    return out_c.float() * sink_scale
+
+
+def _run_flex_head_chunk_from_rel(
+    q_c: Tensor,
+    k_c: Tensor,
+    v_c: Tensor,
+    rel_c: Tensor,
+    proj: Tensor,
+    sink_c: Tensor,
+    *,
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    extent: int,
+    batch: int,
+    head_dim: int,
+    block_mask: Any,
+    kernel_opts: dict[str, Any] | None,
+    flex_fn: Any,
+) -> Tensor:
+    return _run_flex_head_chunk(
+        q_c,
+        k_c,
+        v_c,
+        torch.matmul(rel_c, proj),
+        sink_c,
+        q_depths=q_depths,
+        kv_depths=kv_depths,
+        extent=extent,
+        batch=batch,
+        head_dim=head_dim,
+        block_mask=block_mask,
+        kernel_opts=kernel_opts,
+        flex_fn=flex_fn,
+    )
+
+
+def _pad_attention_inputs(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    rel_logits: Tensor | None,
+    rel: Tensor | None,
+    sink: Tensor,
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    q_seg_ids: Tensor,
+    kv_seg_ids: Tensor,
+    *,
+    q_pad: int,
+    kv_pad: int,
+) -> tuple[
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor | None,
+    Tensor | None,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+]:
+    if q_pad > 0:
+        query = F.pad(query, (0, 0, 0, 0, 0, 0, 0, q_pad))
+        if rel_logits is not None:
+            rel_logits = F.pad(rel_logits, (0, 0, 0, q_pad))
+        if rel is not None:
+            rel = F.pad(rel, (0, 0, 0, 0, 0, 0, 0, q_pad))
+        sink = F.pad(sink, (0, q_pad))
+        q_depths = F.pad(q_depths, (0, q_pad), value=0)
+        q_seg_ids = F.pad(q_seg_ids, (0, q_pad), value=-1)
+    if kv_pad > 0:
+        key = F.pad(key, (0, 0, 0, 0, 0, 0, 0, kv_pad))
+        value = F.pad(value, (0, 0, 0, 0, 0, 0, 0, kv_pad))
+        kv_depths = F.pad(kv_depths, (0, kv_pad), value=0)
+        kv_seg_ids = F.pad(kv_seg_ids, (0, kv_pad), value=-1)
+    return (
+        query,
+        key,
+        value,
+        rel_logits,
+        rel,
+        sink,
+        q_depths,
+        kv_depths,
+        q_seg_ids,
+        kv_seg_ids,
+    )
+
+
 def relative_sink_flex_attention(
     query: Tensor,
     key: Tensor,
@@ -332,8 +482,9 @@ def relative_sink_flex_attention(
 
     if not query.is_cuda:
         if rel_logits is None:
-            assert rel is not None and rel_logits_proj is not None
-            rel_logits = torch.einsum("sbhd,de->bhse", rel, rel_logits_proj)
+            rel_logits = torch.einsum(
+                "sbhd,de->bhse", cast(Tensor, rel), cast(Tensor, rel_logits_proj)
+            )
         return _eager_relative_sink_attention(
             query,
             key,
@@ -356,26 +507,34 @@ def relative_sink_flex_attention(
         if rel_logits is not None
         else int(cast(Tensor, rel_logits_proj).shape[-1])
     )
-
     pad_q_len = flex_padded_length(q_len)
     pad_kv_len = flex_padded_length(kv_len)
-    q_pad = pad_q_len - q_len
-    kv_pad = pad_kv_len - kv_len
 
-    if q_pad > 0:
-        query = F.pad(query, (0, 0, 0, 0, 0, 0, 0, q_pad))
-        if rel_logits is not None:
-            rel_logits = F.pad(rel_logits, (0, 0, 0, q_pad))
-        if rel is not None:
-            rel = F.pad(rel, (0, 0, 0, 0, 0, 0, 0, q_pad))
-        sink = F.pad(sink, (0, q_pad))
-        q_depths = F.pad(q_depths, (0, q_pad), value=0)
-        q_seg_ids = F.pad(q_seg_ids, (0, q_pad), value=-1)
-    if kv_pad > 0:
-        key = F.pad(key, (0, 0, 0, 0, 0, 0, 0, kv_pad))
-        value = F.pad(value, (0, 0, 0, 0, 0, 0, 0, kv_pad))
-        kv_depths = F.pad(kv_depths, (0, kv_pad), value=0)
-        kv_seg_ids = F.pad(kv_seg_ids, (0, kv_pad), value=-1)
+    (
+        query,
+        key,
+        value,
+        rel_logits,
+        rel,
+        sink,
+        q_depths,
+        kv_depths,
+        q_seg_ids,
+        kv_seg_ids,
+    ) = _pad_attention_inputs(
+        query,
+        key,
+        value,
+        rel_logits,
+        rel,
+        sink,
+        q_depths,
+        kv_depths,
+        q_seg_ids,
+        kv_seg_ids,
+        q_pad=pad_q_len - q_len,
+        kv_pad=pad_kv_len - kv_len,
+    )
 
     block_mask = _get_or_create_block_mask(
         q_depths=q_depths,
@@ -398,65 +557,19 @@ def relative_sink_flex_attention(
     k_bhkd = key.permute(1, 2, 0, 3).contiguous()
     v_bhkd = value.permute(1, 2, 0, 3).contiguous()
     rel_bhqd = rel.permute(1, 2, 0, 3).contiguous() if rel is not None else None
-    kernel_opts = _flex_kernel_options(q_bhqd.device, head_dim)
-    flex_fn = _get_compiled_flex_attention()
-
-    def _run_chunk(
-        q_c: Tensor,
-        k_c: Tensor,
-        v_c: Tensor,
-        rl_c: Tensor,
-        sink_c: Tensor,
-    ) -> Tensor:
-        if batch == 1:
-            rl_3d = rl_c[0]
-
-            def score_mod(score, b, h, q_idx, kv_idx):
-                dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
-                bias = rl_3d[h, q_idx, torch.clamp(dist, 0, extent - 1)]
-                return score + torch.where(
-                    (dist >= 0) & (dist < extent), bias.to(score.dtype), 0.0
-                )
-        else:
-
-            def score_mod(score, b, h, q_idx, kv_idx):
-                dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
-                bias = rl_c[b, h, q_idx, torch.clamp(dist, 0, extent - 1)]
-                return score + torch.where(
-                    (dist >= 0) & (dist < extent), bias.to(score.dtype), 0.0
-                )
-
-        out_c, lse_c = flex_fn(
-            q_c,
-            k_c,
-            v_c,
-            score_mod=score_mod,
-            block_mask=block_mask,
-            enable_gqa=True,
-            scale=head_dim**-0.5,
-            return_lse=True,
-            kernel_options=kernel_opts,
-        )
-        # Guard against all-masked padding rows where lse == -inf: sigmoid(-inf - sink) == 0.
-        sink_scale = torch.sigmoid(lse_c.float() - sink_c.float()).unsqueeze(-1)
-        return out_c.float() * sink_scale
-
-    def _ckpt_chunk(
-        _q: Tensor,
-        _k: Tensor,
-        _v: Tensor,
-        _rel: Tensor,
-        _proj: Tensor,
-        _sink: Tensor,
-    ) -> Tensor:
-        return _run_chunk(_q, _k, _v, torch.matmul(_rel, _proj), _sink)
+    chunk_kwargs = {
+        "q_depths": q_depths,
+        "kv_depths": kv_depths,
+        "extent": extent,
+        "batch": batch,
+        "head_dim": head_dim,
+        "block_mask": block_mask,
+        "kernel_opts": _flex_kernel_options(q_bhqd.device, head_dim),
+        "flex_fn": _get_compiled_flex_attention(),
+    }
 
     chunks = _plan_flex_head_chunks(
-        batch=batch,
-        n_q=n_q,
-        n_kv=n_kv,
-        pad_q_len=pad_q_len,
-        extent=extent,
+        batch=batch, n_q=n_q, n_kv=n_kv, pad_q_len=pad_q_len, extent=extent
     )
     if len(chunks) == 1:
         rl = (
@@ -464,46 +577,53 @@ def relative_sink_flex_attention(
             if rel_logits is not None
             else torch.matmul(cast(Tensor, rel_bhqd), cast(Tensor, rel_logits_proj))
         )
-        output = _run_chunk(q_bhqd, k_bhkd, v_bhkd, rl, sink)
-    else:
-        from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+        output = _run_flex_head_chunk(q_bhqd, k_bhkd, v_bhkd, rl, sink, **chunk_kwargs)
+        return output.permute(2, 0, 1, 3)[:q_len].to(out_dtype)
 
-        use_ckpt = torch.is_grad_enabled() and rel_logits is None
-        out_parts: list[Tensor] = []
-        for q0, q1, kv0, kv1 in chunks:
-            q_c = q_bhqd[:, q0:q1].contiguous()
-            k_c = k_bhkd[:, kv0:kv1].contiguous()
-            v_c = v_bhkd[:, kv0:kv1].contiguous()
-            sink_c = sink[:, q0:q1].contiguous()
-            if rel_logits is not None:
-                out_parts.append(
-                    _run_chunk(q_c, k_c, v_c, rel_logits[:, q0:q1].contiguous(), sink_c)
-                )
-            elif use_ckpt:
-                out_parts.append(
-                    cast(
-                        Tensor,
-                        _torch_checkpoint(
-                            _ckpt_chunk,
-                            q_c,
-                            k_c,
-                            v_c,
-                            cast(Tensor, rel_bhqd)[:, q0:q1].contiguous(),
-                            cast(Tensor, rel_logits_proj),
-                            sink_c,
-                            use_reentrant=False,
-                            preserve_rng_state=False,
-                        ),
-                    )
-                )
-            else:
-                rl_c = torch.matmul(
+    from functools import partial
+
+    from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+
+    use_ckpt = torch.is_grad_enabled() and rel_logits is None
+    ckpt_fn = partial(_run_flex_head_chunk_from_rel, **chunk_kwargs)
+    out_parts: list[Tensor] = []
+    for q0, q1, kv0, kv1 in chunks:
+        q_c = q_bhqd[:, q0:q1].contiguous()
+        k_c = k_bhkd[:, kv0:kv1].contiguous()
+        v_c = v_bhkd[:, kv0:kv1].contiguous()
+        sink_c = sink[:, q0:q1].contiguous()
+        if rel_logits is not None:
+            out_c = _run_flex_head_chunk(
+                q_c, k_c, v_c, rel_logits[:, q0:q1].contiguous(), sink_c, **chunk_kwargs
+            )
+        elif use_ckpt:
+            out_c = cast(
+                Tensor,
+                _torch_checkpoint(
+                    ckpt_fn,
+                    q_c,
+                    k_c,
+                    v_c,
                     cast(Tensor, rel_bhqd)[:, q0:q1].contiguous(),
                     cast(Tensor, rel_logits_proj),
-                )
-                out_parts.append(_run_chunk(q_c, k_c, v_c, rl_c, sink_c))
-        output = torch.cat(out_parts, dim=1)
+                    sink_c,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                ),
+            )
+        else:
+            out_c = _run_flex_head_chunk_from_rel(
+                q_c,
+                k_c,
+                v_c,
+                cast(Tensor, rel_bhqd)[:, q0:q1].contiguous(),
+                cast(Tensor, rel_logits_proj),
+                sink_c,
+                **chunk_kwargs,
+            )
+        out_parts.append(out_c)
 
+    output = torch.cat(out_parts, dim=1)
     return output.permute(2, 0, 1, 3)[:q_len].to(out_dtype)
 
 

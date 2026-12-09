@@ -209,14 +209,10 @@ def _load_frozen_quant_expert(
     return scatter_raw_tensor_to_tp(mapping, w_splits, target_param)
 
 
-class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
-    """Load native NVFP4/MXFP8/BF16 `w13_weight` + scales into `FrozenQuantColumnParallelGroupedLinear`."""
-
+class _FrozenQuantExpertMappingMixin:
     is_grouped_export = True
-
-    def __init__(self, megatron_param: str, hf_param: str) -> None:
-        super().__init__(megatron_param, hf_param)
-        self.allow_hf_name_mismatch = True
+    hf_param: str
+    allow_hf_name_mismatch = True
 
     @property
     def group_key(self) -> str:
@@ -225,6 +221,16 @@ class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
     def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
         del global_param_name
         return ()
+
+
+class _Inkling2FrozenQuantGateUpMapping(
+    _FrozenQuantExpertMappingMixin, ColumnParallelMapping
+):
+    """Load native NVFP4/MXFP8/BF16 `w13_weight` + scales into `FrozenQuantColumnParallelGroupedLinear`."""
+
+    def __init__(self, megatron_param: str, hf_param: str) -> None:
+        ColumnParallelMapping.__init__(self, megatron_param, hf_param)
+        self.allow_hf_name_mismatch = True
 
     def hf_to_megatron(
         self,
@@ -236,22 +242,14 @@ class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
         )
 
 
-class _Inkling2FrozenQuantDownMapping(RowParallelMapping):
+class _Inkling2FrozenQuantDownMapping(
+    _FrozenQuantExpertMappingMixin, RowParallelMapping
+):
     """Load native NVFP4/MXFP8/BF16 `w2_weight` + scales into `FrozenQuantRowParallelGroupedLinear`."""
 
-    is_grouped_export = True
-
     def __init__(self, megatron_param: str, hf_param: str) -> None:
-        super().__init__(megatron_param, hf_param)
+        RowParallelMapping.__init__(self, megatron_param, hf_param)
         self.allow_hf_name_mismatch = True
-
-    @property
-    def group_key(self) -> str:
-        return self.hf_param
-
-    def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
-        del global_param_name
-        return ()
 
     def hf_to_megatron(
         self,
@@ -353,6 +351,141 @@ def _extract_hf_quant_formats(
     return tuple("bf16" for _ in range(spec.num_hidden_layers))
 
 
+_ATTN_COLUMN_MAPPINGS: tuple[tuple[str, str], ...] = (
+    ("wq_du.weight", "wq_du.weight"),
+    ("wk_dv.weight", "wk_dv.weight"),
+    ("wv_dv.weight", "wv_dv.weight"),
+    ("wr_du.weight", "wr_du.weight"),
+    ("gate_attn.weight", "gate_attn.weight"),
+    ("attn_sink_proj.weight", "attn_sink_proj.weight"),
+    ("q_l2_clip_scale", "q_l2_clip.scale"),
+    ("rel_l2_clip_scale", "rel_l2_clip.scale"),
+)
+
+
+def _layer_mappings(
+    idx: int,
+    spec: Inkling2TextSpec,
+    *,
+    is_local: bool,
+    quant_experts: bool,
+) -> list[Any]:
+    hf_layer = f"{_LLM}.layers.{idx}"
+    hf_attn = f"{hf_layer}.attn"
+    m_layer = f"decoder.layers.{idx}"
+    m_attn = f"{m_layer}.self_attention"
+
+    mappings: list[Any] = [
+        ColumnParallelMapping(f"{m_attn}.{m_name}", f"{hf_attn}.{hf_name}")
+        for m_name, hf_name in _ATTN_COLUMN_MAPPINGS
+    ]
+    mappings.extend(
+        (
+            RowParallelMapping(f"{m_attn}.wo_ud.weight", f"{hf_attn}.wo_ud.weight"),
+            ReplicatedMapping(
+                f"{m_attn}.rel_logits_proj", f"{hf_attn}.rel_logits_proj.proj"
+            ),
+            ReplicatedMapping(
+                f"{m_attn}.attn_sconv_weight", f"{hf_layer}.attn_sconv.weight"
+            ),
+            ReplicatedMapping(
+                f"{m_layer}.pre_mlp_layernorm.weight", f"{hf_layer}.mlp_norm.weight"
+            ),
+            ReplicatedMapping(
+                f"{m_layer}.mlp_sconv_weight", f"{hf_layer}.mlp_sconv.weight"
+            ),
+            ReplicatedMapping(
+                f"{m_layer}.mlp.router.weight", f"{hf_layer}.mlp.gate.weight"
+            ),
+            ReplicatedMapping(
+                f"{m_layer}.mlp.router.expert_bias", f"{hf_layer}.mlp.gate.bias"
+            ),
+            ReplicatedMapping(
+                f"{m_layer}.mlp_res_query", f"{_LLM}.attn_res.mlp_queries.{idx}"
+            ),
+        )
+    )
+
+    if is_local:
+        mappings.extend(
+            (
+                ReplicatedMapping(
+                    f"{m_layer}.input_layernorm.weight", f"{hf_layer}.attn_norm.weight"
+                ),
+                ColumnParallelMapping(
+                    f"{m_attn}.k_sconv_weight", f"{hf_attn}.k_sconv.weight"
+                ),
+                ColumnParallelMapping(
+                    f"{m_attn}.v_sconv_weight", f"{hf_attn}.v_sconv.weight"
+                ),
+            )
+        )
+    else:
+        mappings.extend(
+            (
+                ReplicatedMapping(
+                    f"{m_layer}.input_layernorm.weight",
+                    f"{hf_layer}.q_input_norm.weight",
+                ),
+                ReplicatedMapping(
+                    f"{m_layer}.k_input_norm.weight", f"{hf_layer}.k_input_norm.weight"
+                ),
+                ReplicatedMapping(
+                    f"{m_layer}.v_input_norm.weight", f"{hf_layer}.v_input_norm.weight"
+                ),
+                RowParallelMapping(
+                    f"{m_attn}.k_sconv_static", f"{hf_attn}.k_sconv.static_w"
+                ),
+                ColumnParallelMapping(
+                    f"{m_attn}.k_sconv_proj", f"{hf_attn}.k_sconv.weight_proj"
+                ),
+                RowParallelMapping(
+                    f"{m_attn}.v_sconv_static", f"{hf_attn}.v_sconv.static_w"
+                ),
+                ColumnParallelMapping(
+                    f"{m_attn}.v_sconv_proj", f"{hf_attn}.v_sconv.weight_proj"
+                ),
+            )
+        )
+
+    if idx > 0:
+        mappings.append(
+            ReplicatedMapping(
+                f"{m_layer}.attn_res_query", f"{_LLM}.attn_res.attn_queries.{idx - 1}"
+            )
+        )
+
+    if spec.loop is not None and spec.loop.core_start <= idx < spec.loop.core_end:
+        mappings.extend(
+            ReplicatedMapping(
+                f"{m_layer}.controller_{ctrl}.{wname}",
+                f"{hf_layer}.controllers.{ctrl}.{wname}",
+            )
+            for ctrl in ("attn", "k", "v", "mlp")
+            for wname in ("down_weight", "forget_weight", "gain_weight")
+        )
+
+    fc1_cls = (
+        _Inkling2FrozenQuantGateUpMapping
+        if quant_experts
+        else _InterleavedBf16GateUpMapping
+    )
+    fc2_cls = _Inkling2FrozenQuantDownMapping if quant_experts else FusedExpertMapping
+    mappings.append(
+        fc1_cls(
+            f"{m_layer}.mlp.experts.linear_fc1.weight*",
+            f"{hf_layer}.mlp.experts.w13_weight",
+        )
+    )
+    mappings.append(
+        fc2_cls(
+            f"{m_layer}.mlp.experts.linear_fc2.weight*",
+            f"{hf_layer}.mlp.experts.w2_weight",
+        )
+    )
+    return mappings
+
+
 def _inkling2_mapping_registry(
     spec: Inkling2TextSpec,
     *,
@@ -370,7 +503,6 @@ def _inkling2_mapping_registry(
         ),
         AutoMapping("output_layer.weight", f"{_LLM}.unembed.weight"),
     ]
-
     if spec.is_looped:
         mappings.append(
             _Inkling2MessageQueriesMapping(
@@ -381,144 +513,15 @@ def _inkling2_mapping_registry(
                 },
             )
         )
-
     for idx in range(spec.num_hidden_layers):
-        hf_layer = f"{_LLM}.layers.{idx}"
-        hf_attn = f"{hf_layer}.attn"
-        m_layer = f"decoder.layers.{idx}"
-        m_attn = f"{m_layer}.self_attention"
-
-        for m_name, hf_name in (
-            ("wq_du.weight", "wq_du.weight"),
-            ("wk_dv.weight", "wk_dv.weight"),
-            ("wv_dv.weight", "wv_dv.weight"),
-            ("wr_du.weight", "wr_du.weight"),
-            ("gate_attn.weight", "gate_attn.weight"),
-            ("attn_sink_proj.weight", "attn_sink_proj.weight"),
-            ("q_l2_clip_scale", "q_l2_clip.scale"),
-            ("rel_l2_clip_scale", "rel_l2_clip.scale"),
-        ):
-            mappings.append(
-                ColumnParallelMapping(f"{m_attn}.{m_name}", f"{hf_attn}.{hf_name}")
-            )
-
         mappings.extend(
-            [
-                RowParallelMapping(f"{m_attn}.wo_ud.weight", f"{hf_attn}.wo_ud.weight"),
-                ReplicatedMapping(
-                    f"{m_attn}.rel_logits_proj", f"{hf_attn}.rel_logits_proj.proj"
-                ),
-                ReplicatedMapping(
-                    f"{m_attn}.attn_sconv_weight", f"{hf_layer}.attn_sconv.weight"
-                ),
-                ReplicatedMapping(
-                    f"{m_layer}.pre_mlp_layernorm.weight", f"{hf_layer}.mlp_norm.weight"
-                ),
-                ReplicatedMapping(
-                    f"{m_layer}.mlp_sconv_weight", f"{hf_layer}.mlp_sconv.weight"
-                ),
-                ReplicatedMapping(
-                    f"{m_layer}.mlp.router.weight", f"{hf_layer}.mlp.gate.weight"
-                ),
-                ReplicatedMapping(
-                    f"{m_layer}.mlp.router.expert_bias", f"{hf_layer}.mlp.gate.bias"
-                ),
-                ReplicatedMapping(
-                    f"{m_layer}.mlp_res_query", f"{_LLM}.attn_res.mlp_queries.{idx}"
-                ),
-            ]
+            _layer_mappings(
+                idx,
+                spec,
+                is_local=idx in local_layers,
+                quant_experts=quant_experts,
+            )
         )
-
-        if idx in local_layers:
-            mappings.extend(
-                [
-                    ReplicatedMapping(
-                        f"{m_layer}.input_layernorm.weight",
-                        f"{hf_layer}.attn_norm.weight",
-                    ),
-                    ColumnParallelMapping(
-                        f"{m_attn}.k_sconv_weight", f"{hf_attn}.k_sconv.weight"
-                    ),
-                    ColumnParallelMapping(
-                        f"{m_attn}.v_sconv_weight", f"{hf_attn}.v_sconv.weight"
-                    ),
-                ]
-            )
-        else:
-            mappings.extend(
-                [
-                    ReplicatedMapping(
-                        f"{m_layer}.input_layernorm.weight",
-                        f"{hf_layer}.q_input_norm.weight",
-                    ),
-                    ReplicatedMapping(
-                        f"{m_layer}.k_input_norm.weight",
-                        f"{hf_layer}.k_input_norm.weight",
-                    ),
-                    ReplicatedMapping(
-                        f"{m_layer}.v_input_norm.weight",
-                        f"{hf_layer}.v_input_norm.weight",
-                    ),
-                    RowParallelMapping(
-                        f"{m_attn}.k_sconv_static", f"{hf_attn}.k_sconv.static_w"
-                    ),
-                    ColumnParallelMapping(
-                        f"{m_attn}.k_sconv_proj", f"{hf_attn}.k_sconv.weight_proj"
-                    ),
-                    RowParallelMapping(
-                        f"{m_attn}.v_sconv_static", f"{hf_attn}.v_sconv.static_w"
-                    ),
-                    ColumnParallelMapping(
-                        f"{m_attn}.v_sconv_proj", f"{hf_attn}.v_sconv.weight_proj"
-                    ),
-                ]
-            )
-
-        if idx > 0:
-            mappings.append(
-                ReplicatedMapping(
-                    f"{m_layer}.attn_res_query",
-                    f"{_LLM}.attn_res.attn_queries.{idx - 1}",
-                )
-            )
-
-        if spec.loop is not None and spec.loop.core_start <= idx < spec.loop.core_end:
-            for ctrl in ("attn", "k", "v", "mlp"):
-                for wname in ("down_weight", "forget_weight", "gain_weight"):
-                    mappings.append(
-                        ReplicatedMapping(
-                            f"{m_layer}.controller_{ctrl}.{wname}",
-                            f"{hf_layer}.controllers.{ctrl}.{wname}",
-                        )
-                    )
-
-        if quant_experts:
-            mappings.extend(
-                [
-                    _Inkling2FrozenQuantGateUpMapping(
-                        f"{m_layer}.mlp.experts.linear_fc1.weight*",
-                        f"{hf_layer}.mlp.experts.w13_weight",
-                    ),
-                    _Inkling2FrozenQuantDownMapping(
-                        f"{m_layer}.mlp.experts.linear_fc2.weight*",
-                        f"{hf_layer}.mlp.experts.w2_weight",
-                    ),
-                ]
-            )
-        else:
-            mappings.extend(
-                [
-                    _InterleavedBf16GateUpMapping(
-                        f"{m_layer}.mlp.experts.linear_fc1.weight*",
-                        f"{hf_layer}.mlp.experts.w13_weight",
-                    ),
-                    FusedExpertMapping(
-                        f"{m_layer}.mlp.experts.linear_fc2.weight*",
-                        f"{hf_layer}.mlp.experts.w2_weight",
-                    ),
-                ]
-            )
-
     return MegatronMappingRegistry(*mappings)
 
 

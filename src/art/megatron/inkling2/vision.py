@@ -27,37 +27,46 @@ def _decode_preserving_alpha_image(image_bytes: bytes) -> Any:
         return opened.convert(mode)
 
 
+_VISUAL_PREFIX_MAP: tuple[tuple[str, str], ...] = (
+    ("backbone.embeddings.", "embeddings."),
+    ("backbone.ln_pre.", "pre_layernorm."),
+    ("proj_in.", "merger.linear_1."),
+    ("proj_out.", "merger.linear_2."),
+)
+_VISUAL_LAYER_SUBSTRINGS: tuple[tuple[str, str], ...] = (
+    (".ln_1.", ".layernorm_before."),
+    (".ln_2.", ".layernorm_after."),
+    (".mlp.c_fc.", ".mlp.fc1."),
+    (".mlp.c_proj.", ".mlp.fc2."),
+)
+_VISUAL_LAYER_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".ls_1.gamma", ".lambda_1"),
+    (".ls_2.gamma", ".lambda_2"),
+)
+
+
+def _remap_visual_key(key: str) -> str:
+    if key == "backbone.embeddings.position_embedding":
+        return "embeddings.position_embedding.weight"
+    if key.startswith("backbone.layers."):
+        remapped = "layers." + key[len("backbone.layers.") :]
+        for old, new in _VISUAL_LAYER_SUBSTRINGS:
+            remapped = remapped.replace(old, new)
+        for old_suffix, new_suffix in _VISUAL_LAYER_SUFFIXES:
+            if remapped.endswith(old_suffix):
+                return remapped[: -len(old_suffix)] + new_suffix
+        return remapped
+    for old_prefix, new_prefix in _VISUAL_PREFIX_MAP:
+        if key.startswith(old_prefix):
+            return new_prefix + key[len(old_prefix) :]
+    return key
+
+
 def _remap_inkling2_visual_state_dict(
     raw_state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
     """Normalize raw ``model.visual.*`` checkpoint keys to HF ``Inkling2VisionModel`` keys."""
-    remapped: dict[str, torch.Tensor] = {}
-    for key, tensor in raw_state_dict.items():
-        new_key = key
-        if new_key == "backbone.embeddings.position_embedding":
-            new_key = "embeddings.position_embedding.weight"
-        elif new_key.startswith("backbone.embeddings."):
-            new_key = "embeddings." + new_key[len("backbone.embeddings.") :]
-        elif new_key.startswith("backbone.ln_pre."):
-            new_key = "pre_layernorm." + new_key[len("backbone.ln_pre.") :]
-        elif new_key.startswith("backbone.layers."):
-            new_key = "layers." + new_key[len("backbone.layers.") :]
-            new_key = (
-                new_key.replace(".ln_1.", ".layernorm_before.")
-                .replace(".ln_2.", ".layernorm_after.")
-                .replace(".mlp.c_fc.", ".mlp.fc1.")
-                .replace(".mlp.c_proj.", ".mlp.fc2.")
-            )
-            if new_key.endswith(".ls_1.gamma"):
-                new_key = new_key[: -len(".ls_1.gamma")] + ".lambda_1"
-            elif new_key.endswith(".ls_2.gamma"):
-                new_key = new_key[: -len(".ls_2.gamma")] + ".lambda_2"
-        elif new_key.startswith("proj_in."):
-            new_key = "merger.linear_1." + new_key[len("proj_in.") :]
-        elif new_key.startswith("proj_out."):
-            new_key = "merger.linear_2." + new_key[len("proj_out.") :]
-        remapped[new_key] = tensor
-    return remapped
+    return {_remap_visual_key(k): v for k, v in raw_state_dict.items()}
 
 
 def _load_inkling2_image_processor(model_name_or_path: str) -> Any:

@@ -27,6 +27,25 @@ from art.megatron.runtime.te_cutlass_grouped_gemm import (
 )
 
 
+def _relocate_tensor(
+    tensor: Tensor,
+    *,
+    dtype: torch.dtype,
+    target_device: torch.device,
+    materialize_from_meta: bool,
+) -> Tensor:
+    if materialize_from_meta:
+        return torch.empty(tensor.shape, dtype=dtype, device=target_device)
+    return tensor.to(device=target_device, dtype=dtype).contiguous()
+
+
+def _resolve_etp_shard_size(full_size: int, tp_group: Any | None, *, label: str) -> int:
+    etp_size = get_pg_size(tp_group) if tp_group is not None else 1
+    if full_size % etp_size != 0:
+        raise ValueError(f"{label} ({full_size}) not divisible by ETP ({etp_size}).")
+    return full_size // etp_size
+
+
 def _dequant_to_scratch(
     weight_q: Tensor,
     scale: Tensor,
@@ -271,18 +290,32 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         materialize_from_meta: bool,
     ) -> None:
         w_dtype, s_dtype = self._storage_dtypes()
-
-        def _move(tensor: Tensor, dtype: torch.dtype) -> Tensor:
-            if materialize_from_meta:
-                return torch.empty(tensor.shape, dtype=dtype, device=target_device)
-            return tensor.to(device=target_device, dtype=dtype).contiguous()
-
-        self._weight_q = _move(self._weight_q, w_dtype)
-        self._scale = _move(self._scale, s_dtype)
+        self._weight_q = _relocate_tensor(
+            self._weight_q,
+            dtype=w_dtype,
+            target_device=target_device,
+            materialize_from_meta=materialize_from_meta,
+        )
+        self._scale = _relocate_tensor(
+            self._scale,
+            dtype=s_dtype,
+            target_device=target_device,
+            materialize_from_meta=materialize_from_meta,
+        )
         if self._amax is not None:
-            self._amax = _move(self._amax, torch.float32)
+            self._amax = _relocate_tensor(
+                self._amax,
+                dtype=torch.float32,
+                target_device=target_device,
+                materialize_from_meta=materialize_from_meta,
+            )
         if self._outer_denom is not None:
-            self._outer_denom = _move(self._outer_denom, torch.float32)
+            self._outer_denom = _relocate_tensor(
+                self._outer_denom,
+                dtype=torch.float32,
+                target_device=target_device,
+                materialize_from_meta=materialize_from_meta,
+            )
         self._bind_per_expert_buffer_views()
 
     def _apply(
@@ -345,16 +378,15 @@ class FrozenQuantColumnParallelGroupedLinear(FrozenQuantGroupedLinear):
         **_: Any,
     ) -> None:
         tp_group = expert_tp_group(tp_group, pg_collection)
-        etp_size = get_pg_size(tp_group) if tp_group is not None else 1
-        if output_size % etp_size != 0:
-            raise ValueError(
-                f"FrozenQuantColumnParallelGroupedLinear output_size ({output_size}) "
-                f"not divisible by ETP ({etp_size})."
-            )
+        local_out = _resolve_etp_shard_size(
+            output_size,
+            tp_group,
+            label="FrozenQuantColumnParallelGroupedLinear output_size",
+        )
         super().__init__(
             num_gemms=num_gemms,
             in_features=input_size,
-            out_features=output_size // etp_size,
+            out_features=local_out,
             config=config,
             quant_format=quant_format,
             is_expert=is_expert,
@@ -380,15 +412,14 @@ class FrozenQuantRowParallelGroupedLinear(FrozenQuantGroupedLinear):
         **_: Any,
     ) -> None:
         tp_group = expert_tp_group(tp_group, pg_collection)
-        etp_size = get_pg_size(tp_group) if tp_group is not None else 1
-        if input_size % etp_size != 0:
-            raise ValueError(
-                f"FrozenQuantRowParallelGroupedLinear input_size ({input_size}) "
-                f"not divisible by ETP ({etp_size})."
-            )
+        local_in = _resolve_etp_shard_size(
+            input_size,
+            tp_group,
+            label="FrozenQuantRowParallelGroupedLinear input_size",
+        )
         super().__init__(
             num_gemms=num_gemms,
-            in_features=input_size // etp_size,
+            in_features=local_in,
             out_features=output_size,
             config=config,
             quant_format=quant_format,

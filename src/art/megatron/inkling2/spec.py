@@ -284,6 +284,57 @@ def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+_QUANT_DTYPE_MAP: dict[str, Inkling2QuantFormat] = {
+    "nvfp4": "nvfp4",
+    "mxfp8": "mxfp8",
+    "bfloat16": "bf16",
+    "bf16": "bf16",
+    "float32": "bf16",
+    "fp32": "bf16",
+}
+
+
+def _parse_local_layer_ids(text: Any, num_layers: int) -> tuple[int, ...]:
+    local_ids_raw = _cfg_get(text, "local_layer_ids", None)
+    if local_ids_raw is not None:
+        return tuple(int(i) for i in local_ids_raw)
+    layer_types = _cfg_get(text, "layer_types", None)
+    if layer_types is not None:
+        return tuple(
+            idx
+            for idx, kind in enumerate(layer_types)
+            if str(kind) in {"hybrid_sliding", "sliding_attention"}
+        )
+    return tuple(i for i in range(num_layers) if (i + 1) % 6 != 0)
+
+
+def _parse_loop_spec(text: Any) -> Inkling2LoopSpec | None:
+    loop_cfg = _cfg_get(text, "loop_config", None)
+    if loop_cfg is not None:
+        num_passes = int(_cfg_get(loop_cfg, "num_passes", 1))
+        if num_passes <= 1:
+            return None
+        return Inkling2LoopSpec(
+            core_start=int(_cfg_get(loop_cfg, "core_start")),
+            core_end=int(_cfg_get(loop_cfg, "core_end")),
+            num_passes=num_passes,
+            gate_rank=int(_cfg_get(loop_cfg, "gate_rank", 64)),
+        )
+    raw_passes = _cfg_get(text, "loop_num_passes", None)
+    if raw_passes is None or int(raw_passes) <= 1:
+        return None
+    start_val = _cfg_get(
+        text, "loop_layer_index_start", _cfg_get(text, "loop_core_start")
+    )
+    end_val = _cfg_get(text, "loop_layer_index_end", _cfg_get(text, "loop_core_end"))
+    return Inkling2LoopSpec(
+        core_start=int(start_val),
+        core_end=int(end_val),
+        num_passes=int(raw_passes),
+        gate_rank=int(_cfg_get(text, "loop_gate_rank", 64)),
+    )
+
+
 def parse_inkling2_hf_quant_config(
     quant_config: Mapping[str, Any] | str | Path | None,
     *,
@@ -295,11 +346,10 @@ def parse_inkling2_hf_quant_config(
         return tuple(formats)
     if isinstance(quant_config, (str, Path)):
         path = Path(quant_config)
-        if path.is_dir():
-            path = path / "hf_quant_config.json"
+        path = path / "hf_quant_config.json" if path.is_dir() else path
         if not path.is_file():
             return tuple(formats)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
     else:
         data = quant_config
 
@@ -312,23 +362,13 @@ def parse_inkling2_hf_quant_config(
     for group in groups:
         if not isinstance(group, Mapping):
             continue
-        compute = str(group.get("compute_dtype", "")).strip().lower()
-        fmt: Inkling2QuantFormat | None = None
-        if compute == "nvfp4":
-            fmt = "nvfp4"
-        elif compute == "mxfp8":
-            fmt = "mxfp8"
-        elif compute in {"bfloat16", "bf16", "float32", "fp32"}:
-            fmt = "bf16"
+        fmt = _QUANT_DTYPE_MAP.get(str(group.get("compute_dtype", "")).strip().lower())
         if fmt is None:
             continue
         for tensor_name in group.get("tensors", ()):
             match = _EXPERT_LAYER_RE.match(str(tensor_name))
-            if match is None:
-                continue
-            layer_idx = int(match.group("layer"))
-            if 0 <= layer_idx < num_hidden_layers:
-                formats[layer_idx] = fmt
+            if match is not None and 0 <= int(match.group("layer")) < num_hidden_layers:
+                formats[int(match.group("layer"))] = fmt
     return tuple(formats)
 
 
@@ -348,68 +388,23 @@ def parse_inkling2_text_spec(
                 quant_source = candidate_quant
         config = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    text = _cfg_get(config, "text_config", None)
-    if text is None:
-        text = config
-
+    text = _cfg_get(config, "text_config", None) or config
     model_type = str(
         _cfg_get(config, "model_type", _cfg_get(text, "model_type", "inkling2"))
     )
     num_layers = int(_cfg_get(text, "num_hidden_layers"))
-    local_ids_raw = _cfg_get(text, "local_layer_ids", None)
-    if local_ids_raw is not None:
-        local_layer_ids = tuple(int(i) for i in local_ids_raw)
-    else:
-        layer_types = _cfg_get(text, "layer_types", None)
-        if layer_types is not None:
-            local_layer_ids = tuple(
-                idx
-                for idx, kind in enumerate(layer_types)
-                if str(kind) in {"hybrid_sliding", "sliding_attention"}
-            )
-        else:
-            local_layer_ids = tuple(i for i in range(num_layers) if (i + 1) % 6 != 0)
-
-    intermediate_size = _cfg_get(text, "moe_intermediate_size", None)
-    if intermediate_size is None:
-        intermediate_size = _cfg_get(text, "intermediate_size")
-
-    sconv_k = _cfg_get(text, "sconv_kernel_size", None)
-    if sconv_k is None:
-        sconv_k = _cfg_get(text, "conv_kernel_size", 4)
-
-    route_scale = _cfg_get(text, "route_scale", None)
-    if route_scale is None:
-        route_scale = _cfg_get(text, "routed_scaling_factor", 8.0)
-
-    n_routed_experts = _cfg_get(text, "n_routed_experts", None)
-    if n_routed_experts is None:
-        n_routed_experts = _cfg_get(text, "num_local_experts")
-
-    # Loop configuration (supports raw `loop_config` dict or HF flat attributes)
-    loop_cfg = _cfg_get(text, "loop_config", None)
-    loop_core_start: int | None = None
-    loop_core_end: int | None = None
-    loop_num_passes = 1
-    loop_gate_rank = 0
-    if loop_cfg is not None:
-        loop_core_start = int(_cfg_get(loop_cfg, "core_start"))
-        loop_core_end = int(_cfg_get(loop_cfg, "core_end"))
-        loop_num_passes = int(_cfg_get(loop_cfg, "num_passes", 1))
-        loop_gate_rank = int(_cfg_get(loop_cfg, "gate_rank", 0))
-    elif _cfg_get(text, "loop_num_passes", None) is not None:
-        loop_num_passes = int(_cfg_get(text, "loop_num_passes"))
-        if loop_num_passes > 1:
-            start_val = _cfg_get(
-                text, "loop_layer_index_start", _cfg_get(text, "loop_core_start")
-            )
-            end_val = _cfg_get(
-                text, "loop_layer_index_end", _cfg_get(text, "loop_core_end")
-            )
-            loop_core_start = int(start_val)
-            loop_core_end = int(end_val)
-            loop_gate_rank = int(_cfg_get(text, "loop_gate_rank", 64))
-
+    local_layer_ids = _parse_local_layer_ids(text, num_layers)
+    intermediate_size = _cfg_get(
+        text, "moe_intermediate_size", _cfg_get(text, "intermediate_size")
+    )
+    sconv_k = _cfg_get(text, "sconv_kernel_size", _cfg_get(text, "conv_kernel_size", 4))
+    route_scale = _cfg_get(
+        text, "route_scale", _cfg_get(text, "routed_scaling_factor", 8.0)
+    )
+    n_routed_experts = _cfg_get(
+        text, "n_routed_experts", _cfg_get(text, "num_local_experts")
+    )
+    loop = _parse_loop_spec(text)
     quant_by_layer = parse_inkling2_hf_quant_config(
         quant_source,
         num_hidden_layers=num_layers,
@@ -474,18 +469,7 @@ def parse_inkling2_text_spec(
         rms_norm_eps=float(_cfg_get(text, "rms_norm_eps", 1e-6)),
         final_logit_softcapping=float(_cfg_get(text, "final_logit_softcapping", 30.0)),
         model_max_length=int(_cfg_get(text, "model_max_length", 1048576)),
-        loop=(
-            Inkling2LoopSpec(
-                core_start=loop_core_start,
-                core_end=loop_core_end,
-                num_passes=loop_num_passes,
-                gate_rank=loop_gate_rank,
-            )
-            if loop_core_start is not None
-            and loop_core_end is not None
-            and loop_num_passes > 1
-            else None
-        ),
+        loop=loop,
         expert_quant_by_layer=quant_by_layer,
     )
 

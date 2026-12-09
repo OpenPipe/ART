@@ -26,6 +26,70 @@ from art.megatron.model_support.spec import (
     PrefixTreeModelStateContext,
 )
 
+_FP32_QUERY_ATTRS: tuple[str, ...] = (
+    "attn_res_query",
+    "mlp_res_query",
+    "output_res_query",
+    "message_input_query",
+)
+
+
+def _prepare_module_mixed_precision(
+    module: Any, *, topk_router_cls: type[Any], mark_keep_in_fp32: Any
+) -> None:
+    if isinstance(module, topk_router_cls) and module.enable_expert_bias:
+        expert_bias = module._buffers.get("expert_bias")
+        if isinstance(expert_bias, torch.Tensor) and expert_bias.dtype == torch.float32:
+            module._keep_fp32_buffers = ("expert_bias",)
+    fp32_names = [
+        attr
+        for attr in _FP32_QUERY_ATTRS
+        if isinstance(param := module._parameters.get(attr), torch.Tensor)
+        and param.dtype == torch.float32
+    ]
+    if not fp32_names:
+        return
+    for attr in fp32_names:
+        mark_keep_in_fp32(module._parameters[attr])
+    existing = set(getattr(module, "_keep_fp32_parameters", ()))
+    module._keep_fp32_parameters = tuple(sorted(existing.union(fp32_names)))
+
+
+def _validate_module_mixed_precision(
+    module: Any,
+    *,
+    topk_router_cls: type[Any],
+    layer_cls: type[Any],
+    final_norm_cls: type[Any],
+    quant_linear_cls: type[Any],
+) -> None:
+    if isinstance(module, layer_cls):
+        for attr in ("attn_res_query", "mlp_res_query"):
+            param = getattr(module, attr, None)
+            if param is not None and param.dtype != torch.float32:
+                raise RuntimeError(
+                    f"Inkling 2 AttnRes parameter {attr} must stay FP32, got {param.dtype}."
+                )
+    elif isinstance(module, final_norm_cls):
+        if module.output_res_query.dtype != torch.float32:
+            raise RuntimeError(
+                f"Inkling 2 output_res_query must stay FP32, got {module.output_res_query.dtype}."
+            )
+    elif isinstance(module, topk_router_cls) and module.enable_expert_bias:
+        expert_bias = module._buffers.get("expert_bias")
+        if isinstance(expert_bias, torch.Tensor) and expert_bias.dtype != torch.float32:
+            raise RuntimeError(
+                f"Inkling 2 router expert_bias must stay FP32, got {expert_bias.dtype}."
+            )
+    elif isinstance(module, quant_linear_cls):
+        module.validate_storage_dtypes()
+
+    msg_q = getattr(module, "message_input_query", None)
+    if isinstance(msg_q, torch.Tensor) and msg_q.dtype != torch.float32:
+        raise RuntimeError(
+            f"Inkling 2 message_input_query must stay FP32, got {msg_q.dtype}."
+        )
+
 
 class Inkling2Handler(DefaultMoeHandler):
     """ART Megatron model-support handler for Inkling 2 (`inkling2` & `inkling2_loop`)."""
@@ -99,29 +163,11 @@ class Inkling2Handler(DefaultMoeHandler):
 
         for chunk in model_chunks:
             for module in chunk.modules():
-                if isinstance(module, TopKRouter) and module.enable_expert_bias:
-                    expert_bias = module._buffers.get("expert_bias")
-                    if (
-                        isinstance(expert_bias, torch.Tensor)
-                        and expert_bias.dtype == torch.float32
-                    ):
-                        module._keep_fp32_buffers = ("expert_bias",)
-                fp32_names: list[str] = []
-                for attr in (
-                    "attn_res_query",
-                    "mlp_res_query",
-                    "output_res_query",
-                    "message_input_query",
-                ):
-                    param = module._parameters.get(attr)
-                    if isinstance(param, torch.Tensor) and param.dtype == torch.float32:
-                        mark_keep_in_fp32(param)
-                        fp32_names.append(attr)
-                if fp32_names:
-                    existing = set(getattr(module, "_keep_fp32_parameters", ()))
-                    module._keep_fp32_parameters = tuple(
-                        sorted(existing.union(fp32_names))
-                    )
+                _prepare_module_mixed_precision(
+                    module,
+                    topk_router_cls=TopKRouter,
+                    mark_keep_in_fp32=mark_keep_in_fp32,
+                )
 
     def validate_model_mixed_precision(self, model_chunks: Sequence[Any]) -> None:
         from megatron.core.transformer.moe.router import TopKRouter
@@ -134,34 +180,13 @@ class Inkling2Handler(DefaultMoeHandler):
 
         for chunk in model_chunks:
             for module in chunk.modules():
-                if isinstance(module, Inkling2TransformerLayer):
-                    for attr in ("attn_res_query", "mlp_res_query"):
-                        param = getattr(module, attr, None)
-                        if param is not None and param.dtype != torch.float32:
-                            raise RuntimeError(
-                                f"Inkling 2 AttnRes parameter {attr} must stay FP32, got {param.dtype}."
-                            )
-                elif isinstance(module, Inkling2FinalNorm):
-                    if module.output_res_query.dtype != torch.float32:
-                        raise RuntimeError(
-                            f"Inkling 2 output_res_query must stay FP32, got {module.output_res_query.dtype}."
-                        )
-                elif isinstance(module, TopKRouter) and module.enable_expert_bias:
-                    expert_bias = module._buffers.get("expert_bias")
-                    if (
-                        isinstance(expert_bias, torch.Tensor)
-                        and expert_bias.dtype != torch.float32
-                    ):
-                        raise RuntimeError(
-                            f"Inkling 2 router expert_bias must stay FP32, got {expert_bias.dtype}."
-                        )
-                elif isinstance(module, FrozenQuantGroupedLinear):
-                    module.validate_storage_dtypes()
-                msg_q = getattr(module, "message_input_query", None)
-                if isinstance(msg_q, torch.Tensor) and msg_q.dtype != torch.float32:
-                    raise RuntimeError(
-                        f"Inkling 2 message_input_query must stay FP32, got {msg_q.dtype}."
-                    )
+                _validate_module_mixed_precision(
+                    module,
+                    topk_router_cls=TopKRouter,
+                    layer_cls=Inkling2TransformerLayer,
+                    final_norm_cls=Inkling2FinalNorm,
+                    quant_linear_cls=FrozenQuantGroupedLinear,
+                )
 
     def install_preprocess_patch(self, model_chunks: Sequence[Any]) -> None:
         install_leaf_decoder_input_preprocess_patch(model_chunks)
@@ -220,17 +245,18 @@ class Inkling2Handler(DefaultMoeHandler):
         target_modules: list[str],
     ) -> list[str]:
         targets = set(target_modules)
-        attn_targets = targets & set(INKLING2_ATTENTION_TARGETS)
-        suffixes = tuple(f".{target}.weight" for target in attn_targets)
-        matched: list[str] = []
-        for name, _ in model.named_parameters():
-            if suffixes and name.endswith(suffixes):
-                matched.append(name)
-            elif "experts" in targets and ".experts." in name:
-                matched.append(name)
-            elif "lm_head" in targets and name.endswith("output_layer.weight"):
-                matched.append(name)
-        return matched
+        suffixes = tuple(
+            f".{t}.weight" for t in targets & set(INKLING2_ATTENTION_TARGETS)
+        )
+        include_experts = "experts" in targets
+        include_lm_head = "lm_head" in targets
+        return [
+            name
+            for name, _ in model.named_parameters()
+            if (suffixes and name.endswith(suffixes))
+            or (include_experts and ".experts." in name)
+            or (include_lm_head and name.endswith("output_layer.weight"))
+        ]
 
     def apply_lora_adapters(
         self,

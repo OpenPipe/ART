@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import copy
+from dataclasses import dataclass
+from functools import partial
 from types import MethodType
 from typing import Any, cast
 
@@ -391,6 +393,89 @@ class Inkling2TransformerLayer(TransformerLayer):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _DecoderRunConfig:
+    recompute: bool
+    distribute_saved: bool
+    normalize_values: bool
+    attn_res_eps: float
+    msg_queries: Tensor | None
+    attention_bias: Any
+    packed_seq_params: Any
+
+
+def _execute_layer_visit(
+    curr_h: Tensor,
+    *extra: Tensor,
+    layer: Inkling2TransformerLayer,
+    n_bank: int,
+    has_prev: bool,
+    loop_layer_idx: int | None,
+    run_cfg: _DecoderRunConfig,
+) -> Tensor:
+    b_in = extra[:n_bank]
+    msgs: Tensor | None = None
+    if has_prev:
+        assert run_cfg.msg_queries is not None and loop_layer_idx is not None
+        msgs = attn_res_mix(
+            extra[n_bank:],
+            run_cfg.msg_queries[loop_layer_idx],
+            normalize_values=run_cfg.normalize_values,
+            eps=run_cfg.attn_res_eps,
+        )
+    return layer.forward_with_bank(
+        curr_h,
+        b_in,
+        messages=msgs,
+        attention_bias=run_cfg.attention_bias,
+        packed_seq_params=run_cfg.packed_seq_params,
+    )
+
+
+def _run_layer_range(
+    layers: Sequence[Inkling2TransformerLayer],
+    layer_indices: Sequence[int],
+    h: Tensor,
+    bank: list[Tensor],
+    *,
+    run_cfg: _DecoderRunConfig,
+    visit_offset: int = 0,
+    prev_sources: tuple[Tensor, ...] = (),
+) -> Tensor:
+    from art.megatron.routed_experts import capture_routes, use_route_visit
+
+    has_prev = len(prev_sources) > 0
+    for offset, idx in enumerate(layer_indices):
+        layer = layers[idx]
+        prev_h = h
+        bank_snapshot = tuple(bank)
+        visit_fn = partial(
+            _execute_layer_visit,
+            layer=layer,
+            n_bank=len(bank_snapshot),
+            has_prev=has_prev,
+            loop_layer_idx=offset if has_prev else None,
+            run_cfg=run_cfg,
+        )
+        with use_route_visit(idx + visit_offset):
+            if run_cfg.recompute:
+                h = cast(
+                    Tensor,
+                    tensor_parallel.checkpoint(
+                        capture_routes(visit_fn),
+                        run_cfg.distribute_saved,
+                        h,
+                        *bank_snapshot,
+                        *prev_sources,
+                    ),
+                )
+            else:
+                h = visit_fn(h, *bank_snapshot, *prev_sources)
+        if layer.is_block_boundary:
+            bank.append(prev_h)
+    return h
+
+
 def _inkling2_decoder_forward(
     decoder: Any,
     hidden_states: Tensor,
@@ -413,137 +498,71 @@ def _inkling2_decoder_forward(
     del rotary_pos_sin, rotary_pos_cos_sin, inference_context, sequence_len_offset
     del padding_mask, kwargs
 
-    from art.megatron.routed_experts import capture_routes, use_route_visit
-
     cfg = decoder.config
     spec = require_inkling2_spec(cfg)
     layers: Sequence[Inkling2TransformerLayer] = decoder.layers
-    recompute = (
-        getattr(cfg, "recompute_granularity", None) == "full"
-        and torch.is_grad_enabled()
+    run_cfg = _DecoderRunConfig(
+        recompute=(
+            getattr(cfg, "recompute_granularity", None) == "full"
+            and torch.is_grad_enabled()
+        ),
+        distribute_saved=bool(getattr(cfg, "distribute_saved_activations", False)),
+        normalize_values=spec.attn_res_normalize_values,
+        attn_res_eps=spec.rms_norm_eps,
+        msg_queries=getattr(decoder, "message_input_query", None),
+        attention_bias=attention_bias,
+        packed_seq_params=packed_seq_params,
     )
-    distribute_saved = bool(getattr(cfg, "distribute_saved_activations", False))
-    normalize_values = spec.attn_res_normalize_values
-    attn_res_eps = spec.rms_norm_eps
-    msg_queries: Tensor | None = getattr(decoder, "message_input_query", None)
-
-    def _run_visit(
-        layer: Inkling2TransformerLayer,
-        visit_idx: int,
-        h: Tensor,
-        bank_snapshot: tuple[Tensor, ...],
-        prev_sources: tuple[Tensor, ...] = (),
-        loop_layer_idx: int | None = None,
-    ) -> Tensor:
-        n_bank = len(bank_snapshot)
-        has_prev = len(prev_sources) > 0
-
-        def _visit_fn(curr_h: Tensor, *extra: Tensor) -> Tensor:
-            b_in = extra[:n_bank]
-            msgs: Tensor | None = None
-            if has_prev:
-                assert msg_queries is not None and loop_layer_idx is not None
-                p_in = extra[n_bank:]
-                msgs = attn_res_mix(
-                    p_in,
-                    msg_queries[loop_layer_idx],
-                    normalize_values=normalize_values,
-                    eps=attn_res_eps,
-                )
-            return layer.forward_with_bank(
-                curr_h,
-                b_in,
-                messages=msgs,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-            )
-
-        with use_route_visit(visit_idx):
-            if recompute:
-                # Pass shared bank and prev_sources by pointer (zero copies!) and bind
-                # visit_idx inside the immutable RoutingContext closure.
-                return cast(
-                    Tensor,
-                    tensor_parallel.checkpoint(
-                        capture_routes(_visit_fn),
-                        distribute_saved,
-                        h,
-                        *bank_snapshot,
-                        *prev_sources,
-                    ),
-                )
-            return _visit_fn(h, *bank_snapshot, *prev_sources)
 
     bank: list[Tensor] = []
-
-    def _run_layer_range(
-        layer_indices: Sequence[int],
-        h: Tensor,
-        *,
-        visit_offset: int = 0,
-        prev_sources: tuple[Tensor, ...] = (),
-    ) -> Tensor:
-        for offset, idx in enumerate(layer_indices):
-            layer = layers[idx]
-            prev_h = h
-            h = _run_visit(
-                layer,
-                idx + visit_offset,
-                h,
-                tuple(bank),
-                prev_sources=prev_sources,
-                loop_layer_idx=offset if prev_sources else None,
-            )
-            if layer.is_block_boundary:
-                bank.append(prev_h)
-        return h
-
     if spec.loop is None:
-        hidden_states = _run_layer_range(range(len(layers)), hidden_states)
+        hidden_states = _run_layer_range(
+            layers, range(len(layers)), hidden_states, bank, run_cfg=run_cfg
+        )
     else:
         ls, le = spec.loop.core_start, spec.loop.core_end
         core_len = spec.loop.core_length
 
-        # Prelude: 0 .. ls-1
-        hidden_states = _run_layer_range(range(ls), hidden_states)
+        hidden_states = _run_layer_range(
+            layers, range(ls), hidden_states, bank, run_cfg=run_cfg
+        )
         pre_loop_hidden = hidden_states
         pre_loop_bank = list(bank)
         num_pre_loop_blocks = len(pre_loop_bank)
 
-        # Core pass 0: ls .. le-1 (no cross-pass messages)
-        hidden_states = _run_layer_range(range(ls, le), hidden_states)
-
-        # Core passes 1 .. num_passes-1
+        hidden_states = _run_layer_range(
+            layers, range(ls, le), hidden_states, bank, run_cfg=run_cfg
+        )
         for pass_idx in range(1, spec.loop.num_passes):
-            # Matches HF modeling_inkling2_loop.py: skip pre-loop blocks AND the
-            # first loop-boundary snapshot (pre_loop_hidden appended at layer ls).
             prev_sources = (*bank[num_pre_loop_blocks + 1 :], hidden_states)
             hidden_states = pre_loop_hidden
             bank = list(pre_loop_bank)
             hidden_states = _run_layer_range(
+                layers,
                 range(ls, le),
                 hidden_states,
+                bank,
+                run_cfg=run_cfg,
                 visit_offset=pass_idx * core_len,
                 prev_sources=prev_sources,
             )
-
-        # Coda: le .. L-1
         hidden_states = _run_layer_range(
+            layers,
             range(le, len(layers)),
             hidden_states,
+            bank,
+            run_cfg=run_cfg,
             visit_offset=(spec.loop.num_passes - 1) * core_len,
         )
 
     final_norm = getattr(decoder, "final_layernorm", None) or getattr(
         decoder, "final_norm", None
     )
-    if final_norm is not None:
-        if isinstance(final_norm, Inkling2FinalNorm):
-            hidden_states = final_norm(hidden_states, bank=bank)
-        else:
-            hidden_states = final_norm(hidden_states)
-
-    return hidden_states
+    if final_norm is None:
+        return hidden_states
+    if isinstance(final_norm, Inkling2FinalNorm):
+        return final_norm(hidden_states, bank=bank)
+    return final_norm(hidden_states)
 
 
 def _inkling2_embedding_forward(embedding: Any, *args: Any, **kwargs: Any) -> Tensor:
@@ -603,6 +622,70 @@ def _inkling2_output_layer_forward(
     return logits, bias
 
 
+def _install_embed_norm(embedding: Any, cfg: Any) -> None:
+    if embedding is None or hasattr(embedding, "embed_norm"):
+        return
+    norm_cfg = copy.copy(cfg)
+    emb_weight = getattr(getattr(embedding, "word_embeddings", None), "weight", None)
+    if isinstance(emb_weight, Tensor):
+        norm_cfg.params_dtype = emb_weight.dtype
+    embed_norm = TENorm(norm_cfg, int(cfg.hidden_size), float(cfg.layernorm_epsilon))
+    if isinstance(emb_weight, Tensor):
+        if embed_norm.weight.device.type != "meta":
+            embed_norm = embed_norm.to(device=emb_weight.device, dtype=emb_weight.dtype)
+        elif embed_norm.weight.device != emb_weight.device:
+            embed_norm = embed_norm.to_empty(device=emb_weight.device)
+            if emb_weight.device.type != "meta" and hasattr(
+                embed_norm, "reset_parameters"
+            ):
+                embed_norm.reset_parameters()
+    embedding.embed_norm = embed_norm
+    embedding._inkling2_original_forward = embedding.forward
+    embedding.forward = MethodType(_inkling2_embedding_forward, embedding)
+
+
+def _install_decoder_patches(decoder: Any, cfg: Any, spec: Inkling2TextSpec) -> None:
+    if decoder is None:
+        return
+    if spec.loop is not None and not hasattr(decoder, "message_input_query"):
+        ref_device = (
+            decoder.layers[0].input_layernorm.weight.device
+            if len(decoder.layers) > 0
+            else torch.device("cpu")
+        )
+        mq = nn.Parameter(
+            torch.zeros(
+                (spec.loop.core_length, 4, int(cfg.hidden_size)),
+                dtype=torch.float32,
+                device=ref_device,
+            )
+        )
+        setattr(mq, "sequence_parallel", True)
+        decoder.register_parameter("message_input_query", mark_keep_in_fp32(mq))
+
+    if not getattr(decoder, "_inkling2_decoder_patched", False):
+        decoder._inkling2_original_forward = decoder.forward
+        decoder.forward = MethodType(_inkling2_decoder_forward, decoder)
+        decoder._inkling2_decoder_patched = True
+
+    if not spec.is_looped:
+        return
+    for layer in decoder.layers:
+        if not isinstance(layer, Inkling2TransformerLayer):
+            continue
+        router = getattr(getattr(layer, "mlp", None), "router", None)
+        if router is not None and 0 <= layer.layer_idx < spec.num_hidden_layers:
+            router._art_route_visit_indices = spec.layer_visit_indices(layer.layer_idx)
+
+
+def _install_output_patch(output_layer: Any) -> None:
+    if output_layer is None or getattr(output_layer, "_inkling2_output_patched", False):
+        return
+    output_layer._inkling2_original_forward = output_layer.forward
+    output_layer.forward = MethodType(_inkling2_output_layer_forward, output_layer)
+    output_layer._inkling2_output_patched = True
+
+
 def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
     """Install embed_norm, bank-shared looped decoder, output softcap, and R3 visit indices."""
     for chunk in model_chunks:
@@ -611,83 +694,9 @@ def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
         if cfg is None:
             continue
         spec = require_inkling2_spec(cfg)
-
-        # 1) Embedding RMSNorm (applied BEFORE VLM vision_scatter in TrainerRank!)
-        embedding = getattr(lang_model, "embedding", None)
-        if embedding is not None and not hasattr(embedding, "embed_norm"):
-            norm_cfg = copy.copy(cfg)
-            emb_weight = getattr(
-                getattr(embedding, "word_embeddings", None), "weight", None
-            )
-            if isinstance(emb_weight, Tensor):
-                norm_cfg.params_dtype = emb_weight.dtype
-            embed_norm = TENorm(
-                norm_cfg, int(cfg.hidden_size), float(cfg.layernorm_epsilon)
-            )
-            if isinstance(emb_weight, Tensor):
-                if embed_norm.weight.device.type == "meta":
-                    if embed_norm.weight.device != emb_weight.device:
-                        embed_norm = embed_norm.to_empty(device=emb_weight.device)
-                        if emb_weight.device.type != "meta" and hasattr(
-                            embed_norm, "reset_parameters"
-                        ):
-                            embed_norm.reset_parameters()
-                else:
-                    embed_norm = embed_norm.to(
-                        device=emb_weight.device, dtype=emb_weight.dtype
-                    )
-            embedding.embed_norm = embed_norm
-            embedding._inkling2_original_forward = embedding.forward
-            embedding.forward = MethodType(_inkling2_embedding_forward, embedding)
-
-        # 2) Bank-shared looped decoder + cross-pass message queries + R3 visit indices
-        decoder = getattr(lang_model, "decoder", None)
-        if decoder is not None:
-            if spec.loop is not None and not hasattr(decoder, "message_input_query"):
-                ref_device = (
-                    decoder.layers[0].input_layernorm.weight.device
-                    if len(decoder.layers) > 0
-                    else torch.device("cpu")
-                )
-                mq = nn.Parameter(
-                    torch.zeros(
-                        (spec.loop.core_length, 4, int(cfg.hidden_size)),
-                        dtype=torch.float32,
-                        device=ref_device,
-                    )
-                )
-                setattr(mq, "sequence_parallel", True)
-                decoder.register_parameter("message_input_query", mark_keep_in_fp32(mq))
-
-            if not getattr(decoder, "_inkling2_decoder_patched", False):
-                decoder._inkling2_original_forward = decoder.forward
-                decoder.forward = MethodType(_inkling2_decoder_forward, decoder)
-                decoder._inkling2_decoder_patched = True
-
-            # Bind logical visit indices to physical routers only for looped architectures
-            if spec.is_looped:
-                for layer in decoder.layers:
-                    if not isinstance(layer, Inkling2TransformerLayer):
-                        continue
-                    router = getattr(getattr(layer, "mlp", None), "router", None)
-                    if (
-                        router is not None
-                        and 0 <= layer.layer_idx < spec.num_hidden_layers
-                    ):
-                        router._art_route_visit_indices = spec.layer_visit_indices(
-                            layer.layer_idx
-                        )
-
-        # 3) Output layer softcap + finite -1e30 padded vocab mask
-        output_layer = getattr(lang_model, "output_layer", None)
-        if output_layer is not None and not getattr(
-            output_layer, "_inkling2_output_patched", False
-        ):
-            output_layer._inkling2_original_forward = output_layer.forward
-            output_layer.forward = MethodType(
-                _inkling2_output_layer_forward, output_layer
-            )
-            output_layer._inkling2_output_patched = True
+        _install_embed_norm(getattr(lang_model, "embedding", None), cfg)
+        _install_decoder_patches(getattr(lang_model, "decoder", None), cfg, spec)
+        _install_output_patch(getattr(lang_model, "output_layer", None))
 
 
 __all__ = [

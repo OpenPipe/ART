@@ -206,6 +206,230 @@ def build_inkling2_prefix_tree_state(
     )
 
 
+@dataclass(frozen=True)
+class _RankOwnership:
+    cp_size: int
+    valid_counts: list[int]
+    owner_rank: list[int]
+    owner_local_row: list[int]
+    rank_local_to_global: list[list[int]]
+    own_run: list[int]
+
+
+def _index_rank_ownership(
+    layout_index: Any, parent_tok: list[int], s_global: int
+) -> _RankOwnership:
+    cp_size = len(layout_index.ownership_ranges_by_rank)
+    valid_counts = [int(c) for c in layout_index.token_counts_by_rank]
+    owner_rank = [-1] * s_global
+    owner_local_row = [-1] * s_global
+    rank_local_to_global = [[-1] * valid_counts[r] for r in range(cp_size)]
+
+    for r, ranges in enumerate(layout_index.ownership_ranges_by_rank):
+        for g_start, g_end, l_start in ranges:
+            for offset, g in enumerate(range(int(g_start), int(g_end))):
+                if not 0 <= g < s_global:
+                    continue
+                local_row = int(l_start) + offset
+                owner_rank[g] = r
+                owner_local_row[g] = local_row
+                if local_row < valid_counts[r]:
+                    rank_local_to_global[r][local_row] = g
+
+    own_run = [0] * s_global
+    for g in range(s_global):
+        r = owner_rank[g]
+        if r < 0:
+            continue
+        p = parent_tok[g]
+        own_run[g] = own_run[p] + 1 if (0 <= p < g and owner_rank[p] == r) else 1
+
+    return _RankOwnership(
+        cp_size=cp_size,
+        valid_counts=valid_counts,
+        owner_rank=owner_rank,
+        owner_local_row=owner_local_row,
+        rank_local_to_global=rank_local_to_global,
+        own_run=own_run,
+    )
+
+
+def _collect_remote_ancestors(
+    g: int,
+    dst_r: int,
+    max_lag: int,
+    ownership: _RankOwnership,
+    parent_tok: list[int],
+    needed_by_dst: list[set[int]],
+) -> None:
+    cur = parent_tok[g]
+    steps = 1
+    while cur >= 0 and steps <= max_lag:
+        src_r = ownership.owner_rank[cur]
+        if src_r >= 0 and src_r != dst_r:
+            needed_by_dst[src_r].add(cur)
+        cur = parent_tok[cur]
+        steps += 1
+
+
+def _build_tree_halo_exchange(
+    ownership: _RankOwnership,
+    parent_tok: list[int],
+    global_seg_ids: list[int],
+    *,
+    my_rank: int,
+    max_lag: int,
+) -> tuple[list[int], list[int], list[int], dict[int, int]]:
+    """Return ``(my_send_local_rows, send_splits, recv_splits, remote_global_to_recv_offset)``."""
+    cp_size = ownership.cp_size
+    needed_by: list[list[set[int]]] = [
+        [set() for _ in range(cp_size)] for _ in range(cp_size)
+    ]
+    for dst_r in range(cp_size):
+        for g in ownership.rank_local_to_global[dst_r]:
+            if g < 0 or global_seg_ids[g] < 0 or ownership.own_run[g] > max_lag:
+                continue
+            _collect_remote_ancestors(
+                g, dst_r, max_lag, ownership, parent_tok, needed_by[dst_r]
+            )
+
+    send_local_rows: list[int] = []
+    send_splits: list[int] = []
+    for dst_r in range(cp_size):
+        toks = sorted(needed_by[dst_r][my_rank])
+        send_splits.append(len(toks))
+        send_local_rows.extend(ownership.owner_local_row[g] for g in toks)
+
+    recv_splits: list[int] = []
+    remote_global_to_offset: dict[int, int] = {}
+    recv_cursor = 0
+    for src_r in range(cp_size):
+        toks = sorted(needed_by[my_rank][src_r])
+        recv_splits.append(len(toks))
+        for g in toks:
+            remote_global_to_offset[g] = recv_cursor
+            recv_cursor += 1
+    return send_local_rows, send_splits, recv_splits, remote_global_to_offset
+
+
+def _build_cp_sconv_plan(
+    ownership: _RankOwnership,
+    parent_tok: list[int],
+    global_depths: list[int],
+    global_seg_ids: list[int],
+    *,
+    my_rank: int,
+    local_padded: int,
+    sconv_width: int,
+    cp_group: Any,
+    device: torch.device,
+) -> tuple[PrefixTreeSconvPlan, list[int], list[int]]:
+    send_rows, send_splits, recv_splits, remote_map = _build_tree_halo_exchange(
+        ownership, parent_tok, global_seg_ids, my_rank=my_rank, max_lag=sconv_width - 1
+    )
+    lag_sources = torch.full((sconv_width, local_padded), -1, dtype=torch.int64)
+    local_depths = [0] * local_padded
+    local_segs = [-1] * local_padded
+
+    for l_idx, g in enumerate(ownership.rank_local_to_global[my_rank]):
+        if g < 0 or global_seg_ids[g] < 0:
+            continue
+        local_depths[l_idx] = global_depths[g]
+        local_segs[l_idx] = global_seg_ids[g]
+        cur = g
+        for lag in range(sconv_width):
+            if ownership.owner_rank[cur] == my_rank:
+                lag_sources[lag, l_idx] = ownership.owner_local_row[cur]
+            else:
+                lag_sources[lag, l_idx] = local_padded + remote_map[cur]
+            cur = parent_tok[cur]
+            if cur < 0:
+                break
+
+    plan = PrefixTreeSconvPlan(
+        lag_sources=lag_sources.to(device=device),
+        cp_group=cp_group,
+        send_indices=torch.tensor(send_rows, dtype=torch.int64, device=device),
+        send_splits=tuple(send_splits),
+        recv_splits=tuple(recv_splits),
+    )
+    return plan, local_depths, local_segs
+
+
+def _build_cp_local_kv_plan(
+    ownership: _RankOwnership,
+    parent_tok: list[int],
+    global_depths: list[int],
+    global_seg_ids: list[int],
+    local_depths: list[int],
+    local_segs: list[int],
+    *,
+    my_rank: int,
+    local_padded: int,
+    sliding_window: int,
+    cp_group: Any,
+    device: torch.device,
+) -> CpKvExchangePlan:
+    send_rows, send_splits, recv_splits, remote_map = _build_tree_halo_exchange(
+        ownership,
+        parent_tok,
+        global_seg_ids,
+        my_rank=my_rank,
+        max_lag=max(0, sliding_window - 1),
+    )
+    kv_depths = [*local_depths, *([0] * len(remote_map))]
+    kv_segs = [*local_segs, *([-1] * len(remote_map))]
+    for g, offset in remote_map.items():
+        kv_depths[local_padded + offset] = global_depths[g]
+        kv_segs[local_padded + offset] = global_seg_ids[g]
+    return CpKvExchangePlan(
+        mode="halo",
+        cp_group=cp_group,
+        kv_depths=torch.tensor([kv_depths], dtype=torch.int64, device=device),
+        kv_seg_ids=torch.tensor([kv_segs], dtype=torch.int64, device=device),
+        send_indices=torch.tensor(send_rows, dtype=torch.int64, device=device),
+        send_splits=tuple(send_splits),
+        recv_splits=tuple(recv_splits),
+    )
+
+
+def _build_cp_full_kv_plan(
+    ownership: _RankOwnership,
+    depths_dev: Tensor,
+    seg_ids_dev: Tensor,
+    *,
+    my_rank: int,
+    local_padded: int,
+    s_global: int,
+    cp_group: Any,
+    device: torch.device,
+) -> CpKvExchangePlan:
+    rank_offsets: list[int] = []
+    cur_offset = 0
+    for count in ownership.valid_counts:
+        rank_offsets.append(cur_offset)
+        cur_offset += count
+    gather_order = [
+        rank_offsets[r] + lr if (r >= 0 and lr >= 0) else 0
+        for r, lr in zip(ownership.owner_rank, ownership.owner_local_row, strict=True)
+    ]
+    local_valid = ownership.valid_counts[my_rank]
+    send_indices = torch.arange(local_valid, dtype=torch.int64, device=device).repeat(
+        ownership.cp_size
+    )
+    return CpKvExchangePlan(
+        mode="all_gather",
+        cp_group=cp_group,
+        kv_depths=depths_dev,
+        kv_seg_ids=seg_ids_dev,
+        send_indices=send_indices,
+        send_splits=(local_valid,) * ownership.cp_size,
+        recv_splits=tuple(ownership.valid_counts),
+        gather_order=torch.tensor(gather_order, dtype=torch.int64, device=device),
+        expected_local_tokens=local_padded,
+    )
+
+
 def build_inkling2_context_parallel_state(
     *,
     group_ids: Tensor,
@@ -226,16 +450,18 @@ def build_inkling2_context_parallel_state(
 
     cp_group = context_parallel_state.cp_group
     rank_plan = context_parallel_state.rank_plan
-    layout_index = rank_plan.token_layout_index
-    cp_size = len(layout_index.ownership_ranges_by_rank)
     my_rank = int(rank_plan.rank)
     s_global = int(group_ids_cpu.shape[1])
 
-    # ART CP dispatches each rank to its own local length (valid_counts[my_rank]
-    # rounded up to pad_multiple), which need NOT equal max(valid_counts) across ranks.
-    valid_counts = [int(c) for c in layout_index.token_counts_by_rank]
-    local_valid = valid_counts[my_rank]
-    local_padded = local_valid
+    analysis = _analyze_prefix_tree(group_ids_cpu, parent_ids_cpu)
+    parent_tok = analysis.parent_toks_by_row[0]
+    global_depths = analysis.depths_bs[0].tolist()
+    global_seg_ids = analysis.seg_ids_bs[0].tolist()
+    ownership = _index_rank_ownership(
+        rank_plan.token_layout_index, parent_tok, s_global
+    )
+
+    local_padded = ownership.valid_counts[my_rank]
     pos_hint = (
         input_pos
         if isinstance(input_pos, Tensor)
@@ -244,167 +470,57 @@ def build_inkling2_context_parallel_state(
     if isinstance(pos_hint, Tensor) and pos_hint.ndim >= 2:
         local_padded = max(local_padded, int(pos_hint.shape[-1]))
 
-    owner_rank = [-1] * s_global
-    owner_local_row = [-1] * s_global
-    rank_local_to_global: list[list[int]] = [
-        [-1] * valid_counts[r] for r in range(cp_size)
-    ]
-    for r, ranges in enumerate(layout_index.ownership_ranges_by_rank):
-        for g_start, g_end, l_start in ranges:
-            for offset, g in enumerate(range(int(g_start), int(g_end))):
-                if 0 <= g < s_global:
-                    owner_rank[g] = r
-                    owner_local_row[g] = int(l_start) + offset
-                    if int(l_start) + offset < valid_counts[r]:
-                        rank_local_to_global[r][int(l_start) + offset] = g
-
-    analysis = _analyze_prefix_tree(group_ids_cpu, parent_ids_cpu)
-    parent_tok = analysis.parent_toks_by_row[0]
-    global_depths = analysis.depths_bs[0].tolist()
-    global_seg_ids = analysis.seg_ids_bs[0].tolist()
-
-    # Precompute how many consecutive ancestors (including g itself) share owner_rank[g].
-    # Whenever own_run[g] > max_lag, all max_lag ancestors are guaranteed local to dst_r.
-    own_run = [0] * s_global
-    for g in range(s_global):
-        r = owner_rank[g]
-        if r < 0:
-            continue
-        p = parent_tok[g]
-        own_run[g] = own_run[p] + 1 if (0 <= p < g and owner_rank[p] == r) else 1
-
-    def _build_tree_halo_exchange(
-        max_lag: int,
-    ) -> tuple[list[int], list[int], list[int], dict[int, int]]:
-        """Return (my_send_local_rows, send_splits, recv_splits, remote_global_to_recv_offset)."""
-        needed_by: list[list[set[int]]] = [
-            [set() for _ in range(cp_size)] for _ in range(cp_size)
-        ]
-        for dst_r in range(cp_size):
-            for l_idx in range(valid_counts[dst_r]):
-                g = rank_local_to_global[dst_r][l_idx]
-                if g < 0 or global_seg_ids[g] < 0 or own_run[g] > max_lag:
-                    continue
-                cur = parent_tok[g]
-                steps = 1
-                while cur >= 0 and steps <= max_lag:
-                    src_r = owner_rank[cur]
-                    if src_r >= 0 and src_r != dst_r:
-                        needed_by[dst_r][src_r].add(cur)
-                    cur = parent_tok[cur]
-                    steps += 1
-
-        send_local_rows: list[int] = []
-        send_splits: list[int] = []
-        for dst_r in range(cp_size):
-            toks = sorted(needed_by[dst_r][my_rank])
-            send_splits.append(len(toks))
-            send_local_rows.extend(owner_local_row[g] for g in toks)
-
-        recv_splits: list[int] = []
-        remote_global_to_offset: dict[int, int] = {}
-        recv_cursor = 0
-        for src_r in range(cp_size):
-            toks = sorted(needed_by[my_rank][src_r])
-            recv_splits.append(len(toks))
-            for g in toks:
-                remote_global_to_offset[g] = recv_cursor
-                recv_cursor += 1
-        return send_local_rows, send_splits, recv_splits, remote_global_to_offset
-
-    # 1) Tree-aware 3-row short-conv halo
-    sconv_send, sconv_send_splits, sconv_recv_splits, sconv_remote_map = (
-        _build_tree_halo_exchange(sconv_width - 1)
-    )
-    lag_sources = torch.full((sconv_width, local_padded), -1, dtype=torch.int64)
-    local_depths_list = [0] * local_padded
-    local_seg_list = [-1] * local_padded
-    for l_idx in range(local_valid):
-        g = rank_local_to_global[my_rank][l_idx]
-        if g < 0 or global_seg_ids[g] < 0:
-            continue
-        local_depths_list[l_idx] = global_depths[g]
-        local_seg_list[l_idx] = global_seg_ids[g]
-        cur = g
-        for lag in range(sconv_width):
-            if owner_rank[cur] == my_rank:
-                lag_sources[lag, l_idx] = owner_local_row[cur]
-            else:
-                lag_sources[lag, l_idx] = local_padded + sconv_remote_map[cur]
-            cur = parent_tok[cur]
-            if cur < 0:
-                break
-
-    sconv_plan = PrefixTreeSconvPlan(
-        lag_sources=lag_sources.to(device=device),
+    sconv_plan, local_depths, local_segs = _build_cp_sconv_plan(
+        ownership,
+        parent_tok,
+        global_depths,
+        global_seg_ids,
+        my_rank=my_rank,
+        local_padded=local_padded,
+        sconv_width=sconv_width,
         cp_group=cp_group,
-        send_indices=torch.tensor(sconv_send, dtype=torch.int64, device=device),
-        send_splits=tuple(sconv_send_splits),
-        recv_splits=tuple(sconv_recv_splits),
+        device=device,
     )
-
-    # 2) Tree-aware local SWA-1024 KV halo
-    swa_send, swa_send_splits, swa_recv_splits, swa_remote_map = (
-        _build_tree_halo_exchange(max(0, sliding_window - 1))
-    )
-    n_swa_remote = len(swa_remote_map)
-    swa_kv_depths = list(local_depths_list) + [0] * n_swa_remote
-    swa_kv_segs = list(local_seg_list) + [-1] * n_swa_remote
-    for g, offset in swa_remote_map.items():
-        swa_kv_depths[local_padded + offset] = global_depths[g]
-        swa_kv_segs[local_padded + offset] = global_seg_ids[g]
-    local_kv_plan = CpKvExchangePlan(
-        mode="halo",
+    local_kv_plan = _build_cp_local_kv_plan(
+        ownership,
+        parent_tok,
+        global_depths,
+        global_seg_ids,
+        local_depths,
+        local_segs,
+        my_rank=my_rank,
+        local_padded=local_padded,
+        sliding_window=sliding_window,
         cp_group=cp_group,
-        kv_depths=torch.tensor([swa_kv_depths], dtype=torch.int64, device=device),
-        kv_seg_ids=torch.tensor([swa_kv_segs], dtype=torch.int64, device=device),
-        send_indices=torch.tensor(swa_send, dtype=torch.int64, device=device),
-        send_splits=tuple(swa_send_splits),
-        recv_splits=tuple(swa_recv_splits),
+        device=device,
     )
-
-    # 3) Full-attention global K/V all-gather (supports uneven per-rank lengths via all_to_all)
-    rank_offsets: list[int] = []
-    cur_offset = 0
-    for count in valid_counts:
-        rank_offsets.append(cur_offset)
-        cur_offset += count
-    gather_order_list = [0] * s_global
-    for g in range(s_global):
-        r = owner_rank[g]
-        lr = owner_local_row[g]
-        if r >= 0 and lr >= 0:
-            gather_order_list[g] = rank_offsets[r] + lr
-    full_send_indices = torch.arange(
-        local_valid, dtype=torch.int64, device=device
-    ).repeat(cp_size)
-    full_kv_plan = CpKvExchangePlan(
-        mode="all_gather",
+    depths_dev = analysis.depths_bs.to(device=device)
+    seg_ids_dev = analysis.seg_ids_bs.to(device=device)
+    full_kv_plan = _build_cp_full_kv_plan(
+        ownership,
+        depths_dev,
+        seg_ids_dev,
+        my_rank=my_rank,
+        local_padded=local_padded,
+        s_global=s_global,
         cp_group=cp_group,
-        kv_depths=analysis.depths_bs.to(device=device),
-        kv_seg_ids=analysis.seg_ids_bs.to(device=device),
-        send_indices=full_send_indices,
-        send_splits=(local_valid,) * cp_size,
-        recv_splits=tuple(valid_counts),
-        gather_order=torch.tensor(gather_order_list, dtype=torch.int64, device=device),
-        expected_local_tokens=local_padded,
+        device=device,
     )
 
-    q_depths_t = torch.tensor([local_depths_list], dtype=torch.int64, device=device)
-    q_seg_t = torch.tensor([local_seg_list], dtype=torch.int64, device=device)
-    positions_sb = q_depths_t.transpose(0, 1).contiguous()
+    q_depths_t = torch.tensor([local_depths], dtype=torch.int64, device=device)
+    q_seg_t = torch.tensor([local_segs], dtype=torch.int64, device=device)
     return Inkling2PrefixTreeState(
-        positions=positions_sb,
+        positions=q_depths_t.transpose(0, 1).contiguous(),
         q_depths=q_depths_t,
-        kv_depths=analysis.depths_bs.to(device=device),
+        kv_depths=depths_dev,
         q_seg_ids=q_seg_t,
-        kv_seg_ids=analysis.seg_ids_bs.to(device=device),
+        kv_seg_ids=seg_ids_dev,
         is_ancestor=analysis.is_ancestor.to(device=device),
         sconv_plan=sconv_plan,
         structure_signature=(
             "cp",
             my_rank,
-            cp_size,
+            ownership.cp_size,
             local_padded,
             s_global,
             analysis.sig_rows,

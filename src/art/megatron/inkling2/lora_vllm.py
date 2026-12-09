@@ -30,8 +30,10 @@ MOE_PROJECTION_SPECS: tuple[tuple[str, str, str], ...] = (
     ("w3", "up_proj", "lora_A"),
     ("w2", "down_proj", "lora_B"),
 )
-_REQUIRED_PEFT_SLOTS: tuple[tuple[str, str], ...] = tuple(
-    (proj, lora) for proj, _, _ in MOE_PROJECTION_SPECS for lora in ("lora_A", "lora_B")
+_SLOT_SPECS: tuple[tuple[str, str, str, bool], ...] = tuple(
+    (proj, art_mod, lora, lora == shared_slot)
+    for proj, art_mod, shared_slot in MOE_PROJECTION_SPECS
+    for lora in ("lora_A", "lora_B")
 )
 
 
@@ -66,40 +68,147 @@ def _unpack_peft_3d_moe_slots(
     adapter_config: dict[str, Any],
 ) -> tuple[dict[tuple[str, str], torch.Tensor], int]:
     """Validate and unpack 2D packed or 3D PEFT MoE LoRA slots into uniform 3D tensors."""
-    missing = [s for s in _REQUIRED_PEFT_SLOTS if s not in slots]
+    required = tuple((proj, lora) for proj, _, lora, _ in _SLOT_SPECS)
+    missing = [s for s in required if s not in slots]
     if missing:
         raise RuntimeError(
             f"Incomplete Inkling 2 MoE LoRA block for {prefix}: missing {missing}"
         )
 
     probe = slots[("w1", "lora_A")]
-    if probe.ndim == 2:
-        rank = int(adapter_config["r"])
-        if rank <= 0:
-            raise RuntimeError(f"Inkling 2 LoRA rank must be positive, got {rank}.")
-        if int(probe.shape[0]) % rank != 0:
-            raise RuntimeError(
-                f"{prefix}: w1.lora_A rows {int(probe.shape[0])} not divisible by rank {rank}"
-            )
-        num_experts = int(probe.shape[0]) // rank
-        unpacked: dict[tuple[str, str], torch.Tensor] = {}
-        for proj, _, _ in MOE_PROJECTION_SPECS:
-            a_ten = slots[(proj, "lora_A")]
-            b_ten = slots[(proj, "lora_B")]
-            if int(a_ten.shape[0]) != num_experts * rank:
-                raise RuntimeError(
-                    f"{prefix}: {proj}.lora_A rows {int(a_ten.shape[0])} != {num_experts * rank}"
-                )
-            unpacked[(proj, "lora_A")] = a_ten.reshape(
-                num_experts, rank, int(a_ten.shape[1])
-            )
-            unpacked[(proj, "lora_B")] = _unpack_rank_major_expert_cols(
-                b_ten, num_experts=num_experts, rank=rank
-            )
-        return unpacked, num_experts
+    if probe.ndim != 2:
+        num_experts = max(int(slots[s].shape[0]) for s in required)
+        return dict(slots), num_experts
 
-    num_experts = max(int(slots[s].shape[0]) for s in _REQUIRED_PEFT_SLOTS)
-    return dict(slots), num_experts
+    rank = int(adapter_config["r"])
+    if rank <= 0:
+        raise RuntimeError(f"Inkling 2 LoRA rank must be positive, got {rank}.")
+    if int(probe.shape[0]) % rank != 0:
+        raise RuntimeError(
+            f"{prefix}: w1.lora_A rows {int(probe.shape[0])} not divisible by rank {rank}"
+        )
+    num_experts = int(probe.shape[0]) // rank
+    unpacked: dict[tuple[str, str], torch.Tensor] = {}
+    for proj, _, _ in MOE_PROJECTION_SPECS:
+        a_ten = slots[(proj, "lora_A")]
+        b_ten = slots[(proj, "lora_B")]
+        if int(a_ten.shape[0]) != num_experts * rank:
+            raise RuntimeError(
+                f"{prefix}: {proj}.lora_A rows {int(a_ten.shape[0])} != {num_experts * rank}"
+            )
+        unpacked[(proj, "lora_A")] = a_ten.reshape(
+            num_experts, rank, int(a_ten.shape[1])
+        )
+        unpacked[(proj, "lora_B")] = _unpack_rank_major_expert_cols(
+            b_ten, num_experts=num_experts, rank=rank
+        )
+    return unpacked, num_experts
+
+
+def _export_packed_moe_group(
+    out: dict[str, torch.Tensor],
+    prefix: str,
+    slots: dict[tuple[str, str], torch.Tensor],
+    *,
+    adapter_config: dict[str, Any],
+    shared_outer: bool,
+) -> None:
+    unpacked, _ = _unpack_peft_3d_moe_slots(
+        slots, prefix=prefix, adapter_config=adapter_config
+    )
+    for proj, _, lora, is_shared_slot in _SLOT_SPECS:
+        ten = unpacked[(proj, lora)]
+        if shared_outer and is_shared_slot:
+            ten = ten[:1]
+        out[f"{prefix}.{proj}.{lora}.weight"] = ten.contiguous()
+
+
+def _export_per_expert_moe_group(
+    out: dict[str, torch.Tensor],
+    prefix: str,
+    experts: dict[int, dict[str, dict[str, torch.Tensor]]],
+    *,
+    shared_outer: bool,
+) -> None:
+    ordered_experts = sorted(experts)
+    for proj, art_mod, lora, is_shared_slot in _SLOT_SPECS:
+        try:
+            items = [experts[e][art_mod][lora].contiguous() for e in ordered_experts]
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Incomplete Inkling 2 MoE LoRA block for {prefix}"
+            ) from exc
+        merged = (
+            items[0].unsqueeze(0)
+            if (shared_outer and is_shared_slot)
+            else torch.stack(items, dim=0)
+        )
+        out[f"{prefix}.{proj}.{lora}.weight"] = merged.contiguous()
+
+
+def _import_peft_3d_moe_group(
+    out: dict[str, torch.Tensor],
+    prefix: str,
+    slots: dict[tuple[str, str], torch.Tensor],
+    *,
+    adapter_config: dict[str, Any],
+) -> None:
+    unpacked, num_experts = _unpack_peft_3d_moe_slots(
+        slots, prefix=prefix, adapter_config=adapter_config
+    )
+    for proj, art_mod, lora, _ in _SLOT_SPECS:
+        ten = unpacked[(proj, lora)]
+        is_broadcast = int(ten.shape[0]) == 1
+        for expert in range(num_experts):
+            out[f"{prefix}.{expert}.{art_mod}.{lora}.weight"] = ten[
+                0 if is_broadcast else expert
+            ].contiguous()
+
+
+def _import_compact_moe_group(
+    out: dict[str, torch.Tensor],
+    prefix: str,
+    slots: dict[tuple[str, str, str], torch.Tensor],
+) -> None:
+    resolved: list[tuple[str, str, torch.Tensor, bool]] = []
+    num_experts = 0
+    for _, art_mod, lora, is_shared in _SLOT_SPECS:
+        kind = "shared" if is_shared else "stacked"
+        try:
+            ten = slots[(kind, art_mod, lora)]
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Incomplete Inkling 2 compact MoE LoRA block for {prefix}"
+            ) from exc
+        if is_shared:
+            ten = ten.squeeze(0).contiguous() if ten.ndim == 3 else ten.contiguous()
+        else:
+            num_experts = max(num_experts, int(ten.shape[0]))
+        resolved.append((art_mod, lora, ten, is_shared))
+
+    for art_mod, lora, ten, is_shared in resolved:
+        for expert in range(num_experts):
+            out[f"{prefix}.{expert}.{art_mod}.{lora}.weight"] = (
+                ten if is_shared else ten[expert].contiguous()
+            )
+
+
+def _copy_passthrough_tensors(
+    out: dict[str, torch.Tensor],
+    tensors: dict[str, torch.Tensor],
+    used_keys: set[str],
+    *,
+    direction: str,
+) -> None:
+    for key, tensor in tensors.items():
+        if key in used_keys:
+            continue
+        out_key = _canonicalize_unembed_key(key)
+        if out_key in out:
+            raise RuntimeError(
+                f"Duplicate Inkling 2 LoRA tensor after vLLM {direction}: {out_key}"
+            )
+        out[out_key] = tensor
 
 
 def inkling2_to_vllm_lora_tensors(
@@ -126,51 +235,23 @@ def inkling2_to_vllm_lora_tensors(
             used_keys.add(key)
 
     transformed: dict[str, torch.Tensor] = {}
-
     for prefix, slots in packed_groups.items():
-        unpacked, _ = _unpack_peft_3d_moe_slots(
-            slots, prefix=prefix, adapter_config=adapter_config
+        _export_packed_moe_group(
+            transformed,
+            prefix,
+            slots,
+            adapter_config=adapter_config,
+            shared_outer=shared_outer,
         )
-        for proj, _, shared_slot in MOE_PROJECTION_SPECS:
-            for lora in ("lora_A", "lora_B"):
-                ten = unpacked[(proj, lora)]
-                if shared_outer and lora == shared_slot:
-                    ten = ten[:1]
-                transformed[f"{prefix}.{proj}.{lora}.weight"] = ten.contiguous()
-
     for prefix, experts in per_expert_groups.items():
         if prefix in packed_groups:
             raise RuntimeError(
                 f"Conflicting packed and per-expert MoE LoRA tensors for {prefix}"
             )
-        ordered_experts = sorted(experts)
-        for proj, art_mod, shared_slot in MOE_PROJECTION_SPECS:
-            for lora in ("lora_A", "lora_B"):
-                try:
-                    items = [
-                        experts[e][art_mod][lora].contiguous() for e in ordered_experts
-                    ]
-                except KeyError as exc:
-                    raise RuntimeError(
-                        f"Incomplete Inkling 2 MoE LoRA block for {prefix}"
-                    ) from exc
-                out = (
-                    items[0].unsqueeze(0)
-                    if (shared_outer and lora == shared_slot)
-                    else torch.stack(items, dim=0)
-                )
-                transformed[f"{prefix}.{proj}.{lora}.weight"] = out.contiguous()
-
-    for key, tensor in tensors.items():
-        if key in used_keys:
-            continue
-        out_key = _canonicalize_unembed_key(key)
-        if out_key in transformed:
-            raise RuntimeError(
-                f"Duplicate Inkling 2 LoRA tensor after vLLM export: {out_key}"
-            )
-        transformed[out_key] = tensor
-
+        _export_per_expert_moe_group(
+            transformed, prefix, experts, shared_outer=shared_outer
+        )
+    _copy_passthrough_tensors(transformed, tensors, used_keys, direction="export")
     return transformed, dict(adapter_config)
 
 
@@ -201,62 +282,17 @@ def inkling2_from_vllm_lora_tensors(
             used_keys.add(key)
 
     transformed: dict[str, torch.Tensor] = {}
-
     for prefix, slots in peft_3d_groups.items():
-        unpacked, num_experts = _unpack_peft_3d_moe_slots(
-            slots, prefix=prefix, adapter_config=adapter_config
+        _import_peft_3d_moe_group(
+            transformed, prefix, slots, adapter_config=adapter_config
         )
-        for proj, art_mod, _ in MOE_PROJECTION_SPECS:
-            for lora in ("lora_A", "lora_B"):
-                ten = unpacked[(proj, lora)]
-                is_broadcast = int(ten.shape[0]) == 1
-                for expert in range(num_experts):
-                    transformed[f"{prefix}.{expert}.{art_mod}.{lora}.weight"] = ten[
-                        0 if is_broadcast else expert
-                    ].contiguous()
-
     for prefix, slots in compact_groups.items():
         if prefix in peft_3d_groups:
             raise RuntimeError(
                 f"Conflicting 3D PEFT and compact internal MoE LoRA tensors for {prefix}"
             )
-        resolved: dict[tuple[str, str], tuple[torch.Tensor, bool]] = {}
-        num_experts = 0
-        for _, art_mod, shared_slot in MOE_PROJECTION_SPECS:
-            for lora in ("lora_A", "lora_B"):
-                is_shared = lora == shared_slot
-                kind = "shared" if is_shared else "stacked"
-                try:
-                    ten = slots[(kind, art_mod, lora)]
-                except KeyError as exc:
-                    raise RuntimeError(
-                        f"Incomplete Inkling 2 compact MoE LoRA block for {prefix}"
-                    ) from exc
-                if is_shared:
-                    ten = (
-                        ten.squeeze(0).contiguous()
-                        if ten.ndim == 3
-                        else ten.contiguous()
-                    )
-                else:
-                    num_experts = max(num_experts, int(ten.shape[0]))
-                resolved[(art_mod, lora)] = (ten, is_shared)
-        for (art_mod, lora), (ten, is_shared) in resolved.items():
-            for expert in range(num_experts):
-                transformed[f"{prefix}.{expert}.{art_mod}.{lora}.weight"] = (
-                    ten if is_shared else ten[expert].contiguous()
-                )
-
-    for key, tensor in tensors.items():
-        if key in used_keys:
-            continue
-        art_key = _canonicalize_unembed_key(key)
-        if art_key in transformed:
-            raise RuntimeError(
-                f"Duplicate Inkling 2 LoRA tensor after vLLM import: {art_key}"
-            )
-        transformed[art_key] = tensor
-
+        _import_compact_moe_group(transformed, prefix, slots)
+    _copy_passthrough_tensors(transformed, tensors, used_keys, direction="import")
     return transformed
 
 

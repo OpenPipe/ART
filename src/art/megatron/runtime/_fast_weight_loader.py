@@ -101,6 +101,29 @@ def expand_hf_companion_prefetch(
         prefetch_task_by_key.setdefault(key, None)
 
 
+def _register_companion_shards(
+    companion_map: Mapping[str, HfCompanionKeys],
+    group_tasks: Sequence[Any],
+    task_shards: Sequence[set[str]],
+    all_phys_shards: set[str],
+    *,
+    shards_for_key: Callable[[str], tuple[str, ...]],
+    iter_hf_names: Callable[[Any], Iterable[str]],
+) -> None:
+    companion_shards_by_key: dict[str, tuple[str, ...]] = {}
+    for key, comp in companion_map.items():
+        cshards = tuple(
+            sfn for ck in (*comp.sliced, *comp.direct) for sfn in shards_for_key(ck)
+        )
+        if not cshards:
+            continue
+        all_phys_shards.update(cshards)
+        companion_shards_by_key[key] = cshards
+    for ti, task in enumerate(group_tasks):
+        for key in iter_hf_names(task.mapping.hf_param):
+            task_shards[ti].update(companion_shards_by_key.get(key, ()))
+
+
 def _iter_paired_buffers(pw: Any) -> Iterable[Any]:
     scale_buf = getattr(pw, "_art_paired_scale_inv", None)
     if scale_buf is not None:
@@ -457,20 +480,14 @@ def _load_task_group_in_waves(
         bridge, tuple(sorted(all_group_keys)), hf_state_dict
     )
     if companion_map:
-        companion_shards_by_key: dict[str, tuple[str, ...]] = {}
-        for k, comp in companion_map.items():
-            cshards: list[str] = []
-            for ck in (*comp.sliced, *comp.direct):
-                for sfn in _shards_for_logical_key(ck):
-                    all_phys_shards.add(sfn)
-                    cshards.append(sfn)
-            if cshards:
-                companion_shards_by_key[k] = tuple(cshards)
-        for ti, task in enumerate(group_tasks):
-            for key in br._iter_hf_param_names(task.mapping.hf_param):
-                cshards_t = companion_shards_by_key.get(key)
-                if cshards_t:
-                    task_shards[ti].update(cshards_t)
+        _register_companion_shards(
+            companion_map,
+            group_tasks,
+            task_shards,
+            all_phys_shards,
+            shards_for_key=_shards_for_logical_key,
+            iter_hf_names=br._iter_hf_param_names,
+        )
     elif fallback_extra:
         for key in fallback_extra:
             all_phys_shards.update(_shards_for_logical_key(key))
