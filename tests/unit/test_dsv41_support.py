@@ -2128,3 +2128,284 @@ def test_megatron_attention_wrapper_setattr_delegates_lora_without_shadowing() -
     assert "wq_a_lora" not in wrap._modules
     assert wrap.inner.wq_a_lora is lora
     assert wrap.wq_a_lora is lora
+
+
+def test_build_dsv41_cp_info_from_layout_index_zigzag_and_padding() -> None:
+    """Verify exact bijection between local zigzag+padded rows and global order."""
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41.attention import build_dsv41_cp_info_from_layout_index
+
+    # 2-slab zigzag across 4 ranks for S_global=18, padded to S_local=6 per rank.
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=(
+            ((0, 3, 0), (15, 18, 3)),  # rank 0: 6 tokens (no pad)
+            ((3, 5, 0), (13, 15, 2)),  # rank 1: 4 tokens + 2 pad
+            ((5, 7, 0), (11, 13, 2)),  # rank 2: 4 tokens + 2 pad
+            ((7, 11, 0),),  # rank 3: 4 tokens + 2 pad
+        ),
+        token_counts_by_rank=(6, 4, 4, 4),
+    )
+    gathered_chunks = []
+    for r in range(4):
+        info = build_dsv41_cp_info_from_layout_index(
+            token_layout_index=layout,
+            cp_rank=r,
+            cp_size=4,
+            cp_group=None,
+            global_seq_len=18,
+            local_seq_len=6,
+        )
+        assert info.local_to_global is not None
+        assert info.local_valid_mask is not None
+        assert int(info.local_valid_mask.sum().item()) == layout.token_counts_by_rank[r]
+        gathered_chunks.append(info.local_to_global)
+    cat = torch.cat(gathered_chunks, dim=0)
+    reordered = cat.index_select(0, info.global_to_gathered)
+    assert torch.equal(reordered, torch.arange(18, dtype=torch.long))
+
+
+def test_compact_visibility_matches_dense_visible_mask_on_prefix_tree() -> None:
+    """Verify O(S) Dsv41CompactVisibility matches dense visible_mask bit-for-bit."""
+    from art.megatron.dsv41.attention import build_dsv41_prefix_tree_state
+
+    # Root prefix (group 0, len 5) -> child A (group 1, len 4) & child B (group 2, len 3)
+    # + independent seq (group 3, len 4).
+    pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 0, 1, 2, 3]], dtype=torch.long
+    )
+    grp = torch.tensor(
+        [[0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]], dtype=torch.long
+    )
+    par = torch.tensor(
+        [[-1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1]], dtype=torch.long
+    )
+    state = build_dsv41_prefix_tree_state(
+        position_ids=pos, group_ids=grp, parent_ids=par, sliding_window=128
+    )
+    assert not state.is_single_causal_chain
+    for r in (1, 2):
+        layout = state.ratio_layouts[r]
+        assert layout.visible_mask is not None
+        assert layout.compact_visibility is not None
+        reconstructed = layout.compact_visibility.slice_mask(
+            0, int(pos.shape[1]), torch.device("cpu")
+        )
+        assert torch.equal(reconstructed, layout.visible_mask)
+
+
+def test_single_causal_chain_262k_fast_path_is_o_s() -> None:
+    """Verify 262,144-token single causal chain avoids O(S^2) mask allocation."""
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41.attention import (
+        build_dsv41_cp_info_from_layout_index,
+        build_dsv41_prefix_tree_state,
+    )
+
+    S = 262_144
+    half = S // 8
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=tuple(
+            ((r * half, (r + 1) * half, 0), (S - (r + 1) * half, S - r * half, half))
+            for r in range(4)
+        ),
+        token_counts_by_rank=(S // 4,) * 4,
+    )
+    cp_info = build_dsv41_cp_info_from_layout_index(
+        token_layout_index=layout,
+        cp_rank=1,
+        cp_size=4,
+        cp_group=None,
+        global_seq_len=S,
+        local_seq_len=S // 4,
+    )
+    state = build_dsv41_prefix_tree_state(
+        position_ids=torch.arange(S, dtype=torch.long),
+        group_ids=torch.zeros(S, dtype=torch.long),
+        parent_ids=torch.full((S,), -1, dtype=torch.long),
+        sliding_window=128,
+        cp_info=cp_info,
+    )
+    assert state.is_single_causal_chain is True
+    assert state.ratio_layouts == {}
+    assert state.position_ids.shape == (1, S // 4)
+    assert state.swa_indices.shape == (1, S // 4, 128)
+    # First row of rank 1 owns global token `half`; its rightmost SWA key is `half`.
+    assert int(state.swa_indices[0, 0, -1].item()) == half
+    # First row of slab 2 owns global token `S - 2 * half`.
+    assert int(state.swa_indices[0, half, -1].item()) == S - 2 * half
+
+
+def test_build_dsv41_cp_info_uneven_rank_lengths() -> None:
+    """Verify uneven per-rank local_seq_len (causal ramp) pads cleanly to gather_seq_len."""
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41.attention import build_dsv41_cp_info_from_layout_index
+
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=(
+            ((0, 5, 0), (15, 18, 5)),  # rank 0: 8 tokens
+            ((5, 10, 0),),  # rank 1: 5 tokens (< max_rank_end=8!)
+            ((10, 15, 0),),  # rank 2: 5 tokens
+        ),
+        token_counts_by_rank=(8, 5, 5),
+    )
+    chunks = []
+    for r, local_len in enumerate((8, 5, 5)):
+        info = build_dsv41_cp_info_from_layout_index(
+            token_layout_index=layout,
+            cp_rank=r,
+            cp_size=3,
+            cp_group=None,
+            global_seq_len=18,
+            local_seq_len=local_len,
+        )
+        assert info.gather_seq_len == 8
+        assert info.local_to_global is not None
+        assert info.local_to_global.shape == (local_len,)
+        padded = torch.full((info.gather_seq_len,), -1, dtype=torch.long)
+        padded[:local_len] = info.local_to_global
+        chunks.append(padded)
+    cat = torch.cat(chunks, dim=0)
+    reordered = cat.index_select(0, info.global_to_gathered)
+    assert torch.equal(reordered, torch.arange(18, dtype=torch.long))
+
+
+def test_self_parent_root_segments_causality_swa_and_engram() -> None:
+    """Regression test: ART marks root segments with `parent_id == group_id` (self-parent).
+
+    Previously both `build_dsv41_prefix_tree_state` and `_build_prefix_tree_prev_indices`
+    only treated `parent_id < 0` as root, causing `step1[0] = seg_end[0] = S - 1`
+    (circular wraparound leaking future tail tokens into pos 0..127 and Engram n-grams!).
+    """
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41.attention import (
+        build_dsv41_cp_info_from_layout_index,
+        build_dsv41_prefix_tree_state,
+    )
+    from art.megatron.dsv41.engram import _build_prefix_tree_prev_indices
+
+    # 1. Single sequence with canonical ART self-parent root (`group_ids=0, parent_ids=0`).
+    S = 26
+    pos = torch.arange(S, dtype=torch.long).unsqueeze(0)
+    grp = torch.zeros(1, S, dtype=torch.long)
+    par = torch.zeros(1, S, dtype=torch.long)
+    st_cp1 = build_dsv41_prefix_tree_state(
+        position_ids=pos, group_ids=grp, parent_ids=par, sliding_window=128
+    )
+    assert st_cp1.swa_indices[0, 0, -6:].tolist() == [-1, -1, -1, -1, -1, 0]
+    assert st_cp1.swa_indices[0, 3, -6:].tolist() == [-1, -1, 0, 1, 2, 3]
+    for r in (1, 2):
+        vis = st_cp1.ratio_layouts[r].visible_mask
+        assert vis is not None
+        # pos 0 cannot see any future compressed keys.
+        if r == 2:
+            assert not bool(vis[0, 0].any().item())
+        else:
+            assert vis[0, 0, 0].item() is True
+            assert not bool(vis[0, 0, 1:].any().item())
+
+    # Under CP > 1, self-parent single sequence hits the O(S) fast path cleanly.
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=(
+            ((0, 7, 0),),
+            ((7, 14, 0),),
+            ((14, 20, 0),),
+            ((20, 26, 0),),
+        ),
+        token_counts_by_rank=(7, 7, 6, 6),
+    )
+    cp_info = build_dsv41_cp_info_from_layout_index(
+        token_layout_index=layout,
+        cp_rank=0,
+        cp_size=4,
+        cp_group=None,
+        global_seq_len=S,
+        local_seq_len=7,
+    )
+    st_cp4 = build_dsv41_prefix_tree_state(
+        position_ids=pos,
+        group_ids=grp,
+        parent_ids=par,
+        sliding_window=128,
+        cp_info=cp_info,
+    )
+    assert st_cp4.is_single_causal_chain is True
+    assert st_cp4.swa_indices[0, 0, -4:].tolist() == [-1, -1, -1, 0]
+
+    # Engram prev indices must NOT wrap pos 0..2 back to S-1..S-3.
+    prev = _build_prefix_tree_prev_indices(
+        S, 4, np.zeros(S, dtype=np.int64), np.zeros(S, dtype=np.int64)
+    )
+    assert prev[0].tolist() == [0, -1, -1, -1]
+    assert prev[1].tolist() == [1, 0, -1, -1]
+    assert prev[2].tolist() == [2, 1, 0, -1]
+    assert prev[3].tolist() == [3, 2, 1, 0]
+
+    # 2. Packed multi-segment prefix tree with self-parent roots AND `-1` padding tail:
+    #    seg 0 (root: p=0): phys 0..3 (pos 0..3)
+    #    seg 1 (child of 0): phys 4..6 (pos 4..6)
+    #    seg 2 (child of 0): phys 7..9 (pos 4..6)
+    #    seg 3 (independent root: p=3): phys 10..12 (pos 0..2)
+    #    padding (g=-1, p=-1): phys 13..14
+    pos_p = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 4, 5, 6, 0, 1, 2, 0, 0]], dtype=torch.long
+    )
+    grp_p = torch.tensor(
+        [[0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, -1, -1]], dtype=torch.long
+    )
+    par_p = torch.tensor(
+        [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, -1, -1]], dtype=torch.long
+    )
+    st_p = build_dsv41_prefix_tree_state(
+        position_ids=pos_p, group_ids=grp_p, parent_ids=par_p, sliding_window=8
+    )
+    assert not st_p.is_single_causal_chain
+    # Root seg 0 pos 0 sees ONLY [0]; child seg 2 start (phys 7) sees [0,1,2,3,7].
+    assert st_p.swa_indices[0, 0].tolist() == [-1, -1, -1, -1, -1, -1, -1, 0]
+    assert st_p.swa_indices[0, 7].tolist() == [-1, -1, -1, 0, 1, 2, 3, 7]
+    # Independent root seg 3 start (phys 10) sees ONLY [10], NOT 12 and NOT seg 0..2!
+    assert st_p.swa_indices[0, 10].tolist() == [-1, -1, -1, -1, -1, -1, -1, 10]
+    assert st_p.swa_indices[0, 12].tolist() == [-1, -1, -1, -1, -1, 10, 11, 12]
+    # Padding rows have all -1 SWA indices and are excluded from ratio layouts.
+    assert st_p.swa_indices[0, 13].tolist() == [-1] * 8
+    assert st_p.ratio_layouts[1].pair_indices.shape[1] == 13
+
+    prev_p = _build_prefix_tree_prev_indices(15, 4, grp_p[0].numpy(), par_p[0].numpy())
+    assert prev_p[0].tolist() == [0, -1, -1, -1]
+    assert prev_p[7].tolist() == [7, 3, 2, 1]
+    assert prev_p[10].tolist() == [10, -1, -1, -1]
+    assert prev_p[12].tolist() == [12, 11, 10, -1]
+
+
+def test_dsv41_preprocess_temporarily_clears_rotary_cp_group() -> None:
+    """Verify `_dsv41_preprocess` clears & restores `rotary_pos_emb.cp_group` even on error."""
+    import types
+
+    from art.megatron.dsv41.megatron_integration import install_dsv41_decoder_runtime
+
+    seen_cp_groups: list[Any] = []
+    rotary = types.SimpleNamespace(cp_group="fake_cp_group")
+    decoder = types.SimpleNamespace(layers=[types.SimpleNamespace()], config=None)
+    decoder.forward = lambda *a, **kw: None
+
+    def orig_preprocess(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
+        seen_cp_groups.append(rotary.cp_group)
+        if kwargs.get("raise_err"):
+            raise ValueError("boom")
+        return (torch.zeros(3, 1, 4),)
+
+    gpt = types.SimpleNamespace(
+        decoder=decoder,
+        rotary_pos_emb=rotary,
+        _preprocess=orig_preprocess,
+    )
+    install_dsv41_decoder_runtime([gpt])
+
+    out = gpt._preprocess(torch.tensor([[1, 2, 3]]), torch.tensor([[0, 1, 2]]))
+    assert seen_cp_groups == [None]
+    assert rotary.cp_group == "fake_cp_group"
+    assert out[0].requires_grad is True
+
+    with pytest.raises(ValueError, match="boom"):
+        gpt._preprocess(torch.tensor([[1, 2, 3]]), raise_err=True)
+    assert seen_cp_groups == [None, None]
+    assert rotary.cp_group == "fake_cp_group"

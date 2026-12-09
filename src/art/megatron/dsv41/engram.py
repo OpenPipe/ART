@@ -78,7 +78,7 @@ def build_compressed_token_map(tokenizer: Any) -> tuple[np.ndarray, int]:
     HuggingFace fast tokenizer (`tokenizer.backend_tokenizer`) or a raw
     `tokenizers.Tokenizer` instance.
     """
-    from tokenizers import Regex, normalizers
+    from tokenizers import Regex, Tokenizer, normalizers
 
     normalizer = normalizers.Sequence(
         [
@@ -93,6 +93,8 @@ def build_compressed_token_map(tokenizer: Any) -> tuple[np.ndarray, int]:
         ]
     )
 
+    if isinstance(tokenizer, (str, Path)):
+        tokenizer = Tokenizer.from_file(str(tokenizer))
     backend = getattr(tokenizer, "backend_tokenizer", tokenizer)
     vocab_size = (
         int(backend.get_vocab_size(with_added_tokens=True))
@@ -227,6 +229,9 @@ def _build_prefix_tree_prev_indices(
         return prev
 
     # Identify each segment's start and end physical indices.
+    # ART's prefix-tree convention marks root segments with EITHER `parent_id < 0`
+    # OR self-parent `parent_id == group_id` (e.g. `group_id=0, parent_id=0`),
+    # and uses negative `group_id` (`-1`) for padding tokens.
     g = np.asarray(group_ids, dtype=np.int64).reshape(-1)
     p = (
         np.asarray(parent_ids, dtype=np.int64).reshape(-1)
@@ -237,20 +242,27 @@ def _build_prefix_tree_prev_indices(
     seg_parent: dict[int, int] = {}
     for idx in range(seq_len):
         gid = int(g[idx])
+        if gid < 0:
+            continue
         seg_end[gid] = idx
         if gid not in seg_parent:
-            seg_parent[gid] = int(p[idx])
+            raw_p = int(p[idx])
+            seg_parent[gid] = -1 if (raw_p < 0 or raw_p == gid) else raw_p
 
-    # Build 1-step predecessor table, then iterate for shift = 1..max_ngram_size-1.
+    # Build 1-step predecessor table (strictly causal: prev < idx), then iterate.
     step1 = np.full(seq_len, -1, dtype=np.int64)
     for idx in range(seq_len):
+        gid = int(g[idx])
+        if gid < 0:
+            continue
         if idx > 0 and g[idx] == g[idx - 1]:
             step1[idx] = idx - 1
         else:
-            parent_gid = seg_parent[int(g[idx])]
-            step1[idx] = (
-                seg_end[parent_gid] if parent_gid >= 0 and parent_gid in seg_end else -1
-            )
+            parent_gid = seg_parent[gid]
+            if parent_gid >= 0 and parent_gid != gid and parent_gid in seg_end:
+                cand_prev = seg_end[parent_gid]
+                if cand_prev < idx:
+                    step1[idx] = cand_prev
 
     prev[:, 0] = np.arange(seq_len, dtype=np.int64)
     for shift in range(1, max_ngram_size):

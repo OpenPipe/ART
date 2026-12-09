@@ -686,6 +686,15 @@ def ensure_dsv41_bridge_registered() -> None:
             dsv41 = getattr(
                 hf_cfg, "dsv41_config", None
             ) or Dsv41Config.from_config_dict(hf_cfg.to_dict())
+            raw_dtype = getattr(hf_cfg, "torch_dtype", None) or getattr(
+                hf_cfg, "dtype", None
+            )
+            if isinstance(raw_dtype, str):
+                dtype = getattr(torch, raw_dtype, torch.bfloat16)
+            elif isinstance(raw_dtype, torch.dtype):
+                dtype = raw_dtype
+            else:
+                dtype = torch.bfloat16
             provider = GPTModelProvider(
                 num_layers=dsv41.num_hidden_layers,
                 hidden_size=dsv41.hidden_size,
@@ -697,6 +706,9 @@ def ensure_dsv41_bridge_registered() -> None:
                 seq_length=dsv41.max_position_embeddings,
                 layernorm_epsilon=dsv41.rms_norm_eps,
                 normalization="RMSNorm",
+                params_dtype=dtype,
+                bf16=(dtype == torch.bfloat16),
+                fp16=(dtype == torch.float16),
                 position_embedding_type="rope",
                 rotary_base=dsv41.rope_theta,
                 add_bias_linear=False,

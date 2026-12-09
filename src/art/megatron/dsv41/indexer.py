@@ -469,6 +469,7 @@ class Dsv41Indexer(nn.Module):
         *,
         compress_lens: Tensor | None,
         visible_mask: Tensor | None,
+        compact_visibility: Any | None = None,
         logical_comp_pos: Tensor | None = None,
         candidates_in: Tensor | None = None,
         key_offset: int = 0,
@@ -504,6 +505,8 @@ class Dsv41Indexer(nn.Module):
         k_sel = min(self.index_topk, S_c)
         sentinel = S_c + 1
 
+        has_custom_vis = (visible_mask is not None) or (compact_visibility is not None)
+
         # Fast path for downstream candidate-guided layers (24, 28, 32, 36) when
         # `candidates_in` is compact int32 block indices [B, S, k_blocks]:
         # scores ONLY the <= 2048 * 8 = 16,384 candidate keys per query!
@@ -511,7 +514,7 @@ class Dsv41Indexer(nn.Module):
             self.uses_candidates
             and candidates_in is not None
             and candidates_in.dtype != torch.bool
-            and visible_mask is None
+            and not has_custom_vis
         ):
             assert compress_lens is not None
             out_idx = torch.full(
@@ -567,7 +570,7 @@ class Dsv41Indexer(nn.Module):
         out_idx = torch.full(
             (B, S, self.index_topk), -1, dtype=torch.int32, device=x.device
         )
-        use_compact_cand = self.produces_candidates and visible_mask is None
+        use_compact_cand = self.produces_candidates and not has_custom_vis
         candidates_out: Tensor | None = None
         if self.produces_candidates:
             if use_compact_cand:
@@ -585,7 +588,7 @@ class Dsv41Indexer(nn.Module):
 
         k_pos = (
             torch.arange(S_c, device=x.device).view(1, 1, S_c)
-            if visible_mask is None
+            if not has_custom_vis
             else None
         )
         for s0 in range(0, S, _INDEXER_Q_CHUNK):
@@ -599,7 +602,11 @@ class Dsv41Indexer(nn.Module):
                 logits_ck = torch.einsum("bshd,btd->bsht", q_c, kf[:, k0:k1])
                 score_c[:, :, k0:k1] = (F.relu(logits_ck) * w_c).sum(dim=2)
 
-            if visible_mask is not None:
+            vm_c: Tensor | None = None
+            if compact_visibility is not None:
+                vm_c = compact_visibility.slice_mask(s0, s1, x.device)
+                score_c = score_c.masked_fill(~vm_c, float("-inf"))
+            elif visible_mask is not None:
                 vm_c = visible_mask[:, s0:s1, :]
                 score_c = score_c.masked_fill(~vm_c, float("-inf"))
             else:
@@ -624,9 +631,7 @@ class Dsv41Indexer(nn.Module):
                         None if compress_lens is None else compress_lens[:, s0:s1],
                         self.candidate_topk_blocks,
                         self.candidate_block_size,
-                        visible_mask=(
-                            None if visible_mask is None else visible_mask[:, s0:s1, :]
-                        ),
+                        visible_mask=vm_c,
                         logical_comp_pos=logical_comp_pos,
                     )
 
