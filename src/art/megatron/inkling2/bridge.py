@@ -6,8 +6,8 @@ Supports:
   - `thinkingmachines/Inkling-2-Small-MXFP8` (`model_type="inkling2"`, 48 layers, MXFP8 all layers)
 
 Key features:
-  - Streaming safetensors load via `art_extra_hf_prefetch_keys` prefetching `_scale`, `_amax`,
-    and `_outer_scale_denominator` companions in the same shard wave.
+  - Streaming safetensors load via `art_hf_companion_keys` prefetching expert-sliced
+    `_scale` & `_amax` tensors alongside scalar `_outer_scale_denominator` in the same wave.
   - De-interleaves checkpoint `w13_weight` (`[g0, u0, g1, u1, ...]`) and `w13_weight_scale`
     into `[gate (0..I-1); up (I..2*I-1)]` at load time.
   - Native frozen quantized experts (`ART_INKLING2_QUANT_EXPERTS=1`, default) storing NVFP4
@@ -17,7 +17,8 @@ Key features:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,29 +40,29 @@ import torch
 import torch.nn.functional as F
 
 from art.megatron.inkling2.layer import install_inkling2_model_patches
-from art.megatron.inkling2.quant_experts import (
+from art.megatron.inkling2.quant_dequant import (
     deinterleave_w13,
     dequant_mxfp8_reference,
     dequant_nvfp4_reference,
 )
 from art.megatron.inkling2.spec import (
+    Inkling2QuantFormat,
     Inkling2TextSpec,
     get_inkling2_decoder_block_spec,
     inkling2_quant_experts_enabled,
     parse_inkling2_hf_quant_config,
     parse_inkling2_text_spec,
 )
+from art.megatron.runtime.bridge_runtime import scatter_raw_tensor_to_tp
 
 _LLM = "model.llm"
 _EXPERT_SUFFIXES = (".mlp.experts.w13_weight", ".mlp.experts.w2_weight")
-_NVFP4_COMPANIONS = ("_scale", "_amax", "_outer_scale_denominator")
-_MXFP8_COMPANIONS = ("_scale",)
 
 
 def _detect_expert_format(
     hf_key: str,
     available_keys: set[str] | frozenset[str],
-) -> str | None:
+) -> Inkling2QuantFormat | None:
     if f"{hf_key}_amax" in available_keys:
         return "nvfp4"
     if f"{hf_key}_scale" in available_keys:
@@ -69,47 +70,15 @@ def _detect_expert_format(
     return None
 
 
-def _companion_keys_for_expert(hf_key: str, fmt: str | None) -> tuple[str, ...]:
-    if fmt == "nvfp4":
-        return tuple(f"{hf_key}{s}" for s in _NVFP4_COMPANIONS)
-    if fmt == "mxfp8":
-        return tuple(f"{hf_key}{s}" for s in _MXFP8_COMPANIONS)
-    return ()
+@dataclass(frozen=True)
+class _QuantExpertPayload:
+    """Typed HF expert tensor bundle passed from `maybe_modify_loaded_hf_weight`."""
 
-
-def _scatter_raw_to_tp(
-    mapping: Any,
-    splits: list[torch.Tensor] | None,
-    target_param: torch.Tensor,
-) -> torch.Tensor:
-    if mapping.tp_size == 1:
-        assert splits is not None
-        return splits[0].to(
-            device=target_param.device,
-            dtype=target_param.dtype,
-            non_blocking=True,
-        )
-    if target_param.dtype is torch.float8_e4m3fn:
-        u8_splits = (
-            [s.contiguous().view(torch.uint8) for s in splits]
-            if splits is not None
-            else None
-        )
-        recv_u8 = mapping.scatter_to_tp_ranks(
-            u8_splits,
-            target_param.shape,
-            torch.uint8,
-            target_param.device,
-            output_tensor=target_param.data.view(torch.uint8),
-        )
-        return recv_u8.view(torch.float8_e4m3fn)
-    return mapping.scatter_to_tp_ranks(
-        splits,
-        target_param.shape,
-        target_param.dtype,
-        target_param.device,
-        output_tensor=target_param.data,
-    )
+    fmt: Inkling2QuantFormat
+    weight: Any
+    scale: Any | None = None
+    amax: Any | None = None
+    outer_denom: torch.Tensor | None = None
 
 
 class _LazyBf16DequantExperts:
@@ -117,10 +86,10 @@ class _LazyBf16DequantExperts:
 
     def __init__(
         self,
-        fmt: str,
-        weight: torch.Tensor,
-        scale: torch.Tensor,
-        amax: torch.Tensor | None = None,
+        fmt: Inkling2QuantFormat,
+        weight: Any,
+        scale: Any,
+        amax: Any | None = None,
         outer_denom: torch.Tensor | None = None,
     ) -> None:
         self.fmt = fmt
@@ -166,12 +135,82 @@ class _InterleavedBf16GateUpMapping(FusedGatedExpertMapping):
         )
 
 
-class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
-    """Load native NVFP4/MXFP8/BF16 `w13_weight` + scales into `FrozenQuantColumnParallelGroupedLinear`.
+def _split_gate_up_tp(tensor_2d: torch.Tensor, tp_size: int) -> list[torch.Tensor]:
+    deint = deinterleave_w13(tensor_2d, dim=0)
+    if tp_size == 1:
+        return [deint.contiguous()]
+    half = int(deint.shape[0]) // 2
+    gate_chunks = torch.chunk(deint[:half], tp_size, dim=0)
+    up_chunks = torch.chunk(deint[half:], tp_size, dim=0)
+    return [
+        torch.cat((g, u), dim=0).contiguous()
+        for g, u in zip(gate_chunks, up_chunks, strict=True)
+    ]
 
-    De-interleaves `[g0, u0, g1, u1, ...]` rows into `[gate (0..I-1); up (I..2*I-1)]` on BOTH
-    weight and scale tensors at load time.
-    """
+
+def _split_row_tp(tensor_2d: torch.Tensor, tp_size: int) -> list[torch.Tensor]:
+    if tp_size == 1:
+        return [tensor_2d.contiguous()]
+    return [c.contiguous() for c in torch.chunk(tensor_2d, tp_size, dim=1)]
+
+
+def _load_frozen_quant_expert(
+    mapping: Any,
+    hf_weights: Any,
+    megatron_module: torch.nn.Module,
+    *,
+    split_fn: Callable[[torch.Tensor, int], list[torch.Tensor]],
+) -> torch.Tensor:
+    normalized = mapping._normalize_expert_param_name(mapping.megatron_param)
+    linear_mod, _ = get_module_and_param_from_name(megatron_module, normalized)
+    global_expert = int(extract_expert_number_from_param(mapping.megatron_param))
+    local_expert = global_expert % int(linear_mod.num_gemms)
+    target_param = linear_mod._buffers[f"weight{local_expert}"]
+
+    payload = (
+        hf_weights
+        if isinstance(hf_weights, _QuantExpertPayload)
+        else _QuantExpertPayload(fmt="bf16", weight=hf_weights)
+    )
+
+    w_splits: list[torch.Tensor] | None = None
+    s_splits: list[torch.Tensor] | None = None
+    if mapping.tp_rank == 0:
+        w_splits = split_fn(payload.weight[global_expert], mapping.tp_size)
+        if payload.scale is not None:
+            s_splits = split_fn(payload.scale[global_expert], mapping.tp_size)
+
+    if payload.fmt in ("nvfp4", "mxfp8") and linear_mod._scale is not None:
+        scale_target = linear_mod._scale[local_expert]
+        scale_conv = scatter_raw_tensor_to_tp(mapping, s_splits, scale_target)
+        if scale_conv.data_ptr() != scale_target.data_ptr():
+            scale_target.copy_(scale_conv, non_blocking=True)
+    if (
+        payload.fmt == "nvfp4"
+        and linear_mod._amax is not None
+        and payload.amax is not None
+    ):
+        amax_val = payload.amax[global_expert].to(
+            device=linear_mod._amax.device, dtype=torch.float32, non_blocking=True
+        )
+        linear_mod._amax[local_expert].copy_(amax_val, non_blocking=True)
+    if (
+        payload.fmt == "nvfp4"
+        and linear_mod._outer_denom is not None
+        and payload.outer_denom is not None
+    ):
+        denom_val = payload.outer_denom.reshape(1).to(
+            device=linear_mod._outer_denom.device,
+            dtype=torch.float32,
+            non_blocking=True,
+        )
+        linear_mod._outer_denom.copy_(denom_val, non_blocking=True)
+
+    return scatter_raw_tensor_to_tp(mapping, w_splits, target_param)
+
+
+class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
+    """Load native NVFP4/MXFP8/BF16 `w13_weight` + scales into `FrozenQuantColumnParallelGroupedLinear`."""
 
     is_grouped_export = True
 
@@ -187,84 +226,14 @@ class _Inkling2FrozenQuantGateUpMapping(ColumnParallelMapping):
         del global_param_name
         return ()
 
-    def _resolve_target(
-        self, megatron_module: torch.nn.Module
-    ) -> tuple[Any, torch.Tensor, int, int]:
-        normalized = self._normalize_expert_param_name(self.megatron_param)
-        linear_mod, _ = get_module_and_param_from_name(megatron_module, normalized)
-        global_expert = int(extract_expert_number_from_param(self.megatron_param))
-        local_expert = global_expert % int(linear_mod.num_gemms)
-        target_param = linear_mod._buffers[f"weight{local_expert}"]
-        return linear_mod, target_param, global_expert, local_expert
-
     def hf_to_megatron(
         self,
         hf_weights: Any,
         megatron_module: torch.nn.Module,
     ) -> torch.Tensor:
-        linear_mod, target_param, global_expert, local_expert = self._resolve_target(
-            megatron_module
+        return _load_frozen_quant_expert(
+            self, hf_weights, megatron_module, split_fn=_split_gate_up_tp
         )
-        payload = hf_weights
-        if isinstance(payload, tuple):
-            fmt = str(payload[0])
-            weight_3d = payload[1]
-            scale_3d = payload[2] if len(payload) > 2 else None
-            amax_1d = payload[3] if len(payload) > 3 else None
-            denom = payload[4] if len(payload) > 4 else None
-        else:
-            fmt = "bf16"
-            weight_3d = payload
-            scale_3d = None
-            amax_1d = None
-            denom = None
-
-        w_splits: list[torch.Tensor] | None = None
-        s_splits: list[torch.Tensor] | None = None
-        if self.tp_rank == 0:
-            w_e = deinterleave_w13(weight_3d[global_expert], dim=0)
-            if self.tp_size == 1:
-                w_splits = [w_e.contiguous()]
-            else:
-                half = int(w_e.shape[0]) // 2
-                gw = torch.chunk(w_e[:half], self.tp_size, dim=0)
-                uw = torch.chunk(w_e[half:], self.tp_size, dim=0)
-                w_splits = [
-                    torch.cat((g, u), dim=0).contiguous()
-                    for g, u in zip(gw, uw, strict=True)
-                ]
-            if scale_3d is not None:
-                s_e = deinterleave_w13(scale_3d[global_expert], dim=0)
-                if self.tp_size == 1:
-                    s_splits = [s_e.contiguous()]
-                else:
-                    half = int(s_e.shape[0]) // 2
-                    gs = torch.chunk(s_e[:half], self.tp_size, dim=0)
-                    us = torch.chunk(s_e[half:], self.tp_size, dim=0)
-                    s_splits = [
-                        torch.cat((g, u), dim=0).contiguous()
-                        for g, u in zip(gs, us, strict=True)
-                    ]
-
-        if fmt in ("nvfp4", "mxfp8") and linear_mod._scale is not None:
-            scale_target = linear_mod._scale[local_expert]
-            scale_conv = _scatter_raw_to_tp(self, s_splits, scale_target)
-            if scale_conv.data_ptr() != scale_target.data_ptr():
-                scale_target.copy_(scale_conv, non_blocking=True)
-        if fmt == "nvfp4" and linear_mod._amax is not None and amax_1d is not None:
-            amax_val = amax_1d[global_expert].to(
-                device=linear_mod._amax.device, dtype=torch.float32, non_blocking=True
-            )
-            linear_mod._amax[local_expert].copy_(amax_val, non_blocking=True)
-        if fmt == "nvfp4" and linear_mod._outer_denom is not None and denom is not None:
-            denom_val = denom.reshape(1).to(
-                device=linear_mod._outer_denom.device,
-                dtype=torch.float32,
-                non_blocking=True,
-            )
-            linear_mod._outer_denom.copy_(denom_val, non_blocking=True)
-
-        return _scatter_raw_to_tp(self, w_splits, target_param)
 
 
 class _Inkling2FrozenQuantDownMapping(RowParallelMapping):
@@ -289,64 +258,9 @@ class _Inkling2FrozenQuantDownMapping(RowParallelMapping):
         hf_weights: Any,
         megatron_module: torch.nn.Module,
     ) -> torch.Tensor:
-        normalized = self._normalize_expert_param_name(self.megatron_param)
-        linear_mod, _ = get_module_and_param_from_name(megatron_module, normalized)
-        global_expert = int(extract_expert_number_from_param(self.megatron_param))
-        local_expert = global_expert % int(linear_mod.num_gemms)
-        target_param = linear_mod._buffers[f"weight{local_expert}"]
-
-        payload = hf_weights
-        if isinstance(payload, tuple):
-            fmt = str(payload[0])
-            weight_3d = payload[1]
-            scale_3d = payload[2] if len(payload) > 2 else None
-            amax_1d = payload[3] if len(payload) > 3 else None
-            denom = payload[4] if len(payload) > 4 else None
-        else:
-            fmt = "bf16"
-            weight_3d = payload
-            scale_3d = None
-            amax_1d = None
-            denom = None
-
-        w_splits: list[torch.Tensor] | None = None
-        s_splits: list[torch.Tensor] | None = None
-        if self.tp_rank == 0:
-            w_e = weight_3d[global_expert]
-            if self.tp_size == 1:
-                w_splits = [w_e.contiguous()]
-            else:
-                w_splits = [
-                    c.contiguous() for c in torch.chunk(w_e, self.tp_size, dim=1)
-                ]
-            if scale_3d is not None:
-                s_e = scale_3d[global_expert]
-                if self.tp_size == 1:
-                    s_splits = [s_e.contiguous()]
-                else:
-                    s_splits = [
-                        c.contiguous() for c in torch.chunk(s_e, self.tp_size, dim=1)
-                    ]
-
-        if fmt in ("nvfp4", "mxfp8") and linear_mod._scale is not None:
-            scale_target = linear_mod._scale[local_expert]
-            scale_conv = _scatter_raw_to_tp(self, s_splits, scale_target)
-            if scale_conv.data_ptr() != scale_target.data_ptr():
-                scale_target.copy_(scale_conv, non_blocking=True)
-        if fmt == "nvfp4" and linear_mod._amax is not None and amax_1d is not None:
-            amax_val = amax_1d[global_expert].to(
-                device=linear_mod._amax.device, dtype=torch.float32, non_blocking=True
-            )
-            linear_mod._amax[local_expert].copy_(amax_val, non_blocking=True)
-        if fmt == "nvfp4" and linear_mod._outer_denom is not None and denom is not None:
-            denom_val = denom.reshape(1).to(
-                device=linear_mod._outer_denom.device,
-                dtype=torch.float32,
-                non_blocking=True,
-            )
-            linear_mod._outer_denom.copy_(denom_val, non_blocking=True)
-
-        return _scatter_raw_to_tp(self, w_splits, target_param)
+        return _load_frozen_quant_expert(
+            self, hf_weights, megatron_module, split_fn=_split_row_tp
+        )
 
 
 class _Inkling2MessageQueriesMapping(ReplicatedMapping):
@@ -404,54 +318,39 @@ def _register_inkling2_module_types() -> None:
 
 def _extract_hf_quant_formats(
     hf_pretrained: Any, spec: Inkling2TextSpec
-) -> tuple[str, ...]:
+) -> tuple[Inkling2QuantFormat, ...]:
     """Read `hf_quant_config.json` from the checkpoint directory if available."""
-    default_formats = tuple("bf16" for _ in range(spec.num_hidden_layers))
-    candidates: list[Path] = []
-    for attr in ("model_name_or_path", "pretrained_model_name_or_path", "local_dir"):
-        val = getattr(hf_pretrained, attr, None)
-        if isinstance(val, (str, Path)):
-            p = Path(val)
-            if p.is_dir():
-                candidates.append(p)
-    config = getattr(hf_pretrained, "config", None)
-    name_or_path = getattr(config, "_name_or_path", None)
-    if isinstance(name_or_path, str) and name_or_path:
-        p = Path(name_or_path)
-        if p.is_dir():
-            candidates.append(p)
-    state_source = getattr(getattr(hf_pretrained, "state", None), "source", None)
-    base_path = getattr(state_source, "base_path", None) or getattr(
-        state_source, "model_path", None
+    state = getattr(hf_pretrained, "state", None)
+    state_source = getattr(state, "source", None)
+    raw_paths = (
+        getattr(hf_pretrained, "model_name_or_path", None),
+        getattr(hf_pretrained, "pretrained_model_name_or_path", None),
+        getattr(hf_pretrained, "local_dir", None),
+        getattr(getattr(hf_pretrained, "config", None), "_name_or_path", None),
+        getattr(state_source, "base_path", None),
+        getattr(state_source, "model_path", None),
     )
-    if isinstance(base_path, (str, Path)):
-        p = Path(base_path)
-        if p.is_dir():
-            candidates.append(p)
-
-    for directory in candidates:
-        qpath = directory / "hf_quant_config.json"
+    for raw in raw_paths:
+        if not isinstance(raw, (str, Path)) or not raw:
+            continue
+        qpath = Path(raw) / "hf_quant_config.json"
         if qpath.is_file():
             return parse_inkling2_hf_quant_config(
                 qpath, num_hidden_layers=spec.num_hidden_layers
             )
 
-    # Fallback: infer per-layer formats directly from safetensors key names if loaded
-    state = getattr(hf_pretrained, "state", None)
     if state is not None and hasattr(state, "keys"):
-        try:
-            keys = set(state.keys())
-        except Exception:
-            keys = set()
+        keys = set(state.keys())
         if keys:
-            inferred: list[str] = []
-            for idx in range(spec.num_hidden_layers):
-                w13 = f"{_LLM}.layers.{idx}.mlp.experts.w13_weight"
-                fmt = _detect_expert_format(w13, keys)
-                inferred.append(fmt or "bf16")
-            return tuple(inferred)
+            return tuple(
+                _detect_expert_format(
+                    f"{_LLM}.layers.{idx}.mlp.experts.w13_weight", keys
+                )
+                or "bf16"
+                for idx in range(spec.num_hidden_layers)
+            )
 
-    return default_formats
+    return tuple("bf16" for _ in range(spec.num_hidden_layers))
 
 
 def _inkling2_mapping_registry(
@@ -489,7 +388,6 @@ def _inkling2_mapping_registry(
         m_layer = f"decoder.layers.{idx}"
         m_attn = f"{m_layer}.self_attention"
 
-        # Attention projections & clip scales
         for m_name, hf_name in (
             ("wq_du.weight", "wq_du.weight"),
             ("wk_dv.weight", "wk_dv.weight"),
@@ -584,13 +482,7 @@ def _inkling2_mapping_registry(
                 )
             )
 
-        # Looped core controllers (Inkling-2-Mini layers 6..17)
-        if (
-            spec.is_looped
-            and spec.loop_core_start is not None
-            and spec.loop_core_end is not None
-            and spec.loop_core_start <= idx < spec.loop_core_end
-        ):
+        if spec.loop is not None and spec.loop.core_start <= idx < spec.loop.core_end:
             for ctrl in ("attn", "k", "v", "mlp"):
                 for wname in ("down_weight", "forget_weight", "gain_weight"):
                     mappings.append(
@@ -600,7 +492,6 @@ def _inkling2_mapping_registry(
                         )
                     )
 
-        # Routed experts (native frozen quant vs BF16 mode)
         if quant_experts:
             mappings.extend(
                 [
@@ -638,10 +529,10 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         spec = parse_inkling2_text_spec(hf_pretrained.config)
         quant_experts = inkling2_quant_experts_enabled()
         layer_formats = _extract_hf_quant_formats(hf_pretrained, spec)
+        spec = replace(spec, expert_quant_by_layer=layer_formats)
 
         self._inkling2_spec = spec
         self._inkling2_quant_experts = quant_experts
-        self._inkling2_layer_quant_formats = layer_formats
 
         dtype = torch.bfloat16
         vocab_size = int(spec.vocab_size)
@@ -705,29 +596,8 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         provider.transformer_layer_spec = get_inkling2_decoder_block_spec
         provider.experimental_attention_variant = None
         provider.inkling2_spec = spec
-        provider.inkling2_local_layers = spec.local_layer_ids
-        provider.inkling2_sliding_window = spec.sliding_window_size
-        provider.inkling2_rel_dim = spec.d_rel
-        provider.inkling2_rel_extent = spec.rel_extent
-        provider.inkling2_qk_clip_threshold = spec.qk_l2_clip_threshold
-        provider.inkling2_rel_clip_threshold = spec.rel_l2_clip_threshold
-        provider.inkling2_value_norm = spec.use_value_norm_no_gamma
-        provider.inkling2_log_scaling_n_floor = spec.log_scaling_n_floor
-        provider.inkling2_log_scaling_alpha = spec.log_scaling_alpha
-        provider.inkling2_sconv_kernel_size = spec.sconv_kernel_size
-        provider.inkling2_attn_res_block_size = spec.n_layers_per_attn_res_block
-        provider.inkling2_attn_res_normalize_values = spec.attn_res_normalize_values
-        provider.inkling2_mlp_gate_softcap = spec.mlp_gate_softcap
-        provider.inkling2_mlp_up_softcap = spec.mlp_up_softcap
-        provider.inkling2_final_logit_softcap = spec.final_logit_softcapping
-        provider.inkling2_unpadded_vocab_size = spec.unpadded_vocab_size
-        provider.inkling2_loop_core_start = spec.loop_core_start
-        provider.inkling2_loop_core_end = spec.loop_core_end
-        provider.inkling2_loop_num_passes = spec.loop_num_passes
-        provider.inkling2_loop_gate_rank = spec.loop_gate_rank
-        provider.inkling2_num_layer_visits = spec.num_layer_visits
         provider.inkling2_quant_experts = quant_experts
-        provider.inkling2_expert_quant_by_layer = layer_formats
+        provider.art_num_route_layers = spec.num_layer_visits
         return provider
 
     def mapping_registry(self) -> MegatronMappingRegistry:
@@ -773,20 +643,6 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
                 companions[key] = ((f"{key}_scale",), ())
         return companions
 
-    def art_extra_hf_prefetch_keys(
-        self,
-        keys: Iterable[str],
-        hf_state_dict: Mapping[str, torch.Tensor],
-    ) -> list[str]:
-        all_keys = self._all_hf_keys(hf_state_dict)
-        extra: list[str] = []
-        for key in keys:
-            if not key.endswith(_EXPERT_SUFFIXES):
-                continue
-            fmt = _detect_expert_format(key, all_keys)
-            extra.extend(_companion_keys_for_expert(key, fmt))
-        return extra
-
     def maybe_modify_loaded_hf_weight(
         self,
         hf_param: str | dict[str, str],
@@ -805,18 +661,28 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         fmt = _detect_expert_format(hf_param, all_keys)
         weight = hf_state_dict[hf_param]
         if fmt is None:
-            return ("bf16", weight) if quant_experts else weight
+            return (
+                _QuantExpertPayload(fmt="bf16", weight=weight)
+                if quant_experts
+                else weight
+            )
 
         scale = hf_state_dict[f"{hf_param}_scale"]
         if fmt == "nvfp4":
             amax = hf_state_dict[f"{hf_param}_amax"]
             denom = hf_state_dict[f"{hf_param}_outer_scale_denominator"]
             if quant_experts:
-                return ("nvfp4", weight, scale, amax, denom)
+                return _QuantExpertPayload(
+                    fmt="nvfp4",
+                    weight=weight,
+                    scale=scale,
+                    amax=amax,
+                    outer_denom=denom,
+                )
             return _LazyBf16DequantExperts("nvfp4", weight, scale, amax, denom)
 
         if quant_experts:
-            return ("mxfp8", weight, scale)
+            return _QuantExpertPayload(fmt="mxfp8", weight=weight, scale=scale)
         return _LazyBf16DequantExperts("mxfp8", weight, scale)
 
 

@@ -126,6 +126,7 @@ class Qwen35BaseHandler(DefaultDenseHandler):
     build_gdn_execution_spec = True
     has_recurrent_layers = True
     native_vllm_lora_status = "validated"
+    supports_lora_layout = True
 
     def vllm_server_args(self) -> dict[str, object]:
         return {"tool_call_parser": "qwen3_xml"}

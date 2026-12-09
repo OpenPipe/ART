@@ -19,20 +19,18 @@ from typing import Any
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
     TERowParallelGroupedLinear,
+    TERowParallelLinear,
 )
-from megatron.core.utils import get_pg_size
-import torch
 
 from art.megatron.inkling2.attention import Inkling2SelfAttention
 from art.megatron.inkling2.quant_experts import FrozenQuantGroupedLinear
+from art.megatron.inkling2.spec import (
+    INKLING2_LAYER_PREFIX,
+    INKLING2_UNEMBED_KEY_PREFIX,
+)
 from art.megatron.lora import (
-    GRAD_SYNC_OP_NONE,
-    GRAD_SYNC_OP_SUM,
     LORA_ALPHA,
-    TP_DEFAULT_GRAD_SYNC_DOMAIN,
-    LoRA,
     LoraLayout,
-    LoRAParallelSpec,
     MLPExpertsLinearFC1LoRA,
     MLPExpertsLinearFC2LoRA,
     SelfAttentionLinearProjLoRA,
@@ -40,7 +38,10 @@ from art.megatron.lora import (
     _parallel_lora,
     _targets_include,
     _unwrap_attr,
+    build_lm_head_lora,
 )
+from art.megatron.training.model_chunks import unwrap_language_model
+from art.megatron.weights.adapter_export import add_lm_head_adapter_weights
 
 INKLING2_ATTN_COLUMN_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("wq_du", "wq_du_lora", "wq_du"),
@@ -53,7 +54,7 @@ INKLING2_ATTN_COLUMN_TARGETS: tuple[tuple[str, str, str], ...] = (
 
 def inkling2_adapter_layer_prefix(layer: Any) -> str:
     """Canonical Tinker/PEFT layer prefix: `base_model.model.model.llm.layers.{i}`."""
-    return f"base_model.model.model.llm.layers.{int(layer.layer_number) - 1}"
+    return f"{INKLING2_LAYER_PREFIX}{int(layer.layer_number) - 1}"
 
 
 def apply_inkling2_attention_lora(
@@ -85,9 +86,10 @@ def apply_inkling2_attention_lora(
                 ),
             )
     if _targets_include(target_modules, "wo_ud"):
+        base_wo = _unwrap_attr(attention.wo_ud, "linear_proj", TERowParallelLinear)
         attention.wo_ud = SelfAttentionLinearProjLoRA(
             adapter_model_prefix=f"{prefix}.wo_ud",
-            linear_proj=attention.wo_ud,
+            linear_proj=base_wo,
             rank=rank,
             alpha=alpha,
             provider=provider,
@@ -153,47 +155,21 @@ def apply_inkling2_lm_head_lora(
 ) -> None:
     """Attach `base_model.model.lm_head` LoRA to `output_layer` (applied BEFORE softcap)."""
     for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        lang_model = getattr(root, "language_model", root)
+        lang_model = unwrap_language_model(chunk)
         output_layer = getattr(lang_model, "output_layer", None)
         if output_layer is None or hasattr(output_layer, "lm_head_lora"):
             continue
-        weight = getattr(output_layer, "weight", None)
-        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
-            continue
-        tp_group = getattr(output_layer, "tp_group", None)
-        tp_size = get_pg_size(tp_group) if tp_group is not None else 1
-        a_spec = LoRAParallelSpec(
-            shard_domain="tp",
-            sharded=False,
-            shard_dim=None,
-            grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-            grad_sync_op=GRAD_SYNC_OP_SUM if tp_size > 1 else GRAD_SYNC_OP_NONE,
-        )
-        b_spec = LoRAParallelSpec(
-            shard_domain="tp",
-            sharded=tp_size > 1,
-            shard_dim=-1 if tp_size > 1 else None,
-            grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-            grad_sync_op=GRAD_SYNC_OP_NONE,
-        )
         # Note: _inkling2_output_layer_forward consumes output_layer.lm_head_lora
         # BEFORE FP32 30*tanh(x/30) softcapping and finite -1e30 padded vocab masking.
-        output_layer.lm_head_lora = LoRA(
-            adapter_model_prefix="base_model.model.lm_head",
-            in_features=int(weight.shape[1]),
-            out_features=int(weight.shape[0]),
+        lm_head_lora = build_lm_head_lora(
+            output_layer,
+            adapter_model_prefix=INKLING2_UNEMBED_KEY_PREFIX,
             rank=rank,
             alpha=alpha,
-            dtype=weight.dtype,
-            device=weight.device,
-            a_parallel_spec=a_spec,
-            b_parallel_spec=b_spec,
-            allreduce=True,
             lora_layout=lora_layout,
         )
+        if lm_head_lora is not None:
+            output_layer.lm_head_lora = lm_head_lora
 
 
 def add_inkling2_attention_adapter_weights(
@@ -225,23 +201,7 @@ def add_inkling2_lm_head_adapter_weights(
     *,
     model_chunks: Sequence[Any],
 ) -> None:
-    from art.megatron.weights.adapter_export import _simple_adapter_weight
-
-    for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        lang_model = getattr(root, "language_model", root)
-        output_layer = getattr(lang_model, "output_layer", None)
-        if output_layer is None:
-            continue
-        lora = getattr(output_layer, "lm_head_lora", None) or getattr(
-            output_layer, "_stark_unembed", None
-        )
-        if lora is not None:
-            adapter_weights_by_base["output_layer.weight"] = [
-                _simple_adapter_weight("output_layer", lora)
-            ]
+    add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
 
 
 __all__ = [

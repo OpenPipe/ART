@@ -33,9 +33,7 @@ INKLING2_ATTENTION_TARGETS: tuple[str, ...] = (
 )
 INKLING2_DEFAULT_TARGET_MODULES: tuple[str, ...] = (
     *INKLING2_ATTENTION_TARGETS,
-    "gate_proj",
-    "up_proj",
-    "down_proj",
+    "experts",
     "lm_head",
 )
 
@@ -60,6 +58,27 @@ def inkling2_quant_experts_enabled(raw: str | None = None) -> bool:
     raise ValueError(
         f"{INKLING2_QUANT_EXPERTS_ENV} must be a boolean ('1'/'0'), got {value!r}."
     )
+
+
+@dataclass(frozen=True)
+class Inkling2LoopSpec:
+    """Validated looped-core geometry (non-null iff the model runs multi-pass looping)."""
+
+    core_start: int
+    core_end: int
+    num_passes: int
+    gate_rank: int = 64
+
+    def __post_init__(self) -> None:
+        if not (0 <= self.core_start < self.core_end) or self.num_passes <= 1:
+            raise ValueError(
+                f"Invalid Inkling2LoopSpec(core_start={self.core_start}, "
+                f"core_end={self.core_end}, num_passes={self.num_passes})"
+            )
+
+    @property
+    def core_length(self) -> int:
+        return self.core_end - self.core_start
 
 
 @dataclass(frozen=True)
@@ -107,33 +126,39 @@ class Inkling2TextSpec:
     rms_norm_eps: float
     final_logit_softcapping: float
     model_max_length: int = 1048576
-    loop_core_start: int | None = None
-    loop_core_end: int | None = None
-    loop_num_passes: int = 1
-    loop_gate_rank: int = 0
+    loop: Inkling2LoopSpec | None = None
     expert_quant_by_layer: tuple[Inkling2QuantFormat, ...] = ()
 
     @property
     def is_looped(self) -> bool:
-        return (
-            self.loop_core_start is not None
-            and self.loop_core_end is not None
-            and self.loop_num_passes > 1
-        )
+        return self.loop is not None
+
+    @property
+    def loop_core_start(self) -> int | None:
+        return None if self.loop is None else self.loop.core_start
+
+    @property
+    def loop_core_end(self) -> int | None:
+        return None if self.loop is None else self.loop.core_end
+
+    @property
+    def loop_num_passes(self) -> int:
+        return 1 if self.loop is None else self.loop.num_passes
+
+    @property
+    def loop_gate_rank(self) -> int:
+        return 0 if self.loop is None else self.loop.gate_rank
 
     @property
     def loop_core_length(self) -> int:
-        if not self.is_looped:
-            return 0
-        assert self.loop_core_start is not None and self.loop_core_end is not None
-        return self.loop_core_end - self.loop_core_start
+        return 0 if self.loop is None else self.loop.core_length
 
     @property
     def num_layer_visits(self) -> int:
-        if not self.is_looped:
+        if self.loop is None:
             return self.num_hidden_layers
         return (
-            self.num_hidden_layers + (self.loop_num_passes - 1) * self.loop_core_length
+            self.num_hidden_layers + (self.loop.num_passes - 1) * self.loop.core_length
         )
 
     @property
@@ -151,23 +176,31 @@ class Inkling2TextSpec:
             raise IndexError(
                 f"layer_idx={layer_idx} out of range for {self.num_hidden_layers} layers"
             )
-        if not self.is_looped:
+        if self.loop is None:
             return (layer_idx,)
-        assert self.loop_core_start is not None and self.loop_core_end is not None
-        core_len = self.loop_core_end - self.loop_core_start
-        if layer_idx < self.loop_core_start:
+        if layer_idx < self.loop.core_start:
             return (layer_idx,)
-        if layer_idx < self.loop_core_end:
+        if layer_idx < self.loop.core_end:
             return tuple(
-                layer_idx + pass_idx * core_len
-                for pass_idx in range(self.loop_num_passes)
+                layer_idx + pass_idx * self.loop.core_length
+                for pass_idx in range(self.loop.num_passes)
             )
-        return (layer_idx + (self.loop_num_passes - 1) * core_len,)
+        return (layer_idx + (self.loop.num_passes - 1) * self.loop.core_length,)
 
     def quant_format_for_layer(self, layer_idx: int) -> Inkling2QuantFormat:
         if layer_idx < len(self.expert_quant_by_layer):
             return self.expert_quant_by_layer[layer_idx]
         return "bf16"
+
+
+def require_inkling2_spec(config: Any) -> Inkling2TextSpec:
+    """Return the validated ``Inkling2TextSpec`` attached to a Megatron config/provider."""
+    spec = getattr(config, "inkling2_spec", None)
+    if not isinstance(spec, Inkling2TextSpec):
+        raise ValueError(
+            "Megatron config is missing required Inkling2TextSpec (`config.inkling2_spec`)."
+        )
+    return spec
 
 
 def inkling2_visit_schedule(
@@ -465,10 +498,18 @@ def parse_inkling2_text_spec(
         rms_norm_eps=float(_cfg_get(text, "rms_norm_eps", 1e-6)),
         final_logit_softcapping=float(_cfg_get(text, "final_logit_softcapping", 30.0)),
         model_max_length=int(_cfg_get(text, "model_max_length", 1048576)),
-        loop_core_start=loop_core_start,
-        loop_core_end=loop_core_end,
-        loop_num_passes=loop_num_passes,
-        loop_gate_rank=loop_gate_rank,
+        loop=(
+            Inkling2LoopSpec(
+                core_start=loop_core_start,
+                core_end=loop_core_end,
+                num_passes=loop_num_passes,
+                gate_rank=loop_gate_rank,
+            )
+            if loop_core_start is not None
+            and loop_core_end is not None
+            and loop_num_passes > 1
+            else None
+        ),
         expert_quant_by_layer=quant_by_layer,
     )
 
@@ -488,21 +529,17 @@ def build_inkling2_context_parallel_profile(
     num_layers = int(
         getattr(config, "num_layers", 0) or (spec.num_hidden_layers if spec else 0)
     )
-    local_layers = set(
-        getattr(config, "inkling2_local_layers", ())
-        or (spec.local_layer_ids if spec is not None else ())
-    )
+    local_layers = set(spec.local_layer_ids) if spec is not None else set()
     full_count = sum(1 for i in range(num_layers) if i not in local_layers)
     local_count = num_layers - full_count
-    if spec is not None and spec.is_looped:
-        assert spec.loop_core_start is not None and spec.loop_core_end is not None
-        extra_passes = spec.loop_num_passes - 1
+    if spec is not None and spec.loop is not None:
+        extra_passes = spec.loop.num_passes - 1
         core_full = sum(
             1
-            for i in range(spec.loop_core_start, spec.loop_core_end)
+            for i in range(spec.loop.core_start, spec.loop.core_end)
             if i not in local_layers
         )
-        core_local = (spec.loop_core_end - spec.loop_core_start) - core_full
+        core_local = spec.loop.core_length - core_full
         full_count += extra_passes * core_full
         local_count += extra_passes * core_local
 
@@ -617,11 +654,9 @@ def get_inkling2_decoder_block_spec(config: Any, vp_stage: int | None = None) ->
     )
     from art.megatron.inkling2.quant_experts import FrozenQuantTEGroupedMLP
 
+    spec = require_inkling2_spec(config)
     use_quant = bool(
         getattr(config, "inkling2_quant_experts", inkling2_quant_experts_enabled())
-    )
-    quant_by_layer: tuple[Inkling2QuantFormat, ...] = tuple(
-        getattr(config, "inkling2_expert_quant_by_layer", ())
     )
 
     block_spec = get_gpt_decoder_block_spec(
@@ -643,9 +678,7 @@ def get_inkling2_decoder_block_spec(config: Any, vp_stage: int | None = None) ->
         )
         mlp_spec = base_spec.submodules.mlp
         experts_spec = _builder_submodules(mlp_spec).experts
-        layer_fmt: Inkling2QuantFormat = (
-            quant_by_layer[layer_idx] if layer_idx < len(quant_by_layer) else "bf16"
-        )
+        layer_fmt = spec.quant_format_for_layer(layer_idx)
         rebuilt_experts = _retarget_experts_builder(
             experts_spec,
             activation_func=Inkling2SiTUActivation,
@@ -682,6 +715,7 @@ __all__ = [
     "INKLING2_QUANT_EXPERTS_ENV",
     "INKLING2_UNEMBED_KEY_PREFIX",
     "INKLING2_VISION_START_TOKEN_ID",
+    "Inkling2LoopSpec",
     "Inkling2QuantFormat",
     "Inkling2TextSpec",
     "Inkling2VisitStep",
@@ -692,4 +726,5 @@ __all__ = [
     "inkling2_visit_schedule",
     "parse_inkling2_hf_quant_config",
     "parse_inkling2_text_spec",
+    "require_inkling2_spec",
 ]

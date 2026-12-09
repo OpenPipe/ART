@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
-import re
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from art.megatron.inkling2.lora_vllm import (
+    MOE_PROJECTION_SPECS,
+)
+from art.megatron.inkling2.lora_vllm import (
+    inkling2_from_vllm_lora_tensors as _inkling2_from_vllm_lora_tensors,
+)
+from art.megatron.inkling2.lora_vllm import (
+    inkling2_to_vllm_lora_tensors as _inkling2_to_vllm_lora_tensors,
+)
+from art.megatron.inkling2.spec import INKLING2_ATTENTION_TARGETS
 from art.megatron.model_support.handlers.default_dense import (
     DefaultMoeHandler,
     _compile_workaround_flags_for_provider,
+    install_leaf_decoder_input_preprocess_patch,
 )
 from art.megatron.model_support.spec import (
     CompileWorkaroundConfig,
@@ -20,337 +30,6 @@ from art.megatron.model_support.spec import (
     PrefixTreeModelStateContext,
 )
 
-_ART_MOE_EXPERT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\.(?P<expert>\d+)\."
-    r"(?P<module>gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
-)
-_PEFT_3D_MOE_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
-)
-_COMPACT_INTERNAL_MOE_KEY_RE = re.compile(
-    r"^(?P<prefix>.*\.mlp\.experts)\.(?P<kind>shared|stacked)\."
-    r"(?P<module>gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
-)
-_UNEMBED_KEY_RE = re.compile(
-    r"^base_model\.model\.model\.llm\.unembed\.(?P<lora>lora_[AB])\.weight$"
-)
-
-
-def _unpack_rank_major_expert_cols(
-    tensor: torch.Tensor, *, num_experts: int, rank: int
-) -> torch.Tensor:
-    return (
-        tensor.reshape(int(tensor.shape[0]), rank, num_experts)
-        .permute(2, 0, 1)
-        .contiguous()
-    )
-
-
-def _inkling2_is_shared_outer(adapter_config: dict[str, Any]) -> bool:
-    layout = adapter_config.get("art_lora_layout")
-    if isinstance(layout, dict):
-        return str(layout.get("expert", "shared_outer")) == "shared_outer"
-    return True
-
-
-def _inkling2_to_vllm_lora_tensors(
-    tensors: dict[str, torch.Tensor],
-    *,
-    adapter_config: dict[str, Any],
-) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Convert Inkling 2 ART internal LoRA tensors to `shared_outer_v1` 3D PEFT format."""
-    shared_outer = _inkling2_is_shared_outer(adapter_config)
-    packed_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
-    per_expert_groups: dict[str, dict[int, dict[str, dict[str, torch.Tensor]]]] = {}
-    used_keys: set[str] = set()
-
-    for key, tensor in tensors.items():
-        m_packed = _PEFT_3D_MOE_KEY_RE.match(key)
-        if m_packed is not None:
-            packed_groups.setdefault(m_packed.group("prefix"), {})[
-                (m_packed.group("proj"), m_packed.group("lora"))
-            ] = tensor
-            used_keys.add(key)
-            continue
-        m_expert = _ART_MOE_EXPERT_KEY_RE.match(key)
-        if m_expert is not None:
-            per_expert_groups.setdefault(m_expert.group("prefix"), {}).setdefault(
-                int(m_expert.group("expert")), {}
-            ).setdefault(m_expert.group("module"), {})[m_expert.group("lora")] = tensor
-            used_keys.add(key)
-
-    transformed: dict[str, torch.Tensor] = {}
-
-    if packed_groups:
-        rank = int(adapter_config["r"])
-        if rank <= 0:
-            raise RuntimeError(f"Inkling 2 LoRA rank must be positive, got {rank}.")
-        for prefix, slots in packed_groups.items():
-            required = (
-                ("w1", "lora_A"),
-                ("w1", "lora_B"),
-                ("w3", "lora_A"),
-                ("w3", "lora_B"),
-                ("w2", "lora_A"),
-                ("w2", "lora_B"),
-            )
-            missing = [s for s in required if s not in slots]
-            if missing:
-                raise RuntimeError(
-                    f"Incomplete Inkling 2 packed MoE LoRA block for {prefix}: missing {missing}"
-                )
-            w1_a = slots[("w1", "lora_A")]
-            w1_b = slots[("w1", "lora_B")]
-            w3_a = slots[("w3", "lora_A")]
-            w3_b = slots[("w3", "lora_B")]
-            w2_a = slots[("w2", "lora_A")]
-            w2_b = slots[("w2", "lora_B")]
-
-            if w1_a.ndim == 2:
-                if int(w1_a.shape[0]) % rank != 0:
-                    raise RuntimeError(
-                        f"{prefix}: w1.lora_A rows {int(w1_a.shape[0])} not divisible by rank {rank}"
-                    )
-                num_experts = int(w1_a.shape[0]) // rank
-                w1_a_3d = w1_a.reshape(num_experts, rank, int(w1_a.shape[1]))
-                w3_a_3d = w3_a.reshape(num_experts, rank, int(w3_a.shape[1]))
-                w2_a_3d = w2_a.reshape(num_experts, rank, int(w2_a.shape[1]))
-                w1_b_3d = _unpack_rank_major_expert_cols(
-                    w1_b, num_experts=num_experts, rank=rank
-                )
-                w3_b_3d = _unpack_rank_major_expert_cols(
-                    w3_b, num_experts=num_experts, rank=rank
-                )
-                w2_b_3d = _unpack_rank_major_expert_cols(
-                    w2_b, num_experts=num_experts, rank=rank
-                )
-            else:
-                w1_a_3d = w1_a
-                w1_b_3d = w1_b
-                w3_a_3d = w3_a
-                w3_b_3d = w3_b
-                w2_a_3d = w2_a
-                w2_b_3d = w2_b
-
-            transformed[f"{prefix}.w1.lora_A.weight"] = (
-                w1_a_3d[:1] if shared_outer else w1_a_3d
-            ).contiguous()
-            transformed[f"{prefix}.w1.lora_B.weight"] = w1_b_3d.contiguous()
-            transformed[f"{prefix}.w3.lora_A.weight"] = (
-                w3_a_3d[:1] if shared_outer else w3_a_3d
-            ).contiguous()
-            transformed[f"{prefix}.w3.lora_B.weight"] = w3_b_3d.contiguous()
-            transformed[f"{prefix}.w2.lora_A.weight"] = w2_a_3d.contiguous()
-            transformed[f"{prefix}.w2.lora_B.weight"] = (
-                w2_b_3d[:1] if shared_outer else w2_b_3d
-            ).contiguous()
-
-    for prefix, experts in per_expert_groups.items():
-        if prefix in packed_groups:
-            raise RuntimeError(
-                f"Conflicting packed and per-expert MoE LoRA tensors for {prefix}"
-            )
-        w1_a_list: list[torch.Tensor] = []
-        w1_b_list: list[torch.Tensor] = []
-        w3_a_list: list[torch.Tensor] = []
-        w3_b_list: list[torch.Tensor] = []
-        w2_a_list: list[torch.Tensor] = []
-        w2_b_list: list[torch.Tensor] = []
-        for expert in sorted(experts):
-            mods = experts[expert]
-            try:
-                w1_a_list.append(mods["gate_proj"]["lora_A"].contiguous())
-                w1_b_list.append(mods["gate_proj"]["lora_B"].contiguous())
-                w3_a_list.append(mods["up_proj"]["lora_A"].contiguous())
-                w3_b_list.append(mods["up_proj"]["lora_B"].contiguous())
-                w2_a_list.append(mods["down_proj"]["lora_A"].contiguous())
-                w2_b_list.append(mods["down_proj"]["lora_B"].contiguous())
-            except KeyError as exc:
-                raise RuntimeError(
-                    f"Incomplete Inkling 2 MoE LoRA block for {prefix}.{expert}"
-                ) from exc
-        transformed[f"{prefix}.w1.lora_A.weight"] = (
-            w1_a_list[0].unsqueeze(0) if shared_outer else torch.stack(w1_a_list, dim=0)
-        ).contiguous()
-        transformed[f"{prefix}.w1.lora_B.weight"] = torch.stack(
-            w1_b_list, dim=0
-        ).contiguous()
-        transformed[f"{prefix}.w3.lora_A.weight"] = (
-            w3_a_list[0].unsqueeze(0) if shared_outer else torch.stack(w3_a_list, dim=0)
-        ).contiguous()
-        transformed[f"{prefix}.w3.lora_B.weight"] = torch.stack(
-            w3_b_list, dim=0
-        ).contiguous()
-        transformed[f"{prefix}.w2.lora_A.weight"] = torch.stack(
-            w2_a_list, dim=0
-        ).contiguous()
-        transformed[f"{prefix}.w2.lora_B.weight"] = (
-            w2_b_list[0].unsqueeze(0) if shared_outer else torch.stack(w2_b_list, dim=0)
-        ).contiguous()
-
-    for key, tensor in tensors.items():
-        if key in used_keys:
-            continue
-        m_unembed = _UNEMBED_KEY_RE.match(key)
-        out_key = (
-            f"base_model.model.lm_head.{m_unembed.group('lora')}.weight"
-            if m_unembed is not None
-            else key
-        )
-        if out_key in transformed:
-            raise RuntimeError(
-                f"Duplicate Inkling 2 LoRA tensor after vLLM export: {out_key}"
-            )
-        transformed[out_key] = tensor
-
-    return transformed, dict(adapter_config)
-
-
-def _inkling2_from_vllm_lora_tensors(
-    tensors: dict[str, torch.Tensor],
-    *,
-    adapter_config: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    """Restore Inkling 2 PEFT / compact / vLLM LoRA tensors to ART per-expert keys."""
-    peft_3d_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
-    compact_groups: dict[str, dict[tuple[str, str, str], torch.Tensor]] = {}
-    used_keys: set[str] = set()
-
-    for key, tensor in tensors.items():
-        m_3d = _PEFT_3D_MOE_KEY_RE.match(key)
-        if m_3d is not None:
-            peft_3d_groups.setdefault(m_3d.group("prefix"), {})[
-                (m_3d.group("proj"), m_3d.group("lora"))
-            ] = tensor
-            used_keys.add(key)
-            continue
-        m_compact = _COMPACT_INTERNAL_MOE_KEY_RE.match(key)
-        if m_compact is not None:
-            compact_groups.setdefault(m_compact.group("prefix"), {})[
-                (
-                    m_compact.group("kind"),
-                    m_compact.group("module"),
-                    m_compact.group("lora"),
-                )
-            ] = tensor
-            used_keys.add(key)
-
-    transformed: dict[str, torch.Tensor] = {}
-
-    for prefix, slots in peft_3d_groups.items():
-        required = (
-            ("w1", "lora_A"),
-            ("w1", "lora_B"),
-            ("w3", "lora_A"),
-            ("w3", "lora_B"),
-            ("w2", "lora_A"),
-            ("w2", "lora_B"),
-        )
-        missing = [s for s in required if s not in slots]
-        if missing:
-            raise RuntimeError(
-                f"Incomplete Inkling 2 3D PEFT MoE LoRA block for {prefix}: missing {missing}"
-            )
-        w1_a = slots[("w1", "lora_A")]
-        w1_b = slots[("w1", "lora_B")]
-        w3_a = slots[("w3", "lora_A")]
-        w3_b = slots[("w3", "lora_B")]
-        w2_a = slots[("w2", "lora_A")]
-        w2_b = slots[("w2", "lora_B")]
-
-        if w1_a.ndim == 2:
-            rank = int(adapter_config["r"])
-            num_experts = int(w2_a.shape[0]) // rank
-            w1_a = w1_a.reshape(num_experts, rank, int(w1_a.shape[1]))
-            w3_a = w3_a.reshape(num_experts, rank, int(w3_a.shape[1]))
-            w2_a = w2_a.reshape(num_experts, rank, int(w2_a.shape[1]))
-            w1_b = _unpack_rank_major_expert_cols(
-                w1_b, num_experts=num_experts, rank=rank
-            )
-            w3_b = _unpack_rank_major_expert_cols(
-                w3_b, num_experts=num_experts, rank=rank
-            )
-            w2_b = _unpack_rank_major_expert_cols(
-                w2_b, num_experts=num_experts, rank=rank
-            )
-        else:
-            num_experts = max(
-                int(w1_a.shape[0]),
-                int(w1_b.shape[0]),
-                int(w3_a.shape[0]),
-                int(w3_b.shape[0]),
-                int(w2_a.shape[0]),
-                int(w2_b.shape[0]),
-            )
-
-        for expert in range(num_experts):
-            a1 = w1_a[0 if int(w1_a.shape[0]) == 1 else expert]
-            a3 = w3_a[0 if int(w3_a.shape[0]) == 1 else expert]
-            b2 = w2_b[0 if int(w2_b.shape[0]) == 1 else expert]
-            transformed[f"{prefix}.{expert}.gate_proj.lora_A.weight"] = a1.contiguous()
-            transformed[f"{prefix}.{expert}.gate_proj.lora_B.weight"] = w1_b[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.up_proj.lora_A.weight"] = a3.contiguous()
-            transformed[f"{prefix}.{expert}.up_proj.lora_B.weight"] = w3_b[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.down_proj.lora_A.weight"] = w2_a[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.down_proj.lora_B.weight"] = b2.contiguous()
-
-    for prefix, slots in compact_groups.items():
-        if prefix in peft_3d_groups:
-            raise RuntimeError(
-                f"Conflicting 3D PEFT and compact internal MoE LoRA tensors for {prefix}"
-            )
-        try:
-            a1 = slots[("shared", "gate_proj", "lora_A")]
-            b1 = slots[("stacked", "gate_proj", "lora_B")]
-            a3 = slots[("shared", "up_proj", "lora_A")]
-            b3 = slots[("stacked", "up_proj", "lora_B")]
-            a2 = slots[("stacked", "down_proj", "lora_A")]
-            b2 = slots[("shared", "down_proj", "lora_B")]
-        except KeyError as exc:
-            raise RuntimeError(
-                f"Incomplete Inkling 2 compact MoE LoRA block for {prefix}"
-            ) from exc
-        num_experts = int(b1.shape[0])
-        a1_2d = a1.squeeze(0).contiguous() if a1.ndim == 3 else a1.contiguous()
-        a3_2d = a3.squeeze(0).contiguous() if a3.ndim == 3 else a3.contiguous()
-        b2_2d = b2.squeeze(0).contiguous() if b2.ndim == 3 else b2.contiguous()
-        for expert in range(num_experts):
-            transformed[f"{prefix}.{expert}.gate_proj.lora_A.weight"] = a1_2d
-            transformed[f"{prefix}.{expert}.gate_proj.lora_B.weight"] = b1[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.up_proj.lora_A.weight"] = a3_2d
-            transformed[f"{prefix}.{expert}.up_proj.lora_B.weight"] = b3[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.down_proj.lora_A.weight"] = a2[
-                expert
-            ].contiguous()
-            transformed[f"{prefix}.{expert}.down_proj.lora_B.weight"] = b2_2d
-
-    for key, tensor in tensors.items():
-        if key in used_keys:
-            continue
-        m_unembed = _UNEMBED_KEY_RE.match(key)
-        art_key = (
-            f"base_model.model.lm_head.{m_unembed.group('lora')}.weight"
-            if m_unembed is not None
-            else key
-        )
-        if art_key in transformed:
-            raise RuntimeError(
-                f"Duplicate Inkling 2 LoRA tensor after vLLM import: {art_key}"
-            )
-        transformed[art_key] = tensor
-
-    return transformed
-
 
 class Inkling2Handler(DefaultMoeHandler):
     """ART Megatron model-support handler for Inkling 2 (`inkling2` & `inkling2_loop`)."""
@@ -359,6 +38,12 @@ class Inkling2Handler(DefaultMoeHandler):
     is_moe = True
     cp_supported = True
     native_vllm_lora_status = "validated"
+    supports_lora_layout = True
+
+    def default_lora_layout(self) -> Any:
+        from art.megatron.lora import LoraLayout
+
+        return LoraLayout(expert="shared_outer")
 
     def identity_lora_model_config(self, base_config: Any) -> Any:
         return getattr(base_config, "text_config", base_config)
@@ -387,18 +72,13 @@ class Inkling2Handler(DefaultMoeHandler):
         provider.gated_linear_unit = True
         provider.add_bias_linear = False
         provider.add_qkv_bias = False
-        provider.mtp_num_layers = None
-        provider.mtp_loss_scaling_factor = None
         provider.moe_router_score_function = "sigmoid"
         provider.moe_router_pre_softmax = False
         provider.moe_router_dtype = "fp32"
         provider.moe_router_bias_update_rate = 0.0
         provider.moe_router_load_balancing_type = "none"
         provider.moe_aux_loss_coeff = 0.0
-        provider.moe_shared_expert_overlap = False
-        provider.bias_activation_fusion = False
-        provider.bias_dropout_fusion = False
-        provider.attention_softmax_in_fp32 = True
+        self.configure_provider_for_runtime(provider)
 
     def configure_provider_for_runtime(self, provider: Any) -> None:
         provider.mtp_num_layers = None
@@ -480,37 +160,7 @@ class Inkling2Handler(DefaultMoeHandler):
                             f"Inkling 2 router expert_bias must stay FP32, got {expert_bias.dtype}."
                         )
                 elif isinstance(module, FrozenQuantGroupedLinear):
-                    if module.quant_format == "nvfp4":
-                        if module._weight_q.dtype != torch.uint8:
-                            raise RuntimeError(
-                                f"Inkling 2 NVFP4 weight lost uint8 dtype: {module._weight_q.dtype}"
-                            )
-                        if (
-                            module._scale is not None
-                            and module._scale.dtype != torch.float8_e4m3fn
-                        ):
-                            raise RuntimeError(
-                                f"Inkling 2 NVFP4 scale lost float8_e4m3fn dtype: {module._scale.dtype}"
-                            )
-                        if (
-                            module._amax is not None
-                            and module._amax.dtype != torch.float32
-                        ):
-                            raise RuntimeError(
-                                f"Inkling 2 NVFP4 amax lost float32 dtype: {module._amax.dtype}"
-                            )
-                    elif module.quant_format == "mxfp8":
-                        if module._weight_q.dtype != torch.float8_e4m3fn:
-                            raise RuntimeError(
-                                f"Inkling 2 MXFP8 weight lost float8_e4m3fn dtype: {module._weight_q.dtype}"
-                            )
-                        if (
-                            module._scale is not None
-                            and module._scale.dtype != torch.uint8
-                        ):
-                            raise RuntimeError(
-                                f"Inkling 2 MXFP8 scale lost uint8 dtype: {module._scale.dtype}"
-                            )
+                    module.validate_storage_dtypes()
                 msg_q = getattr(module, "message_input_query", None)
                 if isinstance(msg_q, torch.Tensor) and msg_q.dtype != torch.float32:
                     raise RuntimeError(
@@ -518,32 +168,12 @@ class Inkling2Handler(DefaultMoeHandler):
                     )
 
     def install_preprocess_patch(self, model_chunks: Sequence[Any]) -> None:
-        from megatron.core.models.gpt.gpt_model import GPTModel
-
-        for chunk in model_chunks:
-            module = chunk
-            while hasattr(module, "module"):
-                module = module.module
-            gpt = module if isinstance(module, GPTModel) else module.language_model
-            preprocess = gpt._preprocess
-
-            def preprocess_hook(*args: Any, _preprocess=preprocess, **kwargs: Any):
-                output = list(_preprocess(*args, **kwargs))
-                decoder_input = cast(torch.Tensor | None, output[0])
-                if (
-                    decoder_input is not None
-                    and decoder_input.is_leaf
-                    and not decoder_input.requires_grad
-                ):
-                    decoder_input.requires_grad_(True)
-                return tuple(output)
-
-            gpt._preprocess = preprocess_hook
+        install_leaf_decoder_input_preprocess_patch(model_chunks)
 
     def build_prefix_tree_model_state(
         self, context: PrefixTreeModelStateContext
     ) -> dict[str, Any]:
-        from art.megatron.inkling2.attention import (
+        from art.megatron.inkling2.prefix_tree import (
             build_inkling2_context_parallel_state,
             build_inkling2_prefix_tree_state,
         )
@@ -573,8 +203,12 @@ class Inkling2Handler(DefaultMoeHandler):
         return False
 
     def collect_layer_families(self, provider: Any) -> list[LayerFamilyInstance]:
-        num_layers = int(getattr(provider, "num_layers", 24) or 24)
-        local_layers = set(getattr(provider, "inkling2_local_layers", ()))
+        spec = getattr(provider, "inkling2_spec", None)
+        num_layers = int(
+            getattr(provider, "num_layers", 0)
+            or (spec.num_hidden_layers if spec is not None else 24)
+        )
+        local_layers = set(spec.local_layer_ids) if spec is not None else set()
         local_idx = next((i for i in range(num_layers) if i in local_layers), 0)
         full_idx = next((i for i in range(num_layers) if i not in local_layers), 5)
         return [
@@ -590,14 +224,7 @@ class Inkling2Handler(DefaultMoeHandler):
         target_modules: list[str],
     ) -> list[str]:
         targets = set(target_modules)
-        attn_targets = targets & {
-            "wq_du",
-            "wr_du",
-            "gate_attn",
-            "wk_dv",
-            "wv_dv",
-            "wo_ud",
-        }
+        attn_targets = targets & set(INKLING2_ATTENTION_TARGETS)
         suffixes = tuple(f".{target}.weight" for target in attn_targets)
         matched: list[str] = []
         for name, _ in model.named_parameters():
@@ -628,14 +255,10 @@ class Inkling2Handler(DefaultMoeHandler):
             inkling2_adapter_layer_prefix,
             wrap_inkling2_grouped_moe_experts,
         )
-        from art.megatron.lora import (
-            LoRA,
-            LoraLayout,
-            _is_language_transformer_layer_name,
-        )
+        from art.megatron.lora import LoRA, _is_language_transformer_layer_name
 
         targets = set(target_modules)
-        resolved_layout = lora_layout or LoraLayout(expert="shared_outer")
+        resolved_layout = lora_layout or self.default_lora_layout()
         for chunk in model_chunks:
             for module_name, layer in chunk.named_modules():
                 if not isinstance(layer, TransformerLayer) or not (
@@ -714,49 +337,19 @@ class Inkling2Handler(DefaultMoeHandler):
         return result
 
     def expert_packed_lora_groups(self) -> tuple[ExpertPackedLoraGroup, ...]:
-        return (
-            ExpertPackedLoraGroup(
-                art_group_suffix=".mlp.experts",
-                slots=(
-                    ExpertPackedLoraSlot(
-                        source_projection="gate_proj",
-                        source_lora="lora_A",
-                        output_suffix="w1.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="gate_proj",
-                        source_lora="lora_B",
-                        output_suffix="w1.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="up_proj",
-                        source_lora="lora_A",
-                        output_suffix="w3.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="up_proj",
-                        source_lora="lora_B",
-                        output_suffix="w3.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="down_proj",
-                        source_lora="lora_A",
-                        output_suffix="w2.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="down_proj",
-                        source_lora="lora_B",
-                        output_suffix="w2.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
+        slots = tuple(
+            ExpertPackedLoraSlot(
+                source_projection=art_mod,
+                source_lora=lora,
+                output_suffix=f"{proj}.{lora}.weight",
+                pack_layout=(
+                    "expert_rows" if lora == "lora_A" else "rank_major_expert_cols"
                 ),
-            ),
+            )
+            for proj, art_mod, _ in MOE_PROJECTION_SPECS
+            for lora in ("lora_A", "lora_B")
         )
+        return (ExpertPackedLoraGroup(art_group_suffix=".mlp.experts", slots=slots),)
 
     def to_vllm_lora_tensors(
         self,
@@ -788,5 +381,7 @@ INKLING2_HANDLER = Inkling2Handler()
 __all__ = [
     "INKLING2_HANDLER",
     "Inkling2Handler",
+    "_inkling2_from_vllm_lora_tensors",
+    "_inkling2_to_vllm_lora_tensors",
     "ensure_inkling2_bridge_registered",
 ]

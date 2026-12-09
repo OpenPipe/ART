@@ -33,6 +33,9 @@ import torch.nn.functional as F
 from art.megatron.glm53.fp8_experts import dequant_block128_fp8_2d
 from art.megatron.glm53.layer import glm53_fp8_experts_enabled
 from art.megatron.glm53.spec import get_glm53_decoder_block_spec
+from art.megatron.runtime.bridge_runtime import (
+    scatter_raw_tensor_to_tp as _scatter_fp8_or_fp32_to_tp,
+)
 
 
 def _text_config(hf_config: Any) -> Any:
@@ -62,41 +65,6 @@ def _load_glm53_hf_tensor(
     if keep_fp8_routed_experts and _is_routed_expert_weight_key(hf_param):
         return (weight, scale_inv)
     return dequant_block128_fp8_2d(weight, scale_inv)
-
-
-def _scatter_fp8_or_fp32_to_tp(
-    mapping: Any,
-    splits: list[torch.Tensor] | None,
-    target_param: torch.Tensor,
-) -> torch.Tensor:
-    if mapping.tp_size == 1:
-        assert splits is not None
-        return splits[0].to(
-            device=target_param.device,
-            dtype=target_param.dtype,
-            non_blocking=True,
-        )
-    if target_param.dtype is torch.float8_e4m3fn:
-        u8_splits = (
-            [s.contiguous().view(torch.uint8) for s in splits]
-            if splits is not None
-            else None
-        )
-        recv_u8 = mapping.scatter_to_tp_ranks(
-            u8_splits,
-            target_param.shape,
-            torch.uint8,
-            target_param.device,
-            output_tensor=target_param.data.view(torch.uint8),
-        )
-        return recv_u8.view(torch.float8_e4m3fn)
-    return mapping.scatter_to_tp_ranks(
-        splits,
-        target_param.shape,
-        target_param.dtype,
-        target_param.device,
-        output_tensor=target_param.data,
-    )
 
 
 class _Glm53Fp8ExpertGateUpMapping(GatedMLPMapping):

@@ -106,6 +106,8 @@ _GLM53_TARGET_MODULES = (
     "down_proj",
     "experts",
 )
+from art.megatron.inkling2.spec import INKLING2_DEFAULT_TARGET_MODULES
+
 _NEMOTRON_H_TARGET_MODULES = (
     "q_proj",
     "k_proj",
@@ -116,16 +118,6 @@ _NEMOTRON_H_TARGET_MODULES = (
     "up_proj",
     "down_proj",
     "experts",
-)
-_INKLING2_TARGET_MODULES = (
-    "wq_du",
-    "wr_du",
-    "gate_attn",
-    "wk_dv",
-    "wv_dv",
-    "wo_ud",
-    "experts",
-    "lm_head",
 )
 
 DEFAULT_DENSE_SPEC = ModelSupportSpec(
@@ -344,7 +336,7 @@ INKLING2_SPEC = ModelSupportSpec(
         "thinkingmachines/Inkling-2-Small",
         "thinkingmachines/Inkling-2-Small-MXFP8",
     ),
-    default_target_modules=_INKLING2_TARGET_MODULES,
+    default_target_modules=INKLING2_DEFAULT_TARGET_MODULES,
     native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
     dependency_floor=DependencyFloor(
         transformers="5.24.0",

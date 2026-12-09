@@ -33,31 +33,20 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 import torch
 from torch import Tensor, nn
 
-from art.megatron.inkling2.attention import (
-    Inkling2PrefixTreeState,
-    _causal_fallback_state,
-    require_inkling2_state,
-)
 from art.megatron.inkling2.ops import (
     attn_res_mix,
     message_gate,
     situ_and_mul,
     static_short_conv,
 )
-from art.megatron.inkling2.spec import Inkling2TextSpec, inkling2_visit_schedule
+from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
+from art.megatron.inkling2.spec import Inkling2TextSpec, require_inkling2_spec
+from art.megatron.runtime.te_cutlass_grouped_gemm import (
+    release_transient_moe_dispatcher_state,
+)
+from art.megatron.training.model_chunks import unwrap_language_model
 
 INKLING2_MASKED_LOGIT = -1e30
-
-
-def _release_transient_moe_dispatcher_state(mlp: Any) -> None:
-    """Release MCore ``_HybridEPManager`` transient tensor refs after combine."""
-    dispatcher = getattr(mlp, "token_dispatcher", None)
-    comm_manager = getattr(dispatcher, "_comm_manager", None)
-    if comm_manager is None:
-        return
-    for attr in ("token_probs", "dispatched_probs", "routing_map", "tokens_per_expert"):
-        if hasattr(comm_manager, attr):
-            setattr(comm_manager, attr, None)
 
 
 class Inkling2SiTUActivation(nn.Module):
@@ -65,8 +54,9 @@ class Inkling2SiTUActivation(nn.Module):
 
     def __init__(self, config: Any) -> None:
         super().__init__()
-        self.gate_softcap = float(getattr(config, "inkling2_mlp_gate_softcap", 4.0))
-        self.up_softcap = float(getattr(config, "inkling2_mlp_up_softcap", 25.0))
+        spec = require_inkling2_spec(config)
+        self.gate_softcap = spec.mlp_gate_softcap
+        self.up_softcap = spec.mlp_up_softcap
 
     def forward(self, inputs: Tensor) -> Tensor:
         return situ_and_mul(inputs, self.gate_softcap, self.up_softcap)
@@ -124,8 +114,9 @@ class Inkling2FinalNorm(MegatronModule):
     ) -> None:
         super().__init__(config=config)
         self.eps = float(eps)
-        self.normalize_values = bool(
-            getattr(config, "inkling2_attn_res_normalize_values", True)
+        spec = cast(Inkling2TextSpec | None, getattr(config, "inkling2_spec", None))
+        self.normalize_values = (
+            spec.attn_res_normalize_values if spec is not None else True
         )
         self.attn_res_eps = float(getattr(config, "layernorm_epsilon", 1e-6))
         params_dtype = getattr(config, "params_dtype", torch.bfloat16)
@@ -175,16 +166,14 @@ class Inkling2TransformerLayer(TransformerLayer):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         cfg = cast(Any, self.config)
+        spec = require_inkling2_spec(cfg)
         self.layer_idx = int(self.layer_number) - 1
-        local_layers = set(getattr(cfg, "inkling2_local_layers", ()))
-        self.is_local = self.layer_idx in local_layers
-        self.block_size = int(getattr(cfg, "inkling2_attn_res_block_size", 6))
+        self.is_local = self.layer_idx in set(spec.local_layer_ids)
+        self.block_size = spec.n_layers_per_attn_res_block
         self.is_block_boundary = self.layer_idx % self.block_size == 0
-        self.normalize_values = bool(
-            getattr(cfg, "inkling2_attn_res_normalize_values", True)
-        )
-        self.attn_res_eps = float(getattr(cfg, "layernorm_epsilon", 1e-6))
-        self.conv_width = int(getattr(cfg, "inkling2_sconv_kernel_size", 4))
+        self.normalize_values = spec.attn_res_normalize_values
+        self.attn_res_eps = spec.rms_norm_eps
+        self.conv_width = spec.sconv_kernel_size
 
         hidden = int(cfg.hidden_size)
         device = self.input_layernorm.weight.device
@@ -221,17 +210,12 @@ class Inkling2TransformerLayer(TransformerLayer):
         )
 
         # Optional looped-core controllers (Inkling-2-Mini layers 6..17)
-        loop_start = getattr(cfg, "inkling2_loop_core_start", None)
-        loop_end = getattr(cfg, "inkling2_loop_core_end", None)
-        loop_passes = int(getattr(cfg, "inkling2_loop_num_passes", 1) or 1)
-        gate_rank = int(getattr(cfg, "inkling2_loop_gate_rank", 64) or 64)
+        loop = spec.loop
         self.is_loop_layer = (
-            loop_start is not None
-            and loop_end is not None
-            and loop_passes > 1
-            and int(loop_start) <= self.layer_idx < int(loop_end)
+            loop is not None and loop.core_start <= self.layer_idx < loop.core_end
         )
-        if self.is_loop_layer:
+        if self.is_loop_layer and loop is not None:
+            gate_rank = loop.gate_rank
             self.controller_attn: Inkling2MessageGate | None = Inkling2MessageGate(
                 hidden, gate_rank, eps=self.attn_res_eps, dtype=dtype, device=device
             )
@@ -267,20 +251,14 @@ class Inkling2TransformerLayer(TransformerLayer):
                 ),
             )
         seq_len, batch = int(output.shape[0]), int(output.shape[1])
-        state = require_inkling2_state(attention_bias)
-        if state is None:
-            cu = None
-            if packed_seq_params is not None:
-                cu = getattr(packed_seq_params, "cu_seqlens_q_padded", None)
-                if cu is None:
-                    cu = getattr(packed_seq_params, "cu_seqlens_q", None)
-            state = _causal_fallback_state(
-                seq_len=seq_len,
-                batch=batch,
-                device=output.device,
-                sconv_width=self.conv_width,
-                cu_seqlens=cu,
-            )
+        state = resolve_inkling2_state(
+            attention_bias,
+            packed_seq_params,
+            seq_len=seq_len,
+            batch=batch,
+            device=output.device,
+            sconv_width=self.conv_width,
+        )
         output = static_short_conv(
             output,
             self.mlp_sconv_weight.squeeze(1),
@@ -334,18 +312,15 @@ class Inkling2TransformerLayer(TransformerLayer):
             k_h = self.controller_k(k_h, k_msg)
             v_h = self.controller_v(v_h, v_msg)
 
-        if self.is_local:
-            if messages is None:
-                q_in = k_in = v_in = self.input_layernorm(q_h.to(dtype))
-            else:
-                q_in = self.input_layernorm(q_h.to(dtype))
-                k_in = self.input_layernorm(k_h.to(dtype))
-                v_in = self.input_layernorm(v_h.to(dtype))
+        q_in = self.input_layernorm(q_h.to(dtype))
+        if self.is_local and messages is None:
+            k_in = v_in = q_in
         else:
-            assert self.k_input_norm is not None and self.v_input_norm is not None
-            q_in = self.input_layernorm(q_h.to(dtype))
-            k_in = self.k_input_norm(k_h.to(dtype))
-            v_in = self.v_input_norm(v_h.to(dtype))
+            k_norm = self.input_layernorm if self.is_local else self.k_input_norm
+            v_norm = self.input_layernorm if self.is_local else self.v_input_norm
+            assert k_norm is not None and v_norm is not None
+            k_in = k_norm(k_h.to(dtype))
+            v_in = v_norm(v_h.to(dtype))
 
         attn_out = self.self_attention(
             q_in,
@@ -377,7 +352,7 @@ class Inkling2TransformerLayer(TransformerLayer):
         mlp_out, mlp_bias = self.mlp(mlp_in)
         if mlp_bias is not None:
             mlp_out = mlp_out + mlp_bias
-        _release_transient_moe_dispatcher_state(self.mlp)
+        release_transient_moe_dispatcher_state(self.mlp)
         mlp_out = self._mlp_sconv(
             mlp_out,
             attention_bias=attention_bias,
@@ -441,19 +416,15 @@ def _inkling2_decoder_forward(
     from art.megatron.routed_experts import capture_routes, use_route_visit
 
     cfg = decoder.config
+    spec = require_inkling2_spec(cfg)
     layers: Sequence[Inkling2TransformerLayer] = decoder.layers
     recompute = (
         getattr(cfg, "recompute_granularity", None) == "full"
         and torch.is_grad_enabled()
     )
     distribute_saved = bool(getattr(cfg, "distribute_saved_activations", False))
-    normalize_values = bool(getattr(cfg, "inkling2_attn_res_normalize_values", True))
-    attn_res_eps = float(getattr(cfg, "layernorm_epsilon", 1e-6))
-
-    loop_start = getattr(cfg, "inkling2_loop_core_start", None)
-    loop_end = getattr(cfg, "inkling2_loop_core_end", None)
-    loop_passes = int(getattr(cfg, "inkling2_loop_num_passes", 1) or 1)
-    is_looped = loop_start is not None and loop_end is not None and loop_passes > 1
+    normalize_values = spec.attn_res_normalize_values
+    attn_res_eps = spec.rms_norm_eps
     msg_queries: Tensor | None = getattr(decoder, "message_input_query", None)
 
     def _run_visit(
@@ -505,68 +476,63 @@ def _inkling2_decoder_forward(
 
     bank: list[Tensor] = []
 
-    if not is_looped:
-        for idx, layer in enumerate(layers):
-            prev_h = hidden_states
-            hidden_states = _run_visit(layer, idx, hidden_states, tuple(bank))
+    def _run_layer_range(
+        layer_indices: Sequence[int],
+        h: Tensor,
+        *,
+        visit_offset: int = 0,
+        prev_sources: tuple[Tensor, ...] = (),
+    ) -> Tensor:
+        for offset, idx in enumerate(layer_indices):
+            layer = layers[idx]
+            prev_h = h
+            h = _run_visit(
+                layer,
+                idx + visit_offset,
+                h,
+                tuple(bank),
+                prev_sources=prev_sources,
+                loop_layer_idx=offset if prev_sources else None,
+            )
             if layer.is_block_boundary:
                 bank.append(prev_h)
+        return h
+
+    if spec.loop is None:
+        hidden_states = _run_layer_range(range(len(layers)), hidden_states)
     else:
-        assert loop_start is not None and loop_end is not None
-        ls, le = int(loop_start), int(loop_end)
-        core_len = le - ls
+        ls, le = spec.loop.core_start, spec.loop.core_end
+        core_len = spec.loop.core_length
 
         # Prelude: 0 .. ls-1
-        for idx in range(ls):
-            layer = layers[idx]
-            prev_h = hidden_states
-            hidden_states = _run_visit(layer, idx, hidden_states, tuple(bank))
-            if layer.is_block_boundary:
-                bank.append(prev_h)
-
+        hidden_states = _run_layer_range(range(ls), hidden_states)
         pre_loop_hidden = hidden_states
         pre_loop_bank = list(bank)
         num_pre_loop_blocks = len(pre_loop_bank)
 
         # Core pass 0: ls .. le-1 (no cross-pass messages)
-        for idx in range(ls, le):
-            layer = layers[idx]
-            prev_h = hidden_states
-            hidden_states = _run_visit(layer, idx, hidden_states, tuple(bank))
-            if layer.is_block_boundary:
-                bank.append(prev_h)
+        hidden_states = _run_layer_range(range(ls, le), hidden_states)
 
-        # Core passes 1 .. loop_passes-1
-        for pass_idx in range(1, loop_passes):
+        # Core passes 1 .. num_passes-1
+        for pass_idx in range(1, spec.loop.num_passes):
             # Matches HF modeling_inkling2_loop.py: skip pre-loop blocks AND the
             # first loop-boundary snapshot (pre_loop_hidden appended at layer ls).
             prev_sources = (*bank[num_pre_loop_blocks + 1 :], hidden_states)
             hidden_states = pre_loop_hidden
             bank = list(pre_loop_bank)
-            for offset, idx in enumerate(range(ls, le)):
-                layer = layers[idx]
-                visit_idx = idx + pass_idx * core_len
-                prev_h = hidden_states
-                hidden_states = _run_visit(
-                    layer,
-                    visit_idx,
-                    hidden_states,
-                    tuple(bank),
-                    prev_sources=prev_sources,
-                    loop_layer_idx=offset,
-                )
-                if layer.is_block_boundary:
-                    bank.append(prev_h)
+            hidden_states = _run_layer_range(
+                range(ls, le),
+                hidden_states,
+                visit_offset=pass_idx * core_len,
+                prev_sources=prev_sources,
+            )
 
         # Coda: le .. L-1
-        extra_visits = (loop_passes - 1) * core_len
-        for idx in range(le, len(layers)):
-            layer = layers[idx]
-            visit_idx = idx + extra_visits
-            prev_h = hidden_states
-            hidden_states = _run_visit(layer, visit_idx, hidden_states, tuple(bank))
-            if layer.is_block_boundary:
-                bank.append(prev_h)
+        hidden_states = _run_layer_range(
+            range(le, len(layers)),
+            hidden_states,
+            visit_offset=(spec.loop.num_passes - 1) * core_len,
+        )
 
     final_norm = getattr(decoder, "final_layernorm", None) or getattr(
         decoder, "final_norm", None
@@ -616,24 +582,23 @@ def _inkling2_output_layer_forward(
         logits = logits + lm_head_lora(lora_input)
 
     logits = logits.float()
-    cfg = output_layer.config
-    softcap = float(getattr(cfg, "inkling2_final_logit_softcap", 30.0) or 0.0)
-    if softcap > 0.0:
-        logits = softcap * torch.tanh(logits / softcap)
+    spec = require_inkling2_spec(output_layer.config)
+    if spec.final_logit_softcapping > 0.0:
+        logits = spec.final_logit_softcapping * torch.tanh(
+            logits / spec.final_logit_softcapping
+        )
 
-    unpadded = getattr(cfg, "inkling2_unpadded_vocab_size", None)
-    if unpadded is not None:
-        unpadded_int = int(unpadded)
-        local_vocab = int(logits.shape[-1])
-        total_vocab = int(getattr(output_layer, "output_size", local_vocab))
-        start = 0
-        if local_vocab != total_vocab:
-            tp_group = getattr(output_layer, "tp_group", None)
-            if tp_group is not None and torch.distributed.is_initialized():
-                start = int(torch.distributed.get_rank(tp_group)) * local_vocab
-        if start + local_vocab > unpadded_int:
-            cols = torch.arange(start, start + local_vocab, device=logits.device)
-            logits = logits.masked_fill(cols >= unpadded_int, INKLING2_MASKED_LOGIT)
+    unpadded_int = spec.unpadded_vocab_size
+    local_vocab = int(logits.shape[-1])
+    total_vocab = int(getattr(output_layer, "output_size", local_vocab))
+    start = 0
+    if local_vocab != total_vocab:
+        tp_group = getattr(output_layer, "tp_group", None)
+        if tp_group is not None and torch.distributed.is_initialized():
+            start = int(torch.distributed.get_rank(tp_group)) * local_vocab
+    if start + local_vocab > unpadded_int:
+        cols = torch.arange(start, start + local_vocab, device=logits.device)
+        logits = logits.masked_fill(cols >= unpadded_int, INKLING2_MASKED_LOGIT)
 
     return logits, bias
 
@@ -641,13 +606,11 @@ def _inkling2_output_layer_forward(
 def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
     """Install embed_norm, bank-shared looped decoder, output softcap, and R3 visit indices."""
     for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        lang_model = getattr(root, "language_model", root)
+        lang_model = unwrap_language_model(chunk)
         cfg = getattr(lang_model, "config", None)
         if cfg is None:
             continue
+        spec = require_inkling2_spec(cfg)
 
         # 1) Embedding RMSNorm (applied BEFORE VLM vision_scatter in TrainerRank!)
         embedding = getattr(lang_model, "embedding", None)
@@ -680,16 +643,7 @@ def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
         # 2) Bank-shared looped decoder + cross-pass message queries + R3 visit indices
         decoder = getattr(lang_model, "decoder", None)
         if decoder is not None:
-            loop_start = getattr(cfg, "inkling2_loop_core_start", None)
-            loop_end = getattr(cfg, "inkling2_loop_core_end", None)
-            loop_passes = int(getattr(cfg, "inkling2_loop_num_passes", 1) or 1)
-            if (
-                loop_start is not None
-                and loop_end is not None
-                and loop_passes > 1
-                and not hasattr(decoder, "message_input_query")
-            ):
-                core_len = int(loop_end) - int(loop_start)
+            if spec.loop is not None and not hasattr(decoder, "message_input_query"):
                 ref_device = (
                     decoder.layers[0].input_layernorm.weight.device
                     if len(decoder.layers) > 0
@@ -697,7 +651,7 @@ def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
                 )
                 mq = nn.Parameter(
                     torch.zeros(
-                        (core_len, 4, int(cfg.hidden_size)),
+                        (spec.loop.core_length, 4, int(cfg.hidden_size)),
                         dtype=torch.float32,
                         device=ref_device,
                     )
@@ -710,32 +664,19 @@ def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
                 decoder.forward = MethodType(_inkling2_decoder_forward, decoder)
                 decoder._inkling2_decoder_patched = True
 
-            # Bind exact logical visit indices to every physical router for per-visit R3 replay
-            spec: Inkling2TextSpec | None = getattr(cfg, "inkling2_spec", None)
-            num_layers = int(getattr(cfg, "num_layers", len(decoder.layers)))
-            if spec is not None:
-                visits_by_layer = {
-                    i: spec.layer_visit_indices(i)
-                    for i in range(spec.num_hidden_layers)
-                }
-            else:
-                schedule = inkling2_visit_schedule(
-                    num_layers=num_layers,
-                    core_start=loop_start,
-                    core_end=loop_end,
-                    num_passes=loop_passes,
-                )
-                visits_by_layer = {i: [] for i in range(num_layers)}  # type: ignore[misc]
-                for step in schedule:
-                    visits_by_layer[step.layer_index].append(step.visit_index)  # type: ignore[attr-defined]
-                visits_by_layer = {k: tuple(v) for k, v in visits_by_layer.items()}
-
-            for layer in decoder.layers:
-                if not isinstance(layer, Inkling2TransformerLayer):
-                    continue
-                router = getattr(getattr(layer, "mlp", None), "router", None)
-                if router is not None and layer.layer_idx in visits_by_layer:
-                    router._art_route_visit_indices = visits_by_layer[layer.layer_idx]
+            # Bind logical visit indices to physical routers only for looped architectures
+            if spec.is_looped:
+                for layer in decoder.layers:
+                    if not isinstance(layer, Inkling2TransformerLayer):
+                        continue
+                    router = getattr(getattr(layer, "mlp", None), "router", None)
+                    if (
+                        router is not None
+                        and 0 <= layer.layer_idx < spec.num_hidden_layers
+                    ):
+                        router._art_route_visit_indices = spec.layer_visit_indices(
+                            layer.layer_idx
+                        )
 
         # 3) Output layer softcap + finite -1e30 padded vocab mask
         output_layer = getattr(lang_model, "output_layer", None)

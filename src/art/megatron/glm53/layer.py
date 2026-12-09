@@ -34,6 +34,18 @@ from art.megatron.glm53.fp8_experts import (
 )
 from art.megatron.glm53.mhc import Glm5NextHyperConnection
 from art.megatron.glm53.offload import notify_glm53_mhc_layer_enter
+from art.megatron.runtime.te_cutlass_grouped_gemm import (
+    expert_tp_group as _expert_tp_group,
+)
+from art.megatron.runtime.te_cutlass_grouped_gemm import (
+    grouped_gemm_bf16 as _grouped_gemm_bf16,
+)
+from art.megatron.runtime.te_cutlass_grouped_gemm import (
+    normalize_m_splits as _shared_normalize_m_splits,
+)
+from art.megatron.runtime.te_cutlass_grouped_gemm import (
+    release_transient_moe_dispatcher_state as _release_transient_moe_dispatcher_state,
+)
 
 GLM53_FP8_EXPERTS_ENV = "ART_GLM53_FP8_EXPERTS"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -266,89 +278,12 @@ def _first_tensor(value: Any) -> Tensor:
     return value[0] if isinstance(value, tuple) else value
 
 
-def _release_transient_moe_dispatcher_state(mlp: Any) -> None:
-    """Release MCore `_HybridEPManager` transient tensor refs after combine.
-
-    MCore `_HybridEPManager.combine` clears `handle` and `num_permuted_tokens`
-    but leaves `token_probs` / `dispatched_probs` (which hold live autograd
-    edges back to the layer's 4-stream mHC `hidden_states`) attached to the
-    persistent manager object. Under full activation recompute across 42 MoE
-    layers, leaving those refs alive pins 2x42 `[S, 1, 4, D]` tensors across
-    backward (+88 GiB at 262K on CP=8, +176 GiB on CP=4).
-    """
-    dispatcher = getattr(mlp, "token_dispatcher", None)
-    comm_manager = getattr(dispatcher, "_comm_manager", None)
-    if comm_manager is None:
-        return
-    for attr in ("token_probs", "dispatched_probs", "routing_map", "tokens_per_expert"):
-        if hasattr(comm_manager, attr):
-            setattr(comm_manager, attr, None)
-
-
 def _normalize_m_splits(
     tokens_per_expert: list[int] | Tensor, num_gemms: int
 ) -> list[int]:
-    if isinstance(tokens_per_expert, Tensor):
-        splits = [int(v) for v in tokens_per_expert.detach().cpu().tolist()]
-    else:
-        splits = [int(v) for v in tokens_per_expert]
-    if len(splits) != num_gemms:
-        raise ValueError(
-            f"FrozenFp8GroupedLinear expected {num_gemms} expert splits, got {len(splits)}."
-        )
-    return splits
-
-
-def _grouped_gemm_bf16(
-    x: Tensor,
-    w_bf16: Tensor,
-    m_splits: list[int],
-    *,
-    trans_w: bool,
-    grad: bool,
-) -> Tensor:
-    """Execute BF16 grouped GEMM via TE CUTLASS on CUDA (or PyTorch loop on CPU).
-
-    - `trans_w=True` (forward): `out[e] = x[e] @ w[e].T` (`x[m_e, K]`, `w[N, K]` -> `out[m_e, N]`, TE layout `"TN"`)
-    - `trans_w=False` (dgrad): `out[e] = x[e] @ w[e]` (`x[m_e, N]`, `w[N, K]` -> `out[m_e, K]`, TE layout `"NN"`)
-    """
-    num_gemms = int(w_bf16.shape[0])
-    out_dim = int(w_bf16.shape[1] if trans_w else w_bf16.shape[2])
-    total_rows = int(x.shape[0])
-    if total_rows == 0 or not any(m_splits):
-        return x.new_zeros((total_rows, out_dim))
-
-    if not x.is_cuda:
-        chunks = torch.split(x, m_splits, dim=0)
-        parts = []
-        for idx, chunk in enumerate(chunks):
-            if chunk.shape[0] == 0:
-                parts.append(chunk.new_empty((0, out_dim)))
-            elif trans_w:
-                parts.append(F.linear(chunk, w_bf16[idx]))
-            else:
-                parts.append(chunk @ w_bf16[idx])
-        return torch.cat(parts, dim=0)
-
-    from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
-
-    x_contig = x.contiguous()
-    out = torch.empty((total_rows, out_dim), device=x.device, dtype=x.dtype)
-    w_list = list(w_bf16.unbind(0))
-    x_list = list(torch.split(x_contig, m_splits, dim=0))
-    out_list = list(torch.split(out, m_splits, dim=0))
-    general_grouped_gemm(
-        w_list,
-        x_list,
-        out_list,
-        [None] * num_gemms,
-        x.dtype,
-        layout="TN" if trans_w else "NN",
-        m_splits=m_splits,
-        grad=grad,
-        single_output=False,
+    return _shared_normalize_m_splits(
+        tokens_per_expert, num_gemms, owner="FrozenFp8GroupedLinear"
     )
-    return out
 
 
 class _FrozenFp8GroupedGemm(torch.autograd.Function):
@@ -532,17 +467,6 @@ class FrozenFp8GroupedLinear(torch.nn.Module):
 
     def backward_dw(self) -> None:
         return None
-
-
-def _expert_tp_group(tp_group: Any | None, pg_collection: Any | None) -> Any | None:
-    """Resolve the expert-TP group the way TE grouped linears do (`pg_collection.expt_tp`).
-
-    `TEGroupedMLP` builds its fc1/fc2 with `pg_collection=` (never `tp_group=`), so
-    ignoring it would silently build unsharded experts under expert tensor parallelism.
-    """
-    if tp_group is not None or pg_collection is None:
-        return tp_group
-    return pg_collection.expt_tp
 
 
 class FrozenFp8ColumnParallelGroupedLinear(FrozenFp8GroupedLinear):

@@ -48,6 +48,28 @@ def _compile_workaround_flags_for_provider(
     return (*flags, _CONTEXT_PARALLEL_ATTENTION_WORKAROUND_FLAG)
 
 
+def install_leaf_decoder_input_preprocess_patch(model_chunks: Sequence[Any]) -> None:
+    """Ensure leaf ``decoder_input`` tensors have ``requires_grad=True`` for frozen embeddings."""
+    from art.megatron.training.model_chunks import unwrap_language_model
+
+    for chunk in model_chunks:
+        gpt = unwrap_language_model(chunk)
+        preprocess = gpt._preprocess
+
+        def preprocess_hook(*args: Any, _preprocess=preprocess, **kwargs: Any):
+            output = list(_preprocess(*args, **kwargs))
+            decoder_input = output[0]
+            if (
+                isinstance(decoder_input, torch.Tensor)
+                and decoder_input.is_leaf
+                and not decoder_input.requires_grad
+            ):
+                decoder_input.requires_grad_(True)
+            return tuple(output)
+
+        gpt._preprocess = preprocess_hook
+
+
 class DefaultDenseHandler:
     key = "default_dense"
     build_gdn_execution_spec = False
@@ -56,6 +78,12 @@ class DefaultDenseHandler:
     cp_supported = True
     native_vllm_lora_status = "disabled"
     trust_remote_code = False
+    supports_lora_layout = False
+
+    def default_lora_layout(self) -> Any:
+        from art.megatron.lora import LoraLayout
+
+        return LoraLayout()
 
     def identity_lora_model_config(self, base_config: Any) -> Any:
         return base_config

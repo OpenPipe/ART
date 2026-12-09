@@ -308,6 +308,13 @@ def route_prefix_cache_lookup(
     return key, toks_np, (ref_owned, lcp)
 
 
+def _router_target_indices(router: Any, layer: int) -> tuple[int, ...]:
+    visit_indices = getattr(router, "_art_route_visit_indices", None)
+    if visit_indices is not None:
+        return tuple(int(v) for v in visit_indices)
+    return (int(layer),)
+
+
 def validate_routes(
     routes: torch.Tensor,
     length: int,
@@ -341,13 +348,7 @@ def validate_routes(
         if topk != router.topk:
             raise ValueError("routed_experts does not match model expert count/top-k")
         num_experts = int(router.config.num_moe_experts)
-        visit_indices = getattr(router, "_art_route_visit_indices", None)
-        target_indices = (
-            tuple(int(v) for v in visit_indices)
-            if visit_indices is not None
-            else (layer,)
-        )
-        for target_layer in target_indices:
+        for target_layer in _router_target_indices(router, layer):
             layer_index = target_layer if target_layer >= 0 else layers + target_layer
             if not 0 <= layer_index < layers:
                 raise IndexError(
@@ -466,12 +467,8 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
         if placeholder is None:
             placeholder = torch.arange(router.topk, dtype=torch.int64)
             placeholder_by_topk[router.topk] = placeholder
-        visit_indices = getattr(router, "_art_route_visit_indices", None)
-        target_indices = (
-            tuple(int(v) for v in visit_indices)
-            if visit_indices is not None
-            else (int(layer),)
-        )
+        target_indices = _router_target_indices(router, layer)
+        multi_visit = len(target_indices) > 1
         for target_idx in target_indices:
             layer_routes = routes[:, target_idx]
             layouts = {}
@@ -496,9 +493,10 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
                 if invalid is not None:
                     indices[invalid] = placeholder
                 layouts[layout] = indices.to(device=device)
-            if visit_indices is not None:
+            if multi_visit:
                 visit_targets.setdefault(id(router), {})[target_idx] = layouts
-            targets.setdefault(id(router), layouts)
+            else:
+                targets[id(router)] = layouts
     return RoutingContext(
         targets,
         visit_targets=visit_targets or None,

@@ -27,7 +27,6 @@ def is_art_adapter_param_name(name: str) -> bool:
             ".gate_attn_lora.",
             ".wk_dv_lora.",
             ".wv_dv_lora.",
-            ".wo_ud_lora.",
         )
     )
 
@@ -60,7 +59,7 @@ def canonical_art_param_name(name: str) -> str:
                 canonical.append(current)
                 i += 2
                 continue
-            if current == "out_proj" and nxt == "linear_proj":
+            if current in {"out_proj", "wo_ud"} and nxt == "linear_proj":
                 canonical.append(current)
                 i += 2
                 continue

@@ -5036,7 +5036,7 @@ class TrainerRank:
                 {"reference_prefix": ref_prefix} if ref_prefix is not None else {}
             )
             num_route_layers = int(
-                getattr(self.runtime.provider, "inkling2_num_layer_visits", None)
+                getattr(self.runtime.provider, "art_num_route_layers", None)
                 or self.runtime.provider.num_layers
             )
             routes = validate_routes(

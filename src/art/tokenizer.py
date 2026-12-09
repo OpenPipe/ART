@@ -63,8 +63,9 @@ def get_tokenizer(
             from tinker_cookbook.tokenizer_utils import (
                 get_tokenizer as get_tml_tokenizer,
             )
-        except ImportError:
-            pass
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tinker_cookbook", "tinker_cookbook.tokenizer_utils"}:
+                raise
         else:
             if revision is not None or kwargs:
                 raise ValueError(

@@ -1,4 +1,4 @@
-"""Stage 1 Megatron trainer support for Thinking Machines Lab's Inkling 2 models."""
+"""Megatron trainer support for Thinking Machines Lab's Inkling 2 models."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from art.megatron.inkling2.spec import (
     INKLING2_LAYER_PREFIX,
     INKLING2_UNEMBED_KEY_PREFIX,
     INKLING2_VISION_START_TOKEN_ID,
+    Inkling2LoopSpec,
     Inkling2QuantFormat,
     Inkling2TextSpec,
     Inkling2VisitStep,
@@ -17,6 +18,7 @@ from art.megatron.inkling2.spec import (
     inkling2_visit_schedule,
     parse_inkling2_hf_quant_config,
     parse_inkling2_text_spec,
+    require_inkling2_spec,
 )
 
 __all__ = [
@@ -26,6 +28,7 @@ __all__ = [
     "INKLING2_LAYER_PREFIX",
     "INKLING2_UNEMBED_KEY_PREFIX",
     "INKLING2_VISION_START_TOKEN_ID",
+    "Inkling2LoopSpec",
     "Inkling2QuantFormat",
     "Inkling2TextSpec",
     "Inkling2VisitStep",
@@ -34,4 +37,5 @@ __all__ = [
     "inkling2_visit_schedule",
     "parse_inkling2_hf_quant_config",
     "parse_inkling2_text_spec",
+    "require_inkling2_spec",
 ]

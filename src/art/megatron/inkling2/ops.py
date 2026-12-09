@@ -22,24 +22,6 @@ import torch.nn.functional as F
 
 ATTN_RES_EPS = 1e-6
 L2_CLIP_EPS = 1e-6
-_RECOMPILE_LIMIT = 512
-_ACCUMULATED_RECOMPILE_LIMIT = 8192
-
-
-def raise_recompile_limits() -> None:
-    """Raise TorchDynamo default recompile limits so recompute threads stay compiled."""
-    try:
-        import torch._dynamo
-    except Exception:
-        return
-    config = torch._dynamo.config
-    for name, limit in (
-        ("recompile_limit", _RECOMPILE_LIMIT),
-        ("accumulated_recompile_limit", _ACCUMULATED_RECOMPILE_LIMIT),
-    ):
-        entry = getattr(config, "_config", {}).get(name)
-        if entry is not None and isinstance(getattr(entry, "default", None), int):
-            entry.default = max(entry.default, limit)
 
 
 def unweighted_rms_norm(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -349,6 +331,33 @@ def compute_prefix_tree_ancestors_and_depths(
     return parent_tok, depths, roots
 
 
+def build_sconv_plan_from_parents(
+    *,
+    group_ids: Tensor,
+    parent_toks_by_row: Sequence[Sequence[int]],
+    width: int,
+    device: torch.device,
+) -> PrefixTreeSconvPlan:
+    """Build CP=1 exact prefix-tree lag table ``[W, S, B]`` from precomputed ``parent_toks``."""
+    batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
+    lags = torch.full((width, seq_len, batch), -1, dtype=torch.int64)
+    g_rows = group_ids.detach().cpu().tolist()
+    for b in range(batch):
+        g_row = g_rows[b]
+        parent_tok = parent_toks_by_row[b]
+        for t in range(seq_len):
+            if int(g_row[t]) < 0:
+                continue
+            cur = t
+            for lag in range(width):
+                lags[lag, t, b] = cur
+                cur = parent_tok[cur] if cur >= 0 else -1
+                if cur < 0:
+                    break
+    lag_sources = lags[:, :, 0] if batch == 1 else lags
+    return PrefixTreeSconvPlan(lag_sources=lag_sources.to(device=device))
+
+
 def build_prefix_tree_sconv_plan(
     *,
     group_ids: Tensor,
@@ -362,29 +371,21 @@ def build_prefix_tree_sconv_plan(
             f"group_ids and parent_ids must be matching 2D [B, S], got {tuple(group_ids.shape)}"
         )
     batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
-    lags = torch.full((width, seq_len, batch), -1, dtype=torch.int64)
     depths_out = torch.zeros((seq_len, batch), dtype=torch.int64)
-
+    parent_toks_by_row: list[list[int]] = []
     for b in range(batch):
         parent_tok, depths, _roots = compute_prefix_tree_ancestors_and_depths(
             group_ids[b], parent_ids[b]
         )
+        parent_toks_by_row.append(parent_tok)
         depths_out[:, b] = torch.tensor(depths, dtype=torch.int64)
-        for t in range(seq_len):
-            if int(group_ids[b, t].item()) < 0:
-                continue
-            cur = t
-            for lag in range(width):
-                lags[lag, t, b] = cur
-                cur = parent_tok[cur] if cur >= 0 else -1
-                if cur < 0:
-                    break
-
-    lag_sources = lags[:, :, 0] if batch == 1 else lags
-    return (
-        PrefixTreeSconvPlan(lag_sources=lag_sources.to(device=device)),
-        depths_out.to(device=device),
+    plan = build_sconv_plan_from_parents(
+        group_ids=group_ids,
+        parent_toks_by_row=parent_toks_by_row,
+        width=width,
+        device=device,
     )
+    return plan, depths_out.to(device=device)
 
 
 def _lagged_simple(x: Tensor, lag: int, positions: Tensor) -> Tensor:
@@ -481,13 +482,13 @@ __all__ = [
     "ShortConvHalo",
     "attn_res_mix",
     "build_prefix_tree_sconv_plan",
+    "build_sconv_plan_from_parents",
     "compute_prefix_tree_ancestors_and_depths",
     "cp_exchange_rows",
     "dynamic_short_conv",
     "l2_clip",
     "length_scaling_tau",
     "message_gate",
-    "raise_recompile_limits",
     "situ_and_mul",
     "static_short_conv",
     "unweighted_rms_norm",
