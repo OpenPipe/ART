@@ -1262,6 +1262,64 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
         )
 
 
+def test_glm5next_block_norm_eps_alignment_and_ieee_fp32_context() -> None:
+    """Verify block norm1/norm2 alignment fails loudly on drift and TF32 restores on error."""
+    from art.megatron.vision import (
+        _align_glm5next_vision_block_norm_eps,
+        _ieee_fp32_compute,
+    )
+
+    good_blocks = [
+        SimpleNamespace(
+            norm1=SimpleNamespace(variance_epsilon=1e-5),
+            norm2=SimpleNamespace(variance_epsilon=1e-5),
+            attn=SimpleNamespace(
+                q_norm=SimpleNamespace(variance_epsilon=1e-5),
+                k_norm=SimpleNamespace(variance_epsilon=1e-5),
+            ),
+        )
+        for _ in range(2)
+    ]
+    good_model = SimpleNamespace(
+        blocks=good_blocks,
+        post_layernorm=SimpleNamespace(variance_epsilon=1e-5),
+    )
+    assert _align_glm5next_vision_block_norm_eps(cast(Any, good_model)) == 4
+    for blk in good_blocks:
+        assert blk.norm1.variance_epsilon == pytest.approx(1e-6)
+        assert blk.norm2.variance_epsilon == pytest.approx(1e-6)
+        assert blk.attn.q_norm.variance_epsilon == pytest.approx(1e-5)
+        assert blk.attn.k_norm.variance_epsilon == pytest.approx(1e-5)
+    assert good_model.post_layernorm.variance_epsilon == pytest.approx(1e-5)
+
+    drifted_model = SimpleNamespace(
+        blocks=[
+            SimpleNamespace(
+                norm1=SimpleNamespace(eps=1e-5),
+                norm2=SimpleNamespace(variance_epsilon=1e-5),
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="missing variance_epsilon"):
+        _align_glm5next_vision_block_norm_eps(cast(Any, drifted_model))
+
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            with _ieee_fp32_compute():
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+                assert torch.backends.cudnn.allow_tf32 is False
+                raise RuntimeError("boom")
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
 # ---------------------------------------------------------------------------
 # 6. End-to-end TrainerRank multimodal forward/backward + SP scatter + zero-overhead text
 # ---------------------------------------------------------------------------

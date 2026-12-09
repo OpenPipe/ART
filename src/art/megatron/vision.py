@@ -60,20 +60,33 @@ def _ieee_fp32_compute() -> Iterator[None]:
 def _align_glm5next_vision_block_norm_eps(
     vision_model: torch.nn.Module,
     eps: float = _GLM5_NEXT_BLOCK_RMS_NORM_EPS,
-) -> None:
+) -> int:
     """Align Glm5NextVisionModel block norm1/norm2 eps to 1e-6 (matching vLLM).
 
     Leaves ``attn.q_norm``, ``attn.k_norm``, and ``post_layernorm`` at their
-    configured ``1e-5`` epsilon.
+    configured ``1e-5`` epsilon. Raises ``RuntimeError`` when ``blocks`` is
+    present and non-empty yet any block is missing ``norm1``/``norm2``
+    ``variance_epsilon`` so upstream ``transformers`` layout drift fails loudly.
     """
     blocks = getattr(vision_model, "blocks", None)
     if blocks is None:
-        return
-    for block in blocks:
+        return 0
+    block_list = list(blocks)
+    if not block_list:
+        return 0
+    aligned = 0
+    for idx, block in enumerate(block_list):
         for attr in ("norm1", "norm2"):
             norm = getattr(block, attr, None)
-            if norm is not None and hasattr(norm, "variance_epsilon"):
-                norm.variance_epsilon = eps
+            if norm is None or not hasattr(norm, "variance_epsilon"):
+                raise RuntimeError(
+                    f"Glm5NextVisionModel.blocks[{idx}].{attr} is missing "
+                    "variance_epsilon; transformers layout drifted from "
+                    "_align_glm5next_vision_block_norm_eps"
+                )
+            norm.variance_epsilon = eps
+            aligned += 1
+    return aligned
 
 
 @dataclass(frozen=True)
