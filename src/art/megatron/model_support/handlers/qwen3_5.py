@@ -301,6 +301,7 @@ class Qwen35BaseHandler(DefaultDenseHandler):
         provider.mtp_num_layers = None
         provider.mtp_loss_scaling_factor = None
         provider.apply_rotary_pos_emb_in_fp32 = True
+        provider.fp32_residual_connection = True
 
     def patch_provider(self, provider: Any, bridge: Any) -> None:
         del bridge
@@ -520,7 +521,6 @@ class Qwen35MoeHandler(Qwen35BaseHandler):
     def configure_provider_for_runtime(self, provider: Any) -> None:
         super().configure_provider_for_runtime(provider)
         provider.moe_shared_expert_overlap = False
-        provider.fp32_residual_connection = True
 
     def collect_layer_families(self, provider: Any) -> list[LayerFamilyInstance]:
         if int(getattr(provider, "num_moe_experts", 0) or 0) <= 0:

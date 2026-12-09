@@ -194,7 +194,7 @@ def test_qwen35_handler_fp32_residual_defaults() -> None:
         apply_rotary_pos_emb_in_fp32=False,
     )
     dense_handler.configure_provider_for_runtime(dense_provider)
-    assert dense_provider.fp32_residual_connection is False
+    assert dense_provider.fp32_residual_connection is True
     assert dense_provider.apply_rotary_pos_emb_in_fp32 is True
 
 
