@@ -9,12 +9,8 @@ import torch.nn.functional as F
 
 from art.megatron.inkling2.lora_vllm import (
     MOE_PROJECTION_SPECS,
-)
-from art.megatron.inkling2.lora_vllm import (
-    inkling2_from_vllm_lora_tensors as _inkling2_from_vllm_lora_tensors,
-)
-from art.megatron.inkling2.lora_vllm import (
-    inkling2_to_vllm_lora_tensors as _inkling2_to_vllm_lora_tensors,
+    inkling2_from_vllm_lora_tensors,
+    inkling2_to_vllm_lora_tensors,
 )
 from art.megatron.inkling2.spec import INKLING2_ATTENTION_TARGETS
 from art.megatron.model_support.handlers.default_dense import (
@@ -308,10 +304,10 @@ class Inkling2Handler(DefaultMoeHandler):
         from art.megatron.inkling2.attention import Inkling2SelfAttention
         from art.megatron.inkling2.lora import (
             add_inkling2_attention_adapter_weights,
-            add_inkling2_lm_head_adapter_weights,
         )
         from art.megatron.weights.adapter_export import (
             add_grouped_moe_adapter_weights,
+            add_lm_head_adapter_weights,
             layer_base_prefix,
         )
 
@@ -333,7 +329,7 @@ class Inkling2Handler(DefaultMoeHandler):
                     add_grouped_moe_adapter_weights(
                         result, layer_prefix=prefix, experts=experts
                     )
-        add_inkling2_lm_head_adapter_weights(result, model_chunks=model_chunks)
+        add_lm_head_adapter_weights(result, model_chunks=model_chunks)
         return result
 
     def expert_packed_lora_groups(self) -> tuple[ExpertPackedLoraGroup, ...]:
@@ -357,7 +353,7 @@ class Inkling2Handler(DefaultMoeHandler):
         *,
         adapter_config: dict[str, Any],
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-        return _inkling2_to_vllm_lora_tensors(tensors, adapter_config=adapter_config)
+        return inkling2_to_vllm_lora_tensors(tensors, adapter_config=adapter_config)
 
     def from_vllm_lora_tensors(
         self,
@@ -365,7 +361,7 @@ class Inkling2Handler(DefaultMoeHandler):
         *,
         adapter_config: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
-        return _inkling2_from_vllm_lora_tensors(tensors, adapter_config=adapter_config)
+        return inkling2_from_vllm_lora_tensors(tensors, adapter_config=adapter_config)
 
 
 def ensure_inkling2_bridge_registered() -> None:
@@ -381,7 +377,5 @@ INKLING2_HANDLER = Inkling2Handler()
 __all__ = [
     "INKLING2_HANDLER",
     "Inkling2Handler",
-    "_inkling2_from_vllm_lora_tensors",
-    "_inkling2_to_vllm_lora_tensors",
     "ensure_inkling2_bridge_registered",
 ]

@@ -172,9 +172,7 @@ def test_spec_parsing_quant_config_and_exact_lora_param_counts(tmp_path: Path) -
 
     schedule = inkling2_visit_schedule(
         num_layers=mini.num_hidden_layers,
-        core_start=mini.loop_core_start,
-        core_end=mini.loop_core_end,
-        num_passes=mini.loop_num_passes,
+        loop=mini.loop,
     )
     assert len(schedule) == 48
     assert [v.layer_index for v in schedule[:6]] == [0, 1, 2, 3, 4, 5]

@@ -41,7 +41,6 @@ from art.megatron.lora import (
     build_lm_head_lora,
 )
 from art.megatron.training.model_chunks import unwrap_language_model
-from art.megatron.weights.adapter_export import add_lm_head_adapter_weights
 
 INKLING2_ATTN_COLUMN_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("wq_du", "wq_du_lora", "wq_du"),
@@ -196,18 +195,9 @@ def add_inkling2_attention_adapter_weights(
         ]
 
 
-def add_inkling2_lm_head_adapter_weights(
-    adapter_weights_by_base: dict[str, list[Any]],
-    *,
-    model_chunks: Sequence[Any],
-) -> None:
-    add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
-
-
 __all__ = [
     "INKLING2_ATTN_COLUMN_TARGETS",
     "add_inkling2_attention_adapter_weights",
-    "add_inkling2_lm_head_adapter_weights",
     "apply_inkling2_attention_lora",
     "apply_inkling2_lm_head_lora",
     "inkling2_adapter_layer_prefix",

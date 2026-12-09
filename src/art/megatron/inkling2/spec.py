@@ -134,26 +134,6 @@ class Inkling2TextSpec:
         return self.loop is not None
 
     @property
-    def loop_core_start(self) -> int | None:
-        return None if self.loop is None else self.loop.core_start
-
-    @property
-    def loop_core_end(self) -> int | None:
-        return None if self.loop is None else self.loop.core_end
-
-    @property
-    def loop_num_passes(self) -> int:
-        return 1 if self.loop is None else self.loop.num_passes
-
-    @property
-    def loop_gate_rank(self) -> int:
-        return 0 if self.loop is None else self.loop.gate_rank
-
-    @property
-    def loop_core_length(self) -> int:
-        return 0 if self.loop is None else self.loop.core_length
-
-    @property
     def num_layer_visits(self) -> int:
         if self.loop is None:
             return self.num_hidden_layers
@@ -165,9 +145,7 @@ class Inkling2TextSpec:
     def visit_schedule(self) -> tuple[Inkling2VisitStep, ...]:
         return inkling2_visit_schedule(
             num_layers=self.num_hidden_layers,
-            core_start=self.loop_core_start,
-            core_end=self.loop_core_end,
-            num_passes=self.loop_num_passes,
+            loop=self.loop,
         )
 
     def layer_visit_indices(self, layer_idx: int) -> tuple[int, ...]:
@@ -206,9 +184,7 @@ def require_inkling2_spec(config: Any) -> Inkling2TextSpec:
 def inkling2_visit_schedule(
     *,
     num_layers: int,
-    core_start: int | None = None,
-    core_end: int | None = None,
-    num_passes: int = 1,
+    loop: Inkling2LoopSpec | None = None,
 ) -> tuple[Inkling2VisitStep, ...]:
     """Return ordered execution visits ``0..num_layer_visits-1``.
 
@@ -218,18 +194,18 @@ def inkling2_visit_schedule(
     - Coda ``i in 18..23`` -> visit ``i + 24`` (``pass_index=0``)
     Total = 48 visits, strictly matching ``[i, i + 12, i + 24]`` for core layers.
     """
-    if core_start is None or core_end is None or num_passes <= 1:
+    if loop is None:
         return tuple(
             Inkling2VisitStep(visit_index=i, layer_index=i, pass_index=0)
             for i in range(num_layers)
         )
-    if not (0 <= core_start < core_end <= num_layers):
+    if loop.core_end > num_layers:
         raise ValueError(
-            f"Invalid Inkling2 loop range [{core_start}, {core_end}) for num_layers={num_layers}"
+            f"Invalid Inkling2 loop range [{loop.core_start}, {loop.core_end}) for num_layers={num_layers}"
         )
-    core_len = core_end - core_start
+    core_len = loop.core_length
     steps: list[Inkling2VisitStep] = []
-    for layer_idx in range(core_start):
+    for layer_idx in range(loop.core_start):
         steps.append(
             Inkling2VisitStep(
                 visit_index=layer_idx,
@@ -237,8 +213,8 @@ def inkling2_visit_schedule(
                 pass_index=0,
             )
         )
-    for pass_idx in range(num_passes):
-        for offset, layer_idx in enumerate(range(core_start, core_end)):
+    for pass_idx in range(loop.num_passes):
+        for offset, layer_idx in enumerate(range(loop.core_start, loop.core_end)):
             steps.append(
                 Inkling2VisitStep(
                     visit_index=layer_idx + pass_idx * core_len,
@@ -247,8 +223,8 @@ def inkling2_visit_schedule(
                     loop_layer_index=offset,
                 )
             )
-    extra_visits = (num_passes - 1) * core_len
-    for layer_idx in range(core_end, num_layers):
+    extra_visits = (loop.num_passes - 1) * core_len
+    for layer_idx in range(loop.core_end, num_layers):
         steps.append(
             Inkling2VisitStep(
                 visit_index=layer_idx + extra_visits,

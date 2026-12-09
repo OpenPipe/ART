@@ -31,11 +31,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from art.megatron.inkling2.flex_attention import (
-    _BLACKWELL_BACKWARD_KERNEL_OPTIONS,
-    flex_padded_length,
-    relative_sink_flex_attention,
-)
+from art.megatron.inkling2.flex_attention import relative_sink_flex_attention
 from art.megatron.inkling2.ops import (
     PrefixTreeSconvPlan,
     dynamic_short_conv,
@@ -44,14 +40,7 @@ from art.megatron.inkling2.ops import (
     static_short_conv,
     unweighted_rms_norm,
 )
-from art.megatron.inkling2.prefix_tree import (
-    CpKvExchangePlan,
-    Inkling2PrefixTreeState,
-    build_inkling2_context_parallel_state,
-    build_inkling2_prefix_tree_state,
-    require_inkling2_state,
-    resolve_inkling2_state,
-)
+from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
 from art.megatron.inkling2.spec import require_inkling2_spec
 
 
@@ -382,15 +371,4 @@ class Inkling2SelfAttention(MegatronModule):
         return out
 
 
-__all__ = [
-    "_BLACKWELL_BACKWARD_KERNEL_OPTIONS",
-    "CpKvExchangePlan",
-    "Inkling2PrefixTreeState",
-    "Inkling2SelfAttention",
-    "build_inkling2_context_parallel_state",
-    "build_inkling2_prefix_tree_state",
-    "flex_padded_length",
-    "relative_sink_flex_attention",
-    "require_inkling2_state",
-    "resolve_inkling2_state",
-]
+__all__ = ["Inkling2SelfAttention"]

@@ -17,11 +17,8 @@ from art.megatron.inkling2.quant_dequant import (
     MXFP8_BLOCK_SIZE,
     NVFP4_BLOCK_SIZE,
     StaticScratchPool,
-    deinterleave_w13,
     dequant_mxfp8_3d_to_bf16,
-    dequant_mxfp8_reference,
     dequant_nvfp4_3d_to_bf16,
-    dequant_nvfp4_reference,
 )
 from art.megatron.runtime.te_cutlass_grouped_gemm import (
     expert_tp_group,
@@ -435,13 +432,4 @@ __all__ = [
     "FrozenQuantGroupedLinear",
     "FrozenQuantRowParallelGroupedLinear",
     "FrozenQuantTEGroupedMLP",
-    "MXFP8_BLOCK_SIZE",
-    "NVFP4_BLOCK_SIZE",
-    "StaticScratchPool",
-    "_GLOBAL_INKLING2_SCRATCH_POOL",
-    "deinterleave_w13",
-    "dequant_mxfp8_3d_to_bf16",
-    "dequant_mxfp8_reference",
-    "dequant_nvfp4_3d_to_bf16",
-    "dequant_nvfp4_reference",
 ]
