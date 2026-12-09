@@ -477,47 +477,207 @@ def ensure_dsv41_hf_config_registered() -> tuple[type[Any], type[Any]]:
     return DeepseekV41Config, DeepseekV41ForCausalLM
 
 
+def build_dsv41_megatron_context_parallel_profile(config: Any) -> Any:
+    """Build ART's `ContextParallelWorkloadProfile` for DeepSeek-V4.1-Flash."""
+    from art.megatron.context_parallel.types import (
+        ContextParallelStageWorkProfile,
+        ContextParallelWorkloadProfile,
+    )
+    from art.megatron.dsv41.layer import parse_dsv41_mhc_offload_layers
+
+    dsv41 = getattr(config, "dsv41_config", None)
+    if not isinstance(dsv41, Dsv41Config):
+        dsv41 = Dsv41Config(
+            num_hidden_layers=int(getattr(config, "num_layers", 40)),
+            hidden_size=int(getattr(config, "hidden_size", 5120)),
+        )
+    forward_executions = (
+        2 if getattr(config, "recompute_granularity", None) == "full" else 1
+    )
+    num_layers = dsv41.num_hidden_layers
+    hidden = dsv41.hidden_size
+    heads = dsv41.num_attention_heads
+    head_dim = dsv41.head_dim
+    q_rank = dsv41.q_lora_rank
+    wo_b_in = dsv41.wo_b_in_features
+    inter = dsv41.moe_intermediate_size
+    experts = dsv41.n_routed_experts
+    hc_mult = dsv41.hc_mult
+    topk = dsv41.total_sparse_topk
+    idx_heads = dsv41.index_n_heads
+    idx_dim = dsv41.index_head_dim
+    pp_size = int(getattr(config, "pipeline_model_parallel_size", 1) or 1)
+    layers_per_stage = max(1, num_layers // pp_size)
+
+    def _flops(in_f: int, out_f: int) -> int:
+        return 2 * in_f * out_f * (forward_executions + 1)
+
+    attn_proj = (
+        _flops(hidden, q_rank)
+        + _flops(q_rank, heads * head_dim)
+        + _flops(hidden, head_dim)
+        + _flops(heads * head_dim // dsv41.o_groups, wo_b_in)
+        + _flops(wo_b_in, hidden)
+    )
+    sparse_attn = 2 * (forward_executions + 2) * heads * topk * (2 * head_dim)
+    moe_local = (
+        _flops(hidden, experts) + _flops(hidden, 2 * inter) + _flops(inter, hidden)
+    )
+    idx_proj = (
+        2 * forward_executions * (q_rank * idx_heads * idx_dim + hidden * idx_heads)
+    )
+    idx_pair = max(1, forward_executions * idx_heads * (2 * idx_dim + 3))
+
+    kv_sources = set(dsv41.kv_source_layer_ids)
+    idx_sources = set(dsv41.index_source_layer_ids)
+    stages = []
+    for pp_rank in range(pp_size):
+        start = pp_rank * layers_per_stage
+        end = (
+            num_layers
+            if pp_rank == pp_size - 1
+            else min(num_layers, start + layers_per_stage)
+        )
+        stage_layers = end - start
+        stage_kv_src = sum(1 for lid in range(start, end) if lid in kv_sources)
+        stage_idx_src = sum(1 for lid in range(start, end) if lid in idx_sources)
+        offloaded = parse_dsv41_mhc_offload_layers(stage_layers, is_cuda=True)
+        resident = max(1, stage_layers - offloaded)
+        checkpoint_bytes = resident * hc_mult * hidden * 2
+        sparse_query_workspace = 4 * heads * head_dim * 2 + 2 * heads * 4 + topk * 4
+        stages.append(
+            ContextParallelStageWorkProfile(
+                physical_pipeline_rank=pp_rank,
+                query_flops_per_token=(
+                    stage_layers * (attn_proj + sparse_attn + moe_local)
+                    + stage_idx_src * idx_proj
+                ),
+                tile_pair_flops=stage_idx_src * idx_pair,
+                k_hbm_bytes_per_token=stage_kv_src * head_dim * 16,
+                k_fetch_bytes_per_token=stage_kv_src * (head_dim + idx_dim) * 2,
+                dkv_reduce_bytes_per_token=stage_kv_src * head_dim * 2,
+                query_memory_bytes_per_token=checkpoint_bytes + sparse_query_workspace,
+                k_memory_bytes_per_token=head_dim * 16,
+            )
+        )
+    return ContextParallelWorkloadProfile(
+        stages=tuple(stages),
+        query_tile_size=max(1, 128 // max(1, idx_heads)),
+        key_tile_size=64,
+        indexer_score_workspace_elements=(256 * 1024 * 1024) // 8,
+        indexer_max_k_tokens=32 * 1024,
+    )
+
+
+def _replace_moe_submodules(builder: Any, **changes: Any) -> Any:
+    """Copy a Megatron `MoELayer` builder replacing submodules (supports `ModuleSpec` & `partial`)."""
+    from copy import copy
+    from dataclasses import replace
+    from functools import partial
+
+    from megatron.core.transformer.spec_utils import ModuleSpec
+
+    if isinstance(builder, ModuleSpec):
+        rebuilt = copy(builder)
+        rebuilt.submodules = replace(builder.submodules, **changes)
+        return rebuilt
+    if isinstance(builder, partial) and "submodules" in builder.keywords:
+        submodules = replace(builder.keywords["submodules"], **changes)
+        return partial(
+            builder.func,
+            *builder.args,
+            **{**builder.keywords, "submodules": submodules},
+        )
+    raise TypeError(
+        f"DeepSeek-V4.1 expects a Megatron MoELayer builder with submodules, got {builder!r}."
+    )
+
+
+def _retarget_experts_builder(experts: Any, target_cls: type[Any]) -> Any:
+    from copy import copy
+    from functools import partial
+
+    from megatron.core.transformer.spec_utils import ModuleSpec
+
+    if isinstance(experts, ModuleSpec):
+        rebuilt = copy(experts)
+        rebuilt.module = target_cls
+        return rebuilt
+    if isinstance(experts, partial):
+        return partial(target_cls, *experts.args, **experts.keywords)
+    return target_cls
+
+
 def get_dsv41_decoder_block_spec(
     config: Any,
     vp_stage: int | None = None,
 ) -> Any:
-    """Build Megatron `TransformerBlockSubmodules` for DeepSeek-V4.1-Flash."""
+    """Build native Megatron `TransformerBlockSubmodules` for DeepSeek-V4.1-Flash.
+
+    Builds directly from `get_gpt_decoder_block_spec` so Megatron constructs real
+    `MoELayer`s (with HybridEP / AllToAll token dispatchers, `Dsv41MegatronRouter`
+    supporting `routing_replay.py`, `FrozenMxfp4MegatronTEGroupedMLP`, and clamped
+    `SharedExpertMLP`) wrapped inside `Dsv41MegatronTransformerLayer` +
+    `Dsv41MegatronAttention` + `Dsv41MegatronFinalNorm`.
+    """
+    from copy import deepcopy
+
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.identity_op import IdentityOp
     from megatron.core.transformer.spec_utils import ModuleSpec
-    from megatron.core.transformer.transformer_block import (
-        TransformerBlockSubmodules,
-        get_num_layers_to_build,
-    )
-    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
 
-    from art.megatron.dsv41.attention import Dsv41Attention
-    from art.megatron.dsv41.layer import (
-        Dsv41FinalNorm,
-        Dsv41MoELayer,
-        Dsv41RMSNorm,
-        Dsv41TransformerLayer,
+    from art.megatron.dsv41.megatron_integration import get_dsv41_megatron_classes
+    from art.megatron.dsv41.mxfp4_experts import (
+        get_frozen_mxfp4_megatron_te_grouped_mlp_cls,
     )
 
-    num_layers_to_build = get_num_layers_to_build(config, vp_stage=vp_stage)
-    layer_spec = ModuleSpec(
-        module=Dsv41TransformerLayer,
-        submodules=TransformerLayerSubmodules(
-            input_layernorm=ModuleSpec(module=Dsv41RMSNorm),
-            self_attention=ModuleSpec(
-                module=Dsv41Attention,
-                params={"attn_mask_type": AttnMaskType.causal},
+    try:
+        import transformer_engine  # noqa: F401
+
+        have_te = True
+    except (ImportError, ModuleNotFoundError):
+        have_te = False
+
+    config.moe_layer_freq = [1] * int(config.num_layers)
+    block_spec = deepcopy(
+        get_gpt_decoder_block_spec(
+            config,
+            use_transformer_engine=have_te,
+            normalization="RMSNorm",
+            vp_stage=vp_stage,
+        )
+    )
+    classes = get_dsv41_megatron_classes()
+    frozen_mxfp4_mlp_cls = get_frozen_mxfp4_megatron_te_grouped_mlp_cls()
+
+    block_spec.layer_norm = classes["Dsv41MegatronFinalNorm"]
+    block_spec.layer_specs = [
+        deepcopy(layer_spec) for layer_spec in (block_spec.layer_specs or ())
+    ]
+    for layer_spec in block_spec.layer_specs:
+        layer_spec.module = classes["Dsv41MegatronTransformerLayer"]
+        submodules = cast(Any, layer_spec.submodules)
+        submodules.input_layernorm = classes["Dsv41MegatronRMSNorm"]
+        submodules.pre_mlp_layernorm = classes["Dsv41MegatronRMSNorm"]
+        submodules.self_attention = ModuleSpec(
+            module=classes["Dsv41MegatronAttention"],
+            params={"attn_mask_type": AttnMaskType.causal},
+            metainfo={"fuse_input_layernorm": False},
+        )
+        mlp_builder = submodules.mlp
+        mlp_submodules = (
+            mlp_builder.submodules
+            if isinstance(mlp_builder, ModuleSpec)
+            else mlp_builder.keywords["submodules"]
+        )
+        submodules.mlp = _replace_moe_submodules(
+            mlp_builder,
+            router=classes["Dsv41MegatronRouter"],
+            experts=_retarget_experts_builder(
+                mlp_submodules.experts, frozen_mxfp4_mlp_cls
             ),
-            self_attn_bda=IdentityOp,
-            pre_mlp_layernorm=ModuleSpec(module=Dsv41RMSNorm),
-            mlp=ModuleSpec(module=Dsv41MoELayer),
-            mlp_bda=IdentityOp,
-        ),
-    )
-    return TransformerBlockSubmodules(
-        layer_specs=[layer_spec] * num_layers_to_build,
-        layer_norm=Dsv41FinalNorm,
-    )
+        )
+    return block_spec
 
 
 __all__ = [
@@ -525,6 +685,7 @@ __all__ = [
     "Dsv41Config",
     "Dsv41ContextParallelProfile",
     "build_dsv41_context_parallel_profile",
+    "build_dsv41_megatron_context_parallel_profile",
     "ensure_dsv41_hf_config_registered",
     "get_dsv41_decoder_block_spec",
 ]

@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import Any, Mapping, Sequence, cast
 
 import torch
 from torch import Tensor
@@ -106,6 +106,79 @@ def _maybe_dequant_dense(
     return weight.to(device=target_device, dtype=target_dtype)
 
 
+def _unwrap_model_root(model: Any) -> Any:
+    root = model
+    while hasattr(root, "module"):
+        root = root.module
+    return getattr(root, "language_model", root)
+
+
+def _resolve_dsv41_config_from_model(model: Any) -> Dsv41Config:
+    root = _unwrap_model_root(model)
+    cfg = getattr(root, "dsv41_config", None)
+    if isinstance(cfg, Dsv41Config):
+        return cfg
+    mcfg = getattr(root, "config", None)
+    if mcfg is not None:
+        cfg = getattr(mcfg, "dsv41_config", None)
+        if isinstance(cfg, Dsv41Config):
+            return cfg
+    decoder = getattr(root, "decoder", root)
+    layers = getattr(decoder, "layers", ())
+    if layers and isinstance(getattr(layers[0], "dsv41_config", None), Dsv41Config):
+        return cast(Dsv41Config, layers[0].dsv41_config)
+    raise ValueError(f"Cannot resolve Dsv41Config from model {type(model).__name__}")
+
+
+def _resolve_model_layers(model: Any) -> dict[int, Any]:
+    root = _unwrap_model_root(model)
+    decoder = getattr(root, "decoder", root)
+    layers = getattr(decoder, "layers", ())
+    return {
+        int(
+            getattr(layer, "layer_id", int(getattr(layer, "layer_number", idx + 1)) - 1)
+        ): layer
+        for idx, layer in enumerate(layers)
+    }
+
+
+def _resolve_embed_weight(model: Any) -> Tensor | None:
+    root = _unwrap_model_root(model)
+    emb = getattr(root, "embed", None)
+    if emb is not None and hasattr(emb, "weight"):
+        return cast(Tensor, emb.weight)
+    embedding = getattr(root, "embedding", None)
+    if embedding is not None:
+        we = getattr(embedding, "word_embeddings", None)
+        if we is not None and hasattr(we, "weight"):
+            return cast(Tensor, we.weight)
+    return None
+
+
+def _resolve_final_norm_weight(model: Any) -> Tensor | None:
+    root = _unwrap_model_root(model)
+    decoder = getattr(root, "decoder", None)
+    fn = getattr(decoder, "final_layernorm", None) if decoder is not None else None
+    if fn is None:
+        fn = getattr(root, "norm", None)
+    if fn is None:
+        return None
+    if hasattr(fn, "weight"):
+        return cast(Tensor, fn.weight)
+    inner = getattr(fn, "norm", None)
+    if inner is not None and hasattr(inner, "weight"):
+        return cast(Tensor, inner.weight)
+    return None
+
+
+def _resolve_output_layer_weight(model: Any) -> Tensor | None:
+    root = _unwrap_model_root(model)
+    out = getattr(root, "output_layer", None)
+    if out is not None and hasattr(out, "weight"):
+        return cast(Tensor, out.weight)
+    return None
+
+
 def load_dsv41_checkpoint_into_model(
     model: Any,
     model_dir: str | Path,
@@ -117,14 +190,25 @@ def load_dsv41_checkpoint_into_model(
     engram_shm_names: Mapping[int, tuple[str, str]] | None = None,
     device: torch.device | None = None,
 ) -> tuple[Dsv41LoadSummary, dict[int, HostEngramTable]]:
-    """Stream-load DeepSeek-V4.1 safetensors shards directly into `Dsv41Model` per EP rank.
+    """Stream-load DeepSeek-V4.1 safetensors shards directly into `GPTModel` or `Dsv41Model` per EP rank.
 
     Returns `(summary, engram_tables_by_layer)`.
     """
     from safetensors import safe_open
 
+    from art.megatron.dsv41.engram import EngramLayout
+    from art.megatron.dsv41.megatron_integration import attach_engram_tables_to_decoder
+
     root = Path(model_dir)
-    cfg: Dsv41Config = model.dsv41_config
+    cfg = _resolve_dsv41_config_from_model(model)
+    layer_by_id = _resolve_model_layers(model)
+    embed_weight = _resolve_embed_weight(model)
+    final_norm_weight = _resolve_final_norm_weight(model)
+    output_layer_weight = _resolve_output_layer_weight(model)
+    engram_layout = getattr(_unwrap_model_root(model), "engram_layout", None)
+    if not isinstance(engram_layout, EngramLayout):
+        engram_layout = EngramLayout.from_config(cfg)
+
     weight_map = load_safetensors_weight_map(root)
     target_device = device if device is not None else next(model.parameters()).device
     block_size = cfg.dense_block_size
@@ -155,7 +239,7 @@ def load_dsv41_checkpoint_into_model(
         # Skip MTP or out-of-range layers cleanly.
         if key.startswith("layers."):
             layer_id = int(key.split(".")[1])
-            if layer_id >= cfg.num_hidden_layers:
+            if layer_id >= cfg.num_hidden_layers or layer_id not in layer_by_id:
                 summary.skipped_keys += 1
                 continue
         shard_to_keys.setdefault(shard, []).append(key)
@@ -172,9 +256,11 @@ def load_dsv41_checkpoint_into_model(
             return tmp_fh.get_tensor(key)
 
     def _copy_dense_linear(
-        lin: torch.nn.Linear,
+        lin: Any,
         w_key: str,
         s_key: str | None = None,
+        *,
+        row_slice: slice | None = None,
     ) -> None:
         w = _get_tensor(w_key)
         s = _get_tensor(s_key) if s_key is not None and s_key in weight_map else None
@@ -186,7 +272,10 @@ def load_dsv41_checkpoint_into_model(
             target_device=target_device,
         )
         with torch.no_grad():
-            lin.weight.copy_(deq)
+            if row_slice is None:
+                lin.weight.copy_(deq)
+            else:
+                lin.weight[row_slice].copy_(deq)
         summary.loaded_dense_tensors += 1
 
     # Stream shard-by-shard.
@@ -197,35 +286,36 @@ def load_dsv41_checkpoint_into_model(
                 for key in keys:
                     if key.endswith(".scale"):
                         continue
-                    if key == "embed.weight":
+                    if key == "embed.weight" and embed_weight is not None:
                         with torch.no_grad():
-                            model.embed.weight.copy_(
+                            embed_weight.copy_(
                                 fh.get_tensor(key).to(
-                                    device=target_device, dtype=model.embed.weight.dtype
+                                    device=target_device, dtype=embed_weight.dtype
                                 )
                             )
                         summary.loaded_dense_tensors += 1
-                    elif key == "norm.weight":
+                    elif key == "norm.weight" and final_norm_weight is not None:
                         with torch.no_grad():
-                            model.norm.norm.weight.copy_(
+                            final_norm_weight.copy_(
                                 fh.get_tensor(key).to(
                                     device=target_device,
-                                    dtype=model.norm.norm.weight.dtype,
+                                    dtype=final_norm_weight.dtype,
                                 )
                             )
                         summary.loaded_dense_tensors += 1
-                    elif key == "head.weight":
+                    elif key == "head.weight" and output_layer_weight is not None:
                         with torch.no_grad():
-                            model.output_layer.weight.copy_(
+                            output_layer_weight.copy_(
                                 fh.get_tensor(key).to(
                                     device=target_device,
-                                    dtype=model.output_layer.weight.dtype,
+                                    dtype=output_layer_weight.dtype,
                                 )
                             )
                         summary.loaded_dense_tensors += 1
                     elif key.startswith("layers."):
                         _load_layer_key(
-                            model=model,
+                            cfg=cfg,
+                            layer_by_id=layer_by_id,
                             key=key,
                             local_start=local_start,
                             local_end=local_end,
@@ -241,10 +331,10 @@ def load_dsv41_checkpoint_into_model(
     engram_tables: dict[int, HostEngramTable] = {}
     if load_engram:
         for layer_id in cfg.engram_layer_ids:
-            if layer_id not in engram_embed_keys:
+            if layer_id not in engram_embed_keys or layer_id not in layer_by_id:
                 continue
             w_key, s_key = engram_embed_keys[layer_id]
-            num_emb = model.engram_layout.num_embeddings_by_layer[layer_id]
+            num_emb = engram_layout.num_embeddings_by_layer[layer_id]
             if engram_shm_names is not None and layer_id in engram_shm_names:
                 w_shm, s_shm = engram_shm_names[layer_id]
                 table = HostEngramTable.attach_shm(
@@ -265,14 +355,18 @@ def load_dsv41_checkpoint_into_model(
                 table = HostEngramTable.from_tensors(w_t, s_t)
             engram_tables[layer_id] = table
             summary.loaded_engram_tables += 1
-        model.attach_engram_tables(engram_tables)
+        if hasattr(model, "attach_engram_tables"):
+            model.attach_engram_tables(engram_tables)
+        else:
+            attach_engram_tables_to_decoder(model, engram_tables)
 
     return summary, engram_tables
 
 
 def _load_layer_key(
     *,
-    model: Any,
+    cfg: Dsv41Config,
+    layer_by_id: Mapping[int, Any],
     key: str,
     local_start: int,
     local_end: int,
@@ -283,20 +377,28 @@ def _load_layer_key(
 ) -> None:
     parts = key.split(".")
     layer_id = int(parts[1])
-    layer = model.layers[layer_id]
+    layer = layer_by_id.get(layer_id)
+    if layer is None:
+        return
     sub = ".".join(parts[2:])
     scale_key = key[:-7] + ".scale" if key.endswith(".weight") else None
 
-    def _copy_param(param: torch.nn.Parameter) -> None:
+    def _copy_param(param: Tensor) -> None:
         with torch.no_grad():
             param.copy_(get_tensor(key).to(device=target_device, dtype=param.dtype))
         summary.loaded_dense_tensors += 1
 
-    # Norms & Single-Pass mHC parameters
+    # Norms & Single-Pass mHC parameters (supports both Megatron & standalone layer names)
     if sub == "attn_norm.weight":
-        _copy_param(layer.attn_norm.weight)
+        norm_mod = getattr(layer, "input_layernorm", None) or getattr(
+            layer, "attn_norm"
+        )
+        _copy_param(norm_mod.weight)
     elif sub == "ffn_norm.weight":
-        _copy_param(layer.ffn_norm.weight)
+        norm_mod = getattr(layer, "pre_mlp_layernorm", None) or getattr(
+            layer, "ffn_norm"
+        )
+        _copy_param(norm_mod.weight)
     elif sub == "hc_attn_fn":
         _copy_param(layer.hc_attn.fn)
     elif sub == "hc_attn_base":
@@ -369,11 +471,23 @@ def _load_layer_key(
         _copy_param(layer.engram.q_weight)
     elif sub == "engram.k_weight" and layer.engram is not None:
         _copy_param(layer.engram.k_weight)
-    # MoE Router
+    # MoE Router (supports both Megatron TopKRouter and standalone Dsv41Router)
     elif sub == "ffn.gate.weight":
         _copy_param(layer.mlp.router.weight)
     elif sub == "ffn.gate.bias":
-        _copy_param(layer.mlp.router.bias)
+        router = layer.mlp.router
+        val = get_tensor(key).to(device=target_device, dtype=torch.float32)
+        with torch.no_grad():
+            e_bias = router._buffers.get("e_score_correction_bias")
+            if isinstance(e_bias, Tensor):
+                e_bias.copy_(val)
+            exp_bias = router._buffers.get("expert_bias")
+            if isinstance(exp_bias, Tensor):
+                exp_bias.copy_(val)
+            raw_bias = router._parameters.get("bias")
+            if isinstance(raw_bias, Tensor):
+                raw_bias.copy_(val)
+        summary.loaded_dense_tensors += 1
     elif sub == "ffn.gate.bias_vl":
         layer.mlp.router.register_buffer(
             "bias_vl",
@@ -381,14 +495,29 @@ def _load_layer_key(
             persistent=False,
         )
         summary.loaded_dense_tensors += 1
-    # Shared Experts
+    # Shared Experts (Megatron SharedExpertMLP uses linear_fc1=[w1;w3]/linear_fc2=w2;
+    # standalone Dsv41SharedExpertMLP uses w1/w3/w2)
     elif sub in (
         "ffn.shared_experts.w1.weight",
         "ffn.shared_experts.w2.weight",
         "ffn.shared_experts.w3.weight",
     ):
         proj = parts[4]
-        copy_dense_linear(getattr(layer.mlp.shared_experts, proj), key, scale_key)
+        shared = layer.mlp.shared_experts
+        inter = cfg.moe_intermediate_size
+        if hasattr(shared, "linear_fc1") and hasattr(shared, "linear_fc2"):
+            if proj == "w1":
+                copy_dense_linear(
+                    shared.linear_fc1, key, scale_key, row_slice=slice(0, inter)
+                )
+            elif proj == "w3":
+                copy_dense_linear(
+                    shared.linear_fc1, key, scale_key, row_slice=slice(inter, 2 * inter)
+                )
+            elif proj == "w2":
+                copy_dense_linear(shared.linear_fc2, key, scale_key)
+        else:
+            copy_dense_linear(getattr(shared, proj), key, scale_key)
     # Routed MXFP4 Experts (stream ONLY local EP slice directly into frozen MXFP4!)
     elif sub.startswith("ffn.experts.") and key.endswith(".weight"):
         global_e = int(parts[4])
@@ -400,7 +529,7 @@ def _load_layer_key(
         assert scale_key is not None
         scale = get_tensor(scale_key)
         experts = layer.mlp.experts
-        inter = model.dsv41_config.moe_intermediate_size
+        inter = cfg.moe_intermediate_size
         if proj == "w1":
             fc1 = cast(FrozenMxfp4GroupedLinear, experts.linear_fc1)
             fc1.load_expert_mxfp4(local_e, packed, scale, row_slice=slice(0, inter))
@@ -413,6 +542,114 @@ def _load_layer_key(
             fc2 = cast(FrozenMxfp4GroupedLinear, experts.linear_fc2)
             fc2.load_expert_mxfp4(local_e, packed, scale)
         summary.loaded_mxfp4_expert_tensors += 1
+
+
+def _resolve_hf_pretrained_dir(hf_pretrained: Any) -> Path:
+    """Resolve local checkpoint directory from Megatron-Bridge's `hf_pretrained` object."""
+    state = getattr(hf_pretrained, "state", None)
+    source = getattr(state, "source", None) if state is not None else None
+    src_path = getattr(source, "path", None) if source is not None else None
+    if src_path is not None and Path(src_path).is_dir():
+        return Path(src_path)
+    model_name = getattr(hf_pretrained, "model_name_or_path", None)
+    if model_name is not None and Path(str(model_name)).is_dir():
+        return Path(str(model_name))
+    if model_name is not None:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(str(model_name), local_files_only=False))
+    raise FileNotFoundError(
+        "Cannot resolve local checkpoint directory from hf_pretrained for DeepSeek-V4.1."
+    )
+
+
+def _coordinate_node_engram_shm_load(
+    model_dir: Path,
+    cfg: Dsv41Config,
+    layer_ids: Sequence[int],
+) -> dict[int, HostEngramTable]:
+    """Load each Engram table ONCE per node into POSIX `SharedMemory`, attached by all local ranks."""
+    import os
+
+    import torch.distributed as dist
+
+    from art.megatron.dsv41.engram import EngramLayout
+
+    weight_map = load_safetensors_weight_map(model_dir)
+    layout = EngramLayout.from_config(cfg)
+    needed = [
+        lid
+        for lid in cfg.engram_layer_ids
+        if lid in layer_ids
+        and f"layers.{lid}.engram.embed.weight" in weight_map
+        and f"layers.{lid}.engram.embed.scale" in weight_map
+    ]
+    if not needed:
+        return {}
+
+    is_dist = (
+        dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    )
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if not is_dist or local_world <= 1:
+        tables: dict[int, HostEngramTable] = {}
+        for lid in needed:
+            t = HostEngramTable.create_shm(
+                layout.num_embeddings_by_layer[lid], cfg.engram_head_dim
+            )
+            t.load_from_safetensors(
+                model_dir,
+                f"layers.{lid}.engram.embed.weight",
+                f"layers.{lid}.engram.embed.scale",
+                weight_map,
+            )
+            t.unlink_shm()
+            tables[lid] = t
+        return tables
+
+    # Node-local shm broadcast: local rank 0 creates & populates POSIX shm; peers attach,
+    # barrier ensures all attaches complete, then rank 0 unlinks paths for crash safety.
+    shm_names: dict[int, tuple[str, str]] = {}
+    tables = {}
+    if local_rank == 0:
+        for lid in needed:
+            t = HostEngramTable.create_shm(
+                layout.num_embeddings_by_layer[lid], cfg.engram_head_dim
+            )
+            t.load_from_safetensors(
+                model_dir,
+                f"layers.{lid}.engram.embed.weight",
+                f"layers.{lid}.engram.embed.scale",
+                weight_map,
+            )
+            assert t.shm_names is not None
+            w_name, s_name = t.shm_names
+            assert w_name is not None and s_name is not None
+            shm_names[lid] = (w_name, s_name)
+            tables[lid] = t
+
+    node_id = os.uname().nodename
+    payload = [(node_id, local_rank, shm_names)]
+    gathered: list[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, payload[0])
+    if local_rank != 0:
+        node_map: dict[int, tuple[str, str]] = {}
+        for r_node, r_local, r_names in gathered:
+            if r_node == node_id and r_local == 0:
+                node_map = r_names
+                break
+        for lid in needed:
+            w_shm, s_shm = node_map[lid]
+            tables[lid] = HostEngramTable.attach_shm(
+                w_shm, s_shm, layout.num_embeddings_by_layer[lid], cfg.engram_head_dim
+            )
+
+    dist.barrier()
+    if local_rank == 0:
+        for t in tables.values():
+            t.unlink_shm()
+    return tables
 
 
 _BRIDGE_REGISTERED = False
@@ -462,6 +699,10 @@ def ensure_dsv41_bridge_registered() -> None:
                 normalization="RMSNorm",
                 position_embedding_type="rope",
                 rotary_base=dsv41.rope_theta,
+                add_bias_linear=False,
+                add_qkv_bias=False,
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
                 share_embeddings_and_output_weights=dsv41.tie_word_embeddings,
                 num_moe_experts=dsv41.n_routed_experts,
                 moe_router_topk=dsv41.num_experts_per_tok,
@@ -470,9 +711,17 @@ def ensure_dsv41_bridge_registered() -> None:
                     dsv41.moe_intermediate_size * dsv41.n_shared_experts
                 ),
                 moe_router_score_function=dsv41.scoring_func,
+                moe_router_dtype="fp32",
                 moe_router_enable_expert_bias=True,
+                moe_router_bias_update_rate=0.0,
+                moe_aux_loss_coeff=0.0,
+                moe_router_fusion=False,
                 moe_router_topk_scaling_factor=dsv41.routed_scaling_factor,
                 moe_grouped_gemm=True,
+                bias_activation_fusion=False,
+                activation_func_clamp_value=(
+                    dsv41.swiglu_limit if dsv41.swiglu_limit > 0 else None
+                ),
                 transformer_layer_spec=get_dsv41_decoder_block_spec,
             )
             for k, v in dsv41.to_provider_attrs().items():
@@ -480,8 +729,74 @@ def ensure_dsv41_bridge_registered() -> None:
             return provider
 
         def mapping_registry(self) -> Any:
-            # Weights are stream-loaded directly per EP rank via `load_dsv41_checkpoint_into_model`.
+            # Weights are stream-loaded directly per EP rank via `load_weights_hf_to_megatron`.
             return MegatronMappingRegistry()
+
+        def load_weights_hf_to_megatron(
+            self,
+            hf_pretrained: Any,
+            megatron_model: Any,
+            allowed_mismatched_params: list[str] | None = None,
+        ) -> list[Any]:
+            """Stream-load all 48 safetensors shards per EP rank + 1x node-shared shm Engram."""
+            del allowed_mismatched_params
+            from megatron.core import parallel_state as ps
+
+            from art.megatron.dsv41.engram import (
+                EngramLayout,
+                NgramHashState,
+                build_compressed_token_map,
+            )
+            from art.megatron.dsv41.megatron_integration import (
+                attach_engram_tables_to_decoder,
+            )
+
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
+            )
+            model_dir = _resolve_hf_pretrained_dir(hf_pretrained)
+            ep_rank = (
+                int(ps.get_expert_model_parallel_rank())
+                if ps.model_parallel_is_initialized()
+                else 0
+            )
+            ep_size = (
+                int(ps.get_expert_model_parallel_world_size())
+                if ps.model_parallel_is_initialized()
+                else 1
+            )
+            cfg = _resolve_dsv41_config_from_model(chunks[0])
+
+            # 1. Stream GPU weights (BF16 dense + local-EP frozen MXFP4 experts) per chunk.
+            local_layer_ids: list[int] = []
+            for chunk in chunks:
+                local_layer_ids.extend(_resolve_model_layers(chunk).keys())
+                load_dsv41_checkpoint_into_model(
+                    chunk,
+                    model_dir,
+                    ep_rank=ep_rank,
+                    ep_size=ep_size,
+                    load_engram=False,
+                )
+
+            # 2. Load 1x node-shared POSIX shm Engram tables + tokenizer NgramHashState.
+            engram_tables = _coordinate_node_engram_shm_load(
+                model_dir, cfg, local_layer_ids
+            )
+            hasher: NgramHashState | None = None
+            tok_json = model_dir / "tokenizer.json"
+            if engram_tables and tok_json.exists():
+                token_map, compressed_vocab = build_compressed_token_map(tok_json)
+                if compressed_vocab != cfg.engram_compressed_vocab_size:
+                    raise RuntimeError(
+                        f"DeepSeek-V4.1 compressed tokenizer vocab size mismatch: "
+                        f"got {compressed_vocab}, expected {cfg.engram_compressed_vocab_size}"
+                    )
+                hasher = NgramHashState(EngramLayout.from_config(cfg), token_map)
+            for chunk in chunks:
+                attach_engram_tables_to_decoder(chunk, engram_tables, hasher=hasher)
+
+            return chunks
 
     _ = ArtDeepSeekV41Bridge
     _BRIDGE_REGISTERED = True

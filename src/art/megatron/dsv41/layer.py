@@ -1249,8 +1249,11 @@ class Dsv41TransformerLayer(nn.Module):
         pre_mix: Tensor,
         compress_kv: Tensor,
         shared_ctx: Dsv41SharedContext,
+        *,
+        padding_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Forward on 4-stream `[B, S, hc, D]`; returns `(hidden_states, ffn_pre, compress_kv)`."""
+        del padding_mask
         x = hidden_states
         # Optional Engram injection BEFORE attention mHC (layers 1, 14).
         if self.engram is not None and self.layer_id in shared_ctx.engram_hashes:

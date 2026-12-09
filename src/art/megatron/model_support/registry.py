@@ -84,7 +84,7 @@ _DSV41_TARGET_MODULES = (
     "wo_b",
     "w1",
     "w3",
-    "w2",
+    "down_proj",
     "experts",
     "lm_head",
 )

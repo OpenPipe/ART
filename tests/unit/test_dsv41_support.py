@@ -1048,15 +1048,42 @@ def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip(
         "base_model.model.model.layers.0.ffn.experts.0.gate_proj.lora_A.weight"
         in art_split
     )
-    restored_3d, _ = dsv41_to_vllm_lora_tensors(art_split, adapter_config=cfg_dict)
-    assert set(restored_3d) == set(peft_3d)
-    for k, expected in peft_3d.items():
-        assert torch.equal(restored_3d[k], expected), f"Roundtrip mismatch on {k}"
+    # Default export emits the canonical vllm:v0.33.0 VL wrapper prefix (`language_model.*`),
+    # matching Stark's `peft_codec.py`, and round-trips cleanly back through `dsv41_from_vllm_lora_tensors`.
+    exported_vl, _ = dsv41_to_vllm_lora_tensors(art_split, adapter_config=cfg_dict)
+    assert (
+        "base_model.model.language_model.model.layers.0.attn.wq_a.lora_A.weight"
+        in exported_vl
+    )
+    assert "base_model.model.language_model.lm_head.lora_A.weight" in exported_vl
+    reimported_from_vl = dsv41_from_vllm_lora_tensors(
+        exported_vl, adapter_config=cfg_dict
+    )
+    assert set(reimported_from_vl) == set(art_split)
+    for k, expected in art_split.items():
+        assert torch.equal(reimported_from_vl[k], expected), (
+            f"VL roundtrip mismatch on {k}"
+        )
 
-    # Also verify legacy alias normalization (`self_attn`/`mlp`/`w2`) & Stage 2 VL prefix!
+    restored_3d_text, _ = dsv41_to_vllm_lora_tensors(
+        art_split, adapter_config={**cfg_dict, "language_model_only": True}
+    )
+    assert set(restored_3d_text) == set(peft_3d)
+    for k, expected in peft_3d.items():
+        assert torch.equal(restored_3d_text[k], expected), (
+            f"Text roundtrip mismatch on {k}"
+        )
+
+    # Also verify legacy alias normalization (`self_attn`/`mlp`/`w2`/`gate_proj`/`up_proj`)!
     legacy_tensors = {
         "base_model.model.model.layers.0.self_attn.wq_a.lora_A.weight": peft_3d[
             "base_model.model.model.layers.0.attn.wq_a.lora_A.weight"
+        ],
+        "base_model.model.model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight": peft_3d[
+            "base_model.model.model.layers.0.ffn.shared_experts.w1.lora_A.weight"
+        ],
+        "base_model.model.model.layers.0.mlp.shared_experts.up_proj.lora_A.weight": peft_3d[
+            "base_model.model.model.layers.0.ffn.shared_experts.w3.lora_A.weight"
         ],
         "base_model.model.model.layers.0.mlp.shared_experts.w2.lora_A.weight": peft_3d[
             "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
@@ -1068,20 +1095,17 @@ def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip(
             "base_model.model.lm_head.lora_A.weight"
         ],
     }
-    norm_text, _ = dsv41_to_vllm_lora_tensors(legacy_tensors, adapter_config=cfg_dict)
-    assert "base_model.model.model.layers.0.attn.wq_a.lora_A.weight" in norm_text
-    assert (
-        "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
-        in norm_text
-    )
-    assert "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight" in norm_text
-
-    norm_vl, _ = dsv41_to_vllm_lora_tensors(
-        legacy_tensors,
-        adapter_config={**cfg_dict, "language_model_only": False},
-    )
+    norm_vl, _ = dsv41_to_vllm_lora_tensors(legacy_tensors, adapter_config=cfg_dict)
     assert (
         "base_model.model.language_model.model.layers.0.attn.wq_a.lora_A.weight"
+        in norm_vl
+    )
+    assert (
+        "base_model.model.language_model.model.layers.0.ffn.shared_experts.w1.lora_A.weight"
+        in norm_vl
+    )
+    assert (
+        "base_model.model.language_model.model.layers.0.ffn.shared_experts.w3.lora_A.weight"
         in norm_vl
     )
     assert (
@@ -1093,6 +1117,17 @@ def test_all_7_lora_module_types_receive_nonzero_grads_and_peft_codec_roundtrip(
         in norm_vl
     )
     assert "base_model.model.language_model.lm_head.lora_A.weight" in norm_vl
+
+    norm_text, _ = dsv41_to_vllm_lora_tensors(
+        legacy_tensors,
+        adapter_config={**cfg_dict, "language_model_only": True},
+    )
+    assert "base_model.model.model.layers.0.attn.wq_a.lora_A.weight" in norm_text
+    assert (
+        "base_model.model.model.layers.0.ffn.shared_experts.down_proj.lora_A.weight"
+        in norm_text
+    )
+    assert "base_model.model.model.layers.0.ffn.experts.w1.lora_A.weight" in norm_text
 
 
 def test_uint16_r3_routing_replay_with_384_experts() -> None:
@@ -1742,3 +1777,354 @@ def test_moe_bounded_expert_chunking_matches_unchunked_autograd() -> None:
         if p.requires_grad:
             assert p.grad is not None
             assert torch.allclose(p.grad, grads_full[n], atol=1e-5, rtol=1e-5)
+
+
+def test_dsv41_megatron_decoder_runtime_hook_and_handler_production_seams() -> None:
+    """Exercise `install_dsv41_decoder_runtime`, mixed-precision guards, CP profile, and packed groups."""
+    from types import SimpleNamespace
+
+    from art.megatron.dsv41.megatron_integration import (
+        attach_engram_tables_to_decoder,
+        install_dsv41_decoder_runtime,
+    )
+    from art.megatron.model_support.handlers.dsv41 import DSV41_HANDLER
+
+    cfg = Dsv41Config(
+        vocab_size=64,
+        hidden_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        qk_rope_head_dim=8,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=2,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        sliding_window=8,
+        compress_ratios=(0, 2, 1, 1),
+        kv_source_layer_ids=(1, 2),
+        index_source_layer_ids=(1, 2),
+        index_n_heads=2,
+        index_head_dim=16,
+        index_topk=8,
+        candidate_source_layer_id=2,
+        candidate_topk_blocks=4,
+        candidate_block_size=2,
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+    )
+
+    # Build a mock GPTModel-shaped container wrapping real Dsv41TransformerLayers
+    # so `install_dsv41_decoder_runtime` runs through `_preprocess` -> `decoder.forward` -> `output_layer`.
+    base_model = Dsv41Model(cfg, dtype=torch.float32)
+    apply_dsv41_model_lora(base_model, rank=2, alpha=2.0)
+
+    class _MockDecoder(torch.nn.Module):
+        def __init__(self, layers: torch.nn.ModuleList, final_norm: torch.nn.Module):
+            super().__init__()
+            self.layers = layers
+            self.final_layernorm = final_norm
+            self.config = SimpleNamespace(recompute_granularity="full")
+
+        def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            raise AssertionError(
+                "install_dsv41_decoder_runtime should override decoder.forward"
+            )
+
+    class _MockGPTModel(torch.nn.Module):
+        def __init__(self, inner: Dsv41Model):
+            super().__init__()
+            self.dsv41_config = inner.dsv41_config
+            self.embedding = SimpleNamespace(word_embeddings=inner.embed)
+            self.embed = inner.embed
+            self.decoder = _MockDecoder(inner.layers, inner.norm)
+            self.output_layer = inner.output_layer
+
+        def _preprocess(
+            self, input_ids: torch.Tensor, position_ids: torch.Tensor | None = None
+        ) -> tuple[torch.Tensor, None, None, None, None]:
+            del position_ids
+            # Megatron layout [S, B, D]
+            return (
+                self.embed(input_ids).transpose(0, 1).contiguous(),
+                None,
+                None,
+                None,
+                None,
+            )
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            dec_in, *_ = self._preprocess(input_ids, None)
+            hidden = self.decoder(dec_in)
+            return self.output_layer(hidden)
+
+    gpt = _MockGPTModel(base_model)
+    # 1. Mixed precision prepare + validate (must pass, and fail loudly if FP32 or uint8 is corrupted)
+    DSV41_HANDLER.prepare_model_for_mixed_precision([gpt])
+    DSV41_HANDLER.validate_model_mixed_precision([gpt])
+    # Corrupting an mHC parameter to BF16 must fail validate_model_mixed_precision loudly.
+    layer0_dsv = cast(Dsv41TransformerLayer, base_model.layers[0])
+    orig_fn = layer0_dsv.hc_attn.fn.data
+    layer0_dsv.hc_attn.fn.data = orig_fn.to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="FP32"):
+        DSV41_HANDLER.validate_model_mixed_precision([gpt])
+    layer0_dsv.hc_attn.fn.data = orig_fn
+
+    # 2. Install decoder runtime hook (preprocess + checkpointed CED decoder.forward + offload controller)
+    controllers = install_dsv41_decoder_runtime([gpt])
+    assert len(controllers) == 1
+    assert hasattr(gpt.decoder, "_art_dsv41_mhc_offload_controller")
+    # Attach empty engram table dict cleanly without error.
+    attach_engram_tables_to_decoder(gpt, {})
+
+    # 3. Verify forward + full-recompute CED backward flows gradients back into Layer 0..1 encoder LoRA!
+    with torch.no_grad():
+        for p in gpt.parameters():
+            if p.requires_grad:
+                p.normal_(0.0, 0.05)
+    tokens = torch.randint(0, cfg.vocab_size, (1, 16))
+    logits_sbd = gpt(tokens)
+    assert logits_sbd.shape == (16, 1, cfg.vocab_size)
+    logits_sbd.float().square().mean().backward()
+    wq_a_lora = cast(Any, layer0_dsv.self_attention.wq_a_lora)
+    l0_grad = cast(torch.Tensor | None, wq_a_lora.lora_A.grad)
+    assert l0_grad is not None and float(l0_grad.abs().max()) > 0.0
+
+    # 4. Verify handler metadata methods (CP workload profile, packed expert groups, layer families)
+    import importlib.util
+
+    fake_provider = SimpleNamespace(
+        dsv41_config=cfg,
+        num_layers=cfg.num_hidden_layers,
+        hidden_size=cfg.hidden_size,
+        recompute_granularity="full",
+        pipeline_model_parallel_size=1,
+    )
+    if importlib.util.find_spec("megatron") is not None:
+        cp_profile = DSV41_HANDLER.context_parallel_workload_profile(fake_provider)
+        assert len(cp_profile.stages) == 1
+        assert cp_profile.stages[0].query_flops_per_token > 0
+
+    groups = DSV41_HANDLER.expert_packed_lora_groups()
+    assert len(groups) == 1
+    assert groups[0].art_group_suffix == ".ffn.experts"
+    assert len(groups[0].slots) == 6
+    assert len(DSV41_HANDLER.collect_layer_families(fake_provider)) == 5
+
+
+def test_dsv41_bridge_loads_megatron_gpt_layout_and_shared_expert_fc1_fc2(
+    tmp_path: Path,
+) -> None:
+    """`load_dsv41_checkpoint_into_model` streams safetensors into Megatron GPTModel-shaped layers."""
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from art.megatron.dsv41.attention import Dsv41Attention
+    from art.megatron.dsv41.layer import Dsv41RMSNorm
+    from art.megatron.dsv41.mxfp4_experts import FrozenMxfp4TEGroupedMLP
+
+    cfg = Dsv41Config(
+        vocab_size=32,
+        hidden_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        qk_rope_head_dim=8,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=2,
+        n_routed_experts=2,
+        n_shared_experts=1,
+        num_experts_per_tok=1,
+        sliding_window=8,
+        compress_ratios=(0,),
+        kv_source_layer_ids=(),
+        index_source_layer_ids=(),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+    )
+    # Build a synthetic checkpoint with BF16 embed/head/norm + FP8 dense + MXFP4 routed experts.
+    w1_sh = torch.randn(32, 64, dtype=torch.bfloat16)
+    w3_sh = torch.randn(32, 64, dtype=torch.bfloat16)
+    w2_sh = torch.randn(64, 32, dtype=torch.bfloat16)
+    gate_bias = torch.randn(2, dtype=torch.float32)
+    w1_e0_p, w1_e0_s = quant_mxfp4(torch.randn(32, 64, dtype=torch.bfloat16))
+    w3_e0_p, w3_e0_s = quant_mxfp4(torch.randn(32, 64, dtype=torch.bfloat16))
+    w2_e0_p, w2_e0_s = quant_mxfp4(torch.randn(64, 32, dtype=torch.bfloat16))
+    w1_e1_p, w1_e1_s = quant_mxfp4(torch.randn(32, 64, dtype=torch.bfloat16))
+    w3_e1_p, w3_e1_s = quant_mxfp4(torch.randn(32, 64, dtype=torch.bfloat16))
+    w2_e1_p, w2_e1_s = quant_mxfp4(torch.randn(64, 32, dtype=torch.bfloat16))
+
+    ckpt_tensors = {
+        "embed.weight": torch.randn(32, 64, dtype=torch.bfloat16),
+        "norm.weight": torch.ones(64, dtype=torch.bfloat16) * 1.25,
+        "head.weight": torch.randn(32, 64, dtype=torch.bfloat16),
+        "layers.0.attn_norm.weight": torch.ones(64, dtype=torch.bfloat16) * 0.75,
+        "layers.0.ffn_norm.weight": torch.ones(64, dtype=torch.bfloat16) * 1.5,
+        "layers.0.ffn.gate.weight": torch.randn(2, 64, dtype=torch.bfloat16),
+        "layers.0.ffn.gate.bias": gate_bias,
+        "layers.0.ffn.shared_experts.w1.weight": w1_sh,
+        "layers.0.ffn.shared_experts.w3.weight": w3_sh,
+        "layers.0.ffn.shared_experts.w2.weight": w2_sh,
+        "layers.0.ffn.experts.0.w1.weight": w1_e0_p.view(torch.int8),
+        "layers.0.ffn.experts.0.w1.scale": w1_e0_s,
+        "layers.0.ffn.experts.0.w3.weight": w3_e0_p.view(torch.int8),
+        "layers.0.ffn.experts.0.w3.scale": w3_e0_s,
+        "layers.0.ffn.experts.0.w2.weight": w2_e0_p.view(torch.int8),
+        "layers.0.ffn.experts.0.w2.scale": w2_e0_s,
+        "layers.0.ffn.experts.1.w1.weight": w1_e1_p.view(torch.int8),
+        "layers.0.ffn.experts.1.w1.scale": w1_e1_s,
+        "layers.0.ffn.experts.1.w3.weight": w3_e1_p.view(torch.int8),
+        "layers.0.ffn.experts.1.w3.scale": w3_e1_s,
+        "layers.0.ffn.experts.1.w2.weight": w2_e1_p.view(torch.int8),
+        "layers.0.ffn.experts.1.w2.scale": w2_e1_s,
+    }
+    save_file(ckpt_tensors, str(tmp_path / "model.safetensors"))
+
+    # Construct a Megatron-structured model (`embedding.word_embeddings`, `input_layernorm`,
+    # `pre_mlp_layernorm`, `SharedExpertMLP(linear_fc1, linear_fc2)`, `e_score_correction_bias`).
+    class _MegatronRouterStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, 64, dtype=torch.bfloat16))
+            self.register_buffer(
+                "e_score_correction_bias", torch.zeros(2, dtype=torch.float32)
+            )
+            self.register_buffer("expert_bias", torch.zeros(2, dtype=torch.float32))
+
+    class _MegatronSharedStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear_fc1 = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+            self.linear_fc2 = torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+
+    class _MegatronLayerStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dsv41_config = cfg
+            self.layer_id = 0
+            self.layer_number = 1
+            self.input_layernorm = Dsv41RMSNorm(64, dtype=torch.bfloat16)
+            self.pre_mlp_layernorm = Dsv41RMSNorm(64, dtype=torch.bfloat16)
+            self.hc_attn = Dsv41HyperConnection(hidden_size=64)
+            self.hc_ffn = Dsv41HyperConnection(hidden_size=64)
+            self.self_attention = Dsv41Attention(cfg, layer_id=0, dtype=torch.bfloat16)
+            self.engram = None
+            self.mlp = SimpleNamespace(
+                router=_MegatronRouterStub(),
+                shared_experts=_MegatronSharedStub(),
+                experts=FrozenMxfp4TEGroupedMLP(
+                    num_local_experts=1, hidden_size=64, moe_intermediate_size=32
+                ),
+            )
+
+    class _MegatronGptStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(dsv41_config=cfg)
+            self.embedding = SimpleNamespace(
+                word_embeddings=torch.nn.Embedding(32, 64, dtype=torch.bfloat16)
+            )
+            self.decoder = SimpleNamespace(
+                layers=torch.nn.ModuleList([_MegatronLayerStub()]),
+                final_layernorm=Dsv41RMSNorm(64, dtype=torch.bfloat16),
+            )
+            self.output_layer = torch.nn.Linear(
+                64, 32, bias=False, dtype=torch.bfloat16
+            )
+
+    gpt = _MegatronGptStub()
+    # Load EP rank 1 of 2 (should load expert 1 only, plus fused shared_experts [w1; w3] and router bias).
+    summary, _ = load_dsv41_checkpoint_into_model(
+        gpt, tmp_path, ep_rank=1, ep_size=2, load_engram=False
+    )
+    assert summary.loaded_mxfp4_expert_tensors == 3
+    layer0 = gpt.decoder.layers[0]
+    assert torch.equal(
+        layer0.input_layernorm.weight, ckpt_tensors["layers.0.attn_norm.weight"]
+    )
+    assert torch.equal(
+        layer0.pre_mlp_layernorm.weight, ckpt_tensors["layers.0.ffn_norm.weight"]
+    )
+    assert torch.equal(layer0.mlp.router.e_score_correction_bias, gate_bias)
+    assert torch.equal(layer0.mlp.router.expert_bias, gate_bias)
+    assert torch.equal(layer0.mlp.shared_experts.linear_fc1.weight[:32], w1_sh)
+    assert torch.equal(layer0.mlp.shared_experts.linear_fc1.weight[32:], w3_sh)
+    assert torch.equal(layer0.mlp.shared_experts.linear_fc2.weight, w2_sh)
+    assert torch.equal(layer0.mlp.experts.linear_fc1._weight_mxfp4[0, :32], w1_e1_p)
+    assert torch.equal(layer0.mlp.experts.linear_fc1._weight_mxfp4[0, 32:], w3_e1_p)
+    assert torch.equal(layer0.mlp.experts.linear_fc2._weight_mxfp4[0], w2_e1_p)
+
+
+def test_grouped_gemm_forward_zero_tokens_and_cpu_parity() -> None:
+    """Verify `_grouped_gemm_forward` handles zero-token batches and matches matmul on CPU."""
+    from art.megatron.dsv41.mxfp4_experts import _grouped_gemm_forward
+
+    w = torch.randn(3, 16, 8, dtype=torch.bfloat16)
+    x_empty = torch.empty(0, 8, dtype=torch.bfloat16)
+    out_empty = _grouped_gemm_forward(x_empty, w, [0, 0, 0], trans_b=True)
+    assert out_empty.shape == (0, 16)
+
+    x = torch.randn(5, 8, dtype=torch.bfloat16)
+    out = _grouped_gemm_forward(x, w, [2, 0, 3], trans_b=True)
+    expected = torch.cat([x[:2] @ w[0].t(), x[2:] @ w[2].t()], dim=0)
+    assert torch.allclose(out, expected, atol=1e-4, rtol=1e-4)
+
+    grad_out = torch.randn(5, 16, dtype=torch.bfloat16)
+    dx = _grouped_gemm_forward(grad_out, w, [2, 0, 3], trans_b=False, grad=True)
+    expected_dx = torch.cat([grad_out[:2] @ w[0], grad_out[2:] @ w[2]], dim=0)
+    assert torch.allclose(dx, expected_dx, atol=1e-4, rtol=1e-4)
+
+
+def test_megatron_attention_wrapper_setattr_delegates_lora_without_shadowing() -> None:
+    """Verify `nn.Module.__setattr__` cannot shadow attention LoRA slots on wrappers."""
+    import torch.nn as nn
+
+    from art.megatron.dsv41.attention import Dsv41Attention
+    from art.megatron.dsv41.lora import Dsv41LinearLoRA
+
+    cfg = _mini_dsv41_config(num_layers=8, n_routed_experts=2)
+
+    class _AttentionWrapper(nn.Module):
+        _ATTN_LORA_ATTRS = frozenset(
+            {"wq_a_lora", "wq_b_lora", "wkv_lora", "wo_a_lora", "wo_b_lora"}
+        )
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.inner = Dsv41Attention(cfg, layer_id=0, dtype=torch.float32)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name in self._ATTN_LORA_ATTRS and "inner" in self._modules:
+                setattr(self._modules["inner"], name, value)
+                return
+            super().__setattr__(name, value)
+
+        @property
+        def wq_a_lora(self) -> nn.Module | None:
+            return self.inner.wq_a_lora
+
+        @wq_a_lora.setter
+        def wq_a_lora(self, mod: nn.Module | None) -> None:
+            self.inner.wq_a_lora = mod
+
+    wrap = _AttentionWrapper()
+    lora = Dsv41LinearLoRA(
+        adapter_model_prefix="base_model.model.model.layers.0.attn.wq_a",
+        in_features=cfg.hidden_size,
+        out_features=cfg.q_lora_rank,
+        rank=4,
+        alpha=4,
+        dtype=torch.float32,
+    )
+    wrap.wq_a_lora = lora
+    assert "wq_a_lora" not in wrap._modules
+    assert wrap.inner.wq_a_lora is lora
+    assert wrap.wq_a_lora is lora

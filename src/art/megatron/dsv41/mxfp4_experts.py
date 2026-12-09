@@ -597,22 +597,38 @@ def _grouped_gemm_forward(
     batch_sizes: list[int],
     *,
     trans_b: bool,
+    grad: bool = False,
 ) -> Tensor:
-    """Run grouped GEMM via TransformerEngine/grouped_gemm on CUDA or torch fallback."""
-    if x.is_cuda:  # pragma: no cover - CUDA fast path
-        try:
-            from megatron.core.transformer.moe import grouped_gemm_util as gg
+    """Execute BF16 grouped GEMM via TransformerEngine CUTLASS on CUDA (or PyTorch loop on CPU)."""
+    num_gemms = int(w_bf16.shape[0])
+    out_dim = int(w_bf16.shape[1] if trans_b else w_bf16.shape[2])
+    total_rows = int(x.shape[0])
+    if total_rows == 0 or not any(batch_sizes):
+        return x.new_zeros((total_rows, out_dim))
 
-            if getattr(gg, "ops", None) is not None:
-                batch_t = torch.tensor(batch_sizes, dtype=torch.int64, device="cpu")
-                return gg.ops.gmm(x, w_bf16, batch_t, trans_b=trans_b)
-        except Exception:
-            pass
-    # Pure-PyTorch fallback (used on CPU and when grouped_gemm is unavailable).
-    out_dim = w_bf16.shape[1] if trans_b else w_bf16.shape[2]
-    if x.shape[0] == 0:
-        return x.new_empty((0, out_dim))
-    out = x.new_empty((x.shape[0], out_dim))
+    if x.is_cuda and x.dtype == torch.bfloat16:  # pragma: no cover - CUDA fast path
+        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
+
+        x_contig = x.contiguous()
+        out = torch.empty((total_rows, out_dim), device=x.device, dtype=x.dtype)
+        w_list = list(w_bf16.unbind(0))
+        x_list = list(torch.split(x_contig, batch_sizes, dim=0))
+        out_list = list(torch.split(out, batch_sizes, dim=0))
+        general_grouped_gemm(
+            w_list,
+            x_list,
+            out_list,
+            [None] * num_gemms,
+            x.dtype,
+            layout="TN" if trans_b else "NN",
+            m_splits=batch_sizes,
+            grad=grad,
+            single_output=False,
+        )
+        return out
+
+    # Exact PyTorch path for CPU and FP32 parity tests.
+    out = x.new_empty((total_rows, out_dim))
     offset = 0
     for e_idx, cnt in enumerate(batch_sizes):
         if cnt == 0:
@@ -662,7 +678,11 @@ class _FrozenMxfp4GroupedGemmFn(torch.autograd.Function):
         )
         dequant_mxfp4_3d(packed_mxfp4, scale_e8m0, out=w_bf16, dtype=ctx.x_dtype)
         dx = _grouped_gemm_forward(
-            grad_out.to(ctx.x_dtype), w_bf16, list(batch_sizes), trans_b=False
+            grad_out.to(ctx.x_dtype),
+            w_bf16,
+            list(batch_sizes),
+            trans_b=False,
+            grad=True,
         )
         return dx, None, None, None
 
@@ -685,6 +705,9 @@ class FrozenMxfp4GroupedLinear(nn.Module):
         output_size: int,
         *,
         parallel_mode: str = "column",
+        is_expert: bool = True,
+        tp_group: Any | None = None,
+        compute_dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
@@ -698,6 +721,9 @@ class FrozenMxfp4GroupedLinear(nn.Module):
         self.parallel_mode = parallel_mode
         self.in_features = self.input_size
         self.out_features = self.output_size
+        self.is_expert = bool(is_expert)
+        self.tp_group = tp_group
+        self.compute_dtype = compute_dtype
 
         scale_dtype = (
             torch.float8_e8m0fnu if hasattr(torch, "float8_e8m0fnu") else torch.uint8
@@ -726,9 +752,20 @@ class FrozenMxfp4GroupedLinear(nn.Module):
     def _refresh_expert_views(self) -> None:
         w = self._weight_mxfp4
         s = self._scale_e8m0
+        partition_dim = 0 if self.parallel_mode == "column" else 1
         for idx in range(self.num_gemms):
-            self._buffers[f"weight{idx}"] = w[idx]
-            self._buffers[f"scale{idx}"] = s[idx]
+            w_view = w[idx]
+            s_view = s[idx]
+            setattr(w_view, "is_expert", self.is_expert)
+            setattr(s_view, "is_expert", self.is_expert)
+            setattr(w_view, "partition_dim", partition_dim)
+            setattr(s_view, "partition_dim", partition_dim)
+            setattr(w_view, "_art_paired_scale_e8m0", s_view)
+            self._buffers[f"weight{idx}"] = w_view
+            self._buffers[f"scale{idx}"] = s_view
+
+    def backward_dw(self) -> None:
+        return None
 
     def _apply(
         self, fn: Callable[[Tensor], Tensor], recurse: bool = True
@@ -907,10 +944,165 @@ class FrozenMxfp4TEGroupedMLP(nn.Module):
         return fc2_out, None
 
 
+def _expert_tp_group(tp_group: Any | None, pg_collection: Any | None) -> Any | None:
+    if tp_group is not None or pg_collection is None:
+        return tp_group
+    return getattr(pg_collection, "expt_tp", None)
+
+
+class FrozenMxfp4MegatronColumnParallelGroupedLinear(FrozenMxfp4GroupedLinear):
+    """Column-parallel (`fc1`) frozen MXFP4 grouped linear matching Megatron TE constructor."""
+
+    def __init__(
+        self,
+        num_gemms: int,
+        input_size: int,
+        output_size: int,
+        *,
+        config: Any = None,
+        tp_group: Any | None = None,
+        is_expert: bool = True,
+        pg_collection: Any | None = None,
+        device: torch.device | str | None = None,
+        **_: Any,
+    ) -> None:
+        del config
+        tp_group = _expert_tp_group(tp_group, pg_collection)
+        etp_size = (
+            int(tp_group.size())
+            if tp_group is not None and hasattr(tp_group, "size")
+            else 1
+        )
+        if output_size % etp_size != 0:
+            raise ValueError(
+                f"FrozenMxfp4MegatronColumnParallelGroupedLinear output_size ({output_size}) "
+                f"not divisible by ETP ({etp_size})."
+            )
+        super().__init__(
+            num_gemms=num_gemms,
+            input_size=input_size,
+            output_size=output_size // etp_size,
+            parallel_mode="column",
+            is_expert=is_expert,
+            tp_group=tp_group,
+            device=device,
+        )
+
+
+class FrozenMxfp4MegatronRowParallelGroupedLinear(FrozenMxfp4GroupedLinear):
+    """Row-parallel (`fc2`) frozen MXFP4 grouped linear matching Megatron TE constructor."""
+
+    def __init__(
+        self,
+        num_gemms: int,
+        input_size: int,
+        output_size: int,
+        *,
+        config: Any = None,
+        tp_group: Any | None = None,
+        is_expert: bool = True,
+        pg_collection: Any | None = None,
+        device: torch.device | str | None = None,
+        **_: Any,
+    ) -> None:
+        del config
+        tp_group = _expert_tp_group(tp_group, pg_collection)
+        etp_size = (
+            int(tp_group.size())
+            if tp_group is not None and hasattr(tp_group, "size")
+            else 1
+        )
+        if input_size % etp_size != 0:
+            raise ValueError(
+                f"FrozenMxfp4MegatronRowParallelGroupedLinear input_size ({input_size}) "
+                f"not divisible by ETP ({etp_size})."
+            )
+        super().__init__(
+            num_gemms=num_gemms,
+            input_size=input_size // etp_size,
+            output_size=output_size,
+            parallel_mode="row",
+            is_expert=is_expert,
+            tp_group=tp_group,
+            device=device,
+        )
+
+
+_MEGATRON_MXFP4_TE_GROUPED_MLP_CLS: type[Any] | None = None
+
+
+def get_frozen_mxfp4_megatron_te_grouped_mlp_cls() -> type[Any]:
+    """Return a `TEGroupedMLP` subclass storing routed experts in frozen MXFP4 + E8M0.
+
+    Built lazily so macOS/CPU environments without `megatron.core` can still import
+    this module cleanly. On GPU nodes with `megatron.core`, plugs directly into
+    Megatron `MoELayer` (supporting HybridEP, `RouterReplay`, and `MLPExpertsLinearFC*LoRA`).
+    """
+    global _MEGATRON_MXFP4_TE_GROUPED_MLP_CLS
+    if _MEGATRON_MXFP4_TE_GROUPED_MLP_CLS is not None:
+        return _MEGATRON_MXFP4_TE_GROUPED_MLP_CLS
+
+    from copy import copy as _copy
+
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
+
+    class FrozenMxfp4MegatronTEGroupedMLP(TEGroupedMLP):
+        """`TEGroupedMLP` subclass storing routed experts in frozen MXFP4 + E8M0."""
+
+        def __init__(
+            self,
+            num_local_experts: int,
+            config: Any,
+            submodules: Any,
+            pg_collection: Any | None = None,
+            name: str | None = None,
+        ) -> None:
+            mxfp4_submodules = _copy(submodules)
+            mxfp4_submodules.linear_fc1 = FrozenMxfp4MegatronColumnParallelGroupedLinear
+            mxfp4_submodules.linear_fc2 = FrozenMxfp4MegatronRowParallelGroupedLinear
+            super().__init__(
+                num_local_experts,
+                config,
+                mxfp4_submodules,
+                pg_collection=pg_collection,
+                name=name,
+            )
+            self.dsv41_swiglu_limit = float(
+                getattr(
+                    config,
+                    "dsv41_swiglu_limit",
+                    getattr(config, "activation_func_clamp_value", DEFAULT_SWIGLU_LIMIT)
+                    or DEFAULT_SWIGLU_LIMIT,
+                )
+            )
+
+        def forward(
+            self,
+            permuted_local_hidden_states: Tensor,
+            tokens_per_expert: Tensor,
+            permuted_probs: Tensor | None = None,
+        ) -> tuple[Tensor, Tensor | None]:
+            fc1_out, _ = self.linear_fc1(
+                permuted_local_hidden_states, tokens_per_expert
+            )
+            act = apply_swiglu_with_limit(
+                fc1_out,
+                limit=self.dsv41_swiglu_limit,
+                probs=permuted_probs,
+            )
+            fc2_out, bias = self.linear_fc2(act, tokens_per_expert)
+            return fc2_out, bias
+
+    _MEGATRON_MXFP4_TE_GROUPED_MLP_CLS = FrozenMxfp4MegatronTEGroupedMLP
+    return _MEGATRON_MXFP4_TE_GROUPED_MLP_CLS
+
+
 __all__ = [
     "DEFAULT_SWIGLU_LIMIT",
     "FrozenMxfp4ColumnParallelGroupedLinear",
     "FrozenMxfp4GroupedLinear",
+    "FrozenMxfp4MegatronColumnParallelGroupedLinear",
+    "FrozenMxfp4MegatronRowParallelGroupedLinear",
     "FrozenMxfp4RowParallelGroupedLinear",
     "FrozenMxfp4TEGroupedMLP",
     "MXFP4_GROUP_SIZE",
@@ -919,6 +1111,7 @@ __all__ = [
     "dequant_block_fp8",
     "dequant_mxfp4_2d",
     "dequant_mxfp4_3d",
+    "get_frozen_mxfp4_megatron_te_grouped_mlp_cls",
     "get_mxfp4_scratch_pool",
     "quant_block_fp8",
     "quant_mxfp4",
