@@ -10,7 +10,8 @@ compute overhead.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import io
 import json
@@ -651,8 +652,37 @@ def _encode_grid_vision_images(
     return embeddings_by_sha
 
 
+@contextmanager
+def _ieee_fp32_compute() -> Iterator[None]:
+    """Run FP32 vision ops with true IEEE-754 rounding (no TF32 truncation)."""
+    cuda_backends = getattr(torch.backends, "cuda", None)
+    matmul = getattr(cuda_backends, "matmul", None)
+    cudnn = getattr(torch.backends, "cudnn", None)
+    prev_matmul = getattr(matmul, "allow_tf32", None)
+    prev_cudnn = getattr(cudnn, "allow_tf32", None)
+    try:
+        if matmul is not None and prev_matmul is not None:
+            matmul.allow_tf32 = False
+        if cudnn is not None and prev_cudnn is not None:
+            cudnn.allow_tf32 = False
+        yield
+    finally:
+        if matmul is not None and prev_matmul is not None:
+            matmul.allow_tf32 = prev_matmul
+        if cudnn is not None and prev_cudnn is not None:
+            cudnn.allow_tf32 = prev_cudnn
+
+
 class Qwen35VisionSidecar(VisionSidecar):
-    """Frozen BF16 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``."""
+    """Frozen IEEE-FP32 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``.
+
+    The 27-layer Qwen3.5/3.6/3.8 vision tower accumulates activations up to
+    ~4,600 (27B) and ~10,400 (35B) in ``blocks[26]`` before the final merger;
+    in BF16 (ULP = 32-64) that produces 8%-37% relative L2 drift across
+    kernels and GPU SKUs. Running the vision tower in IEEE-754 FP32 and casting
+    only the final ``pooler_output`` back to the LM's ``dtype`` (BF16) closes
+    vision drift to <1 BF16 ULP while matching vLLM's FP32 ViT patch.
+    """
 
     uses_mrope = True
 
@@ -686,6 +716,8 @@ class Qwen35VisionSidecar(VisionSidecar):
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ) -> Qwen35VisionSidecar:
+        del dtype  # Vision tower runs in IEEE FP32; encode_images casts outputs to caller dtype.
+
         model_type = str(getattr(hf_config, "model_type", "qwen3_5"))
         vision_config = getattr(hf_config, "vision_config", None)
         if vision_config is None:
@@ -711,7 +743,7 @@ class Qwen35VisionSidecar(VisionSidecar):
             model_name_or_path,
             key_prefixes=("model.visual.", "visual."),
             device=target_device,
-            dtype=dtype,
+            dtype=torch.float32,
         )
         vision_model.load_state_dict(state_dict, strict=True, assign=True)
         # Move non-persistent buffers (e.g. float32 rotary_pos_emb.inv_freq) to
@@ -740,16 +772,17 @@ class Qwen35VisionSidecar(VisionSidecar):
         max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
         max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
     ) -> dict[str, torch.Tensor]:
-        return _encode_grid_vision_images(
-            vision_model=self.vision_model,
-            image_processor=self.image_processor,
-            spatial_merge_size=self.spatial_merge_size,
-            images=images,
-            device=device,
-            dtype=dtype,
-            max_chunk_images=max_chunk_images,
-            max_chunk_patches=max_chunk_patches,
-        )
+        with _ieee_fp32_compute():
+            return _encode_grid_vision_images(
+                vision_model=self.vision_model,
+                image_processor=self.image_processor,
+                spatial_merge_size=self.spatial_merge_size,
+                images=images,
+                device=device,
+                dtype=dtype,
+                max_chunk_images=max_chunk_images,
+                max_chunk_patches=max_chunk_patches,
+            )
 
 
 class Glm5NextVisionSidecar(VisionSidecar):

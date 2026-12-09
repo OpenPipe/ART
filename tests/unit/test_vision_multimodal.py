@@ -680,7 +680,7 @@ def test_qwen35_vision_sidecar_loads_safetensors_bf16_and_deduplicates(
     assert sidecar.uses_mrope is True
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
-    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
     # Non-persistent rotary inv_freq must stay fp32!
     rotary_emb: Any = sidecar.vision_model.rotary_pos_emb
     assert rotary_emb.inv_freq.dtype == torch.float32
