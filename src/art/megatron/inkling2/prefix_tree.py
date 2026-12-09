@@ -1,9 +1,7 @@
-"""CPU-safe prefix-tree state and Context Parallel K/V exchange planning for Inkling 2."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import torch
 from torch import Tensor
@@ -17,12 +15,10 @@ from art.megatron.inkling2.ops import (
 
 @dataclass(frozen=True)
 class CpKvExchangePlan:
-    """Precomputed K/V exchange plan for CP > 1 (either local halo or full all-to-all gather)."""
-
     mode: Literal["halo", "all_gather"]
     cp_group: Any
-    kv_depths: Tensor  # [1, S_kv] int64
-    kv_seg_ids: Tensor  # [1, S_kv] int64
+    kv_depths: Tensor
+    kv_seg_ids: Tensor
     send_indices: Tensor
     send_splits: tuple[int, ...] = ()
     recv_splits: tuple[int, ...] = ()
@@ -46,14 +42,12 @@ class CpKvExchangePlan:
 
 @dataclass
 class Inkling2PrefixTreeState:
-    """Per-batch prefix-tree metadata for Inkling 2 short convs, relative bias, and CP."""
-
-    positions: Tensor  # [S_local, B] int64 logical depth (for tau & simple lag)
-    q_depths: Tensor  # [B, S_q] int64 logical depth
-    kv_depths: Tensor  # [B, S_kv_default] int64 (CP=1: same as q_depths; CP>1: global)
-    q_seg_ids: Tensor  # [B, S_q] int64 dense segment id (0..G-1, -1 for padding)
-    kv_seg_ids: Tensor  # [B, S_kv_default] int64
-    is_ancestor: Tensor  # [B, G_max, G_max] bool (is_ancestor[b, q_seg, kv_seg])
+    positions: Tensor
+    q_depths: Tensor
+    kv_depths: Tensor
+    q_seg_ids: Tensor
+    kv_seg_ids: Tensor
+    is_ancestor: Tensor
     sconv_plan: PrefixTreeSconvPlan
     structure_signature: tuple[Any, ...]
     local_kv_plan: CpKvExchangePlan | None = None
@@ -74,7 +68,6 @@ def _analyze_prefix_tree(
     group_ids: Tensor,
     parent_ids: Tensor,
 ) -> _PrefixTreeAnalysis:
-    """Single-pass prefix-tree analysis producing parent pointers, depths, dense segments, and ancestors."""
     batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
     g_rows = group_ids.detach().cpu().tolist()
     p_rows = parent_ids.detach().cpu().tolist()
@@ -178,7 +171,6 @@ def build_inkling2_prefix_tree_state(
     device: torch.device,
     sconv_width: int = 4,
 ) -> Inkling2PrefixTreeState:
-    """Build exact CP=1 prefix-tree state for Inkling 2 attention & short convolutions."""
     if group_ids.ndim != 2 or parent_ids.shape != group_ids.shape:
         raise ValueError(
             f"Inkling2 prefix-tree expects matching 2D [B, S], got {tuple(group_ids.shape)}"
@@ -272,6 +264,13 @@ def _collect_remote_ancestors(
         steps += 1
 
 
+class _TreeHaloExchange(NamedTuple):
+    send_local_rows: list[int]
+    send_splits: list[int]
+    recv_splits: list[int]
+    remote_global_to_offset: dict[int, int]
+
+
 def _build_tree_halo_exchange(
     ownership: _RankOwnership,
     parent_tok: list[int],
@@ -279,8 +278,7 @@ def _build_tree_halo_exchange(
     *,
     my_rank: int,
     max_lag: int,
-) -> tuple[list[int], list[int], list[int], dict[int, int]]:
-    """Return ``(my_send_local_rows, send_splits, recv_splits, remote_global_to_recv_offset)``."""
+) -> _TreeHaloExchange:
     cp_size = ownership.cp_size
     needed_by: list[list[set[int]]] = [
         [set() for _ in range(cp_size)] for _ in range(cp_size)
@@ -309,7 +307,12 @@ def _build_tree_halo_exchange(
         for g in toks:
             remote_global_to_offset[g] = recv_cursor
             recv_cursor += 1
-    return send_local_rows, send_splits, recv_splits, remote_global_to_offset
+    return _TreeHaloExchange(
+        send_local_rows=send_local_rows,
+        send_splits=send_splits,
+        recv_splits=recv_splits,
+        remote_global_to_offset=remote_global_to_offset,
+    )
 
 
 def _build_cp_sconv_plan(
@@ -324,10 +327,10 @@ def _build_cp_sconv_plan(
     cp_group: Any,
     device: torch.device,
 ) -> tuple[PrefixTreeSconvPlan, list[int], list[int]]:
-    send_rows, send_splits, recv_splits, remote_map = _build_tree_halo_exchange(
+    halo = _build_tree_halo_exchange(
         ownership, parent_tok, global_seg_ids, my_rank=my_rank, max_lag=sconv_width - 1
     )
-    lag_sources = torch.full((sconv_width, local_padded), -1, dtype=torch.int64)
+    lag_sources = torch.full((sconv_width, local_padded, 1), -1, dtype=torch.int64)
     local_depths = [0] * local_padded
     local_segs = [-1] * local_padded
 
@@ -339,9 +342,11 @@ def _build_cp_sconv_plan(
         cur = g
         for lag in range(sconv_width):
             if ownership.owner_rank[cur] == my_rank:
-                lag_sources[lag, l_idx] = ownership.owner_local_row[cur]
+                lag_sources[lag, l_idx, 0] = ownership.owner_local_row[cur]
             else:
-                lag_sources[lag, l_idx] = local_padded + remote_map[cur]
+                lag_sources[lag, l_idx, 0] = (
+                    local_padded + halo.remote_global_to_offset[cur]
+                )
             cur = parent_tok[cur]
             if cur < 0:
                 break
@@ -349,9 +354,11 @@ def _build_cp_sconv_plan(
     plan = PrefixTreeSconvPlan(
         lag_sources=lag_sources.to(device=device),
         cp_group=cp_group,
-        send_indices=torch.tensor(send_rows, dtype=torch.int64, device=device),
-        send_splits=tuple(send_splits),
-        recv_splits=tuple(recv_splits),
+        send_indices=torch.tensor(
+            halo.send_local_rows, dtype=torch.int64, device=device
+        ),
+        send_splits=tuple(halo.send_splits),
+        recv_splits=tuple(halo.recv_splits),
     )
     return plan, local_depths, local_segs
 
@@ -370,16 +377,16 @@ def _build_cp_local_kv_plan(
     cp_group: Any,
     device: torch.device,
 ) -> CpKvExchangePlan:
-    send_rows, send_splits, recv_splits, remote_map = _build_tree_halo_exchange(
+    halo = _build_tree_halo_exchange(
         ownership,
         parent_tok,
         global_seg_ids,
         my_rank=my_rank,
         max_lag=max(0, sliding_window - 1),
     )
-    kv_depths = [*local_depths, *([0] * len(remote_map))]
-    kv_segs = [*local_segs, *([-1] * len(remote_map))]
-    for g, offset in remote_map.items():
+    kv_depths = [*local_depths, *([0] * len(halo.remote_global_to_offset))]
+    kv_segs = [*local_segs, *([-1] * len(halo.remote_global_to_offset))]
+    for g, offset in halo.remote_global_to_offset.items():
         kv_depths[local_padded + offset] = global_depths[g]
         kv_segs[local_padded + offset] = global_seg_ids[g]
     return CpKvExchangePlan(
@@ -387,9 +394,11 @@ def _build_cp_local_kv_plan(
         cp_group=cp_group,
         kv_depths=torch.tensor([kv_depths], dtype=torch.int64, device=device),
         kv_seg_ids=torch.tensor([kv_segs], dtype=torch.int64, device=device),
-        send_indices=torch.tensor(send_rows, dtype=torch.int64, device=device),
-        send_splits=tuple(send_splits),
-        recv_splits=tuple(recv_splits),
+        send_indices=torch.tensor(
+            halo.send_local_rows, dtype=torch.int64, device=device
+        ),
+        send_splits=tuple(halo.send_splits),
+        recv_splits=tuple(halo.recv_splits),
     )
 
 
@@ -440,7 +449,6 @@ def build_inkling2_context_parallel_state(
     sliding_window: int = 1024,
     input_pos: Tensor | None = None,
 ) -> Inkling2PrefixTreeState:
-    """Build exact CP > 1 prefix-tree state with 3-row sconv halo, SWA-1024 KV halo, and full K/V gather."""
     group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
     parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
     if int(group_ids_cpu.shape[0]) != 1:
@@ -538,7 +546,6 @@ def _causal_fallback_state(
     sconv_width: int = 4,
     cu_seqlens: Tensor | None = None,
 ) -> Inkling2PrefixTreeState:
-    """Fallback Inkling2PrefixTreeState when called without ART's PrefixTreeAttentionState."""
     if cu_seqlens is None:
         group_ids = torch.zeros((batch, seq_len), dtype=torch.int64)
         parent_ids = torch.full((batch, seq_len), -1, dtype=torch.int64)
@@ -582,7 +589,6 @@ def resolve_inkling2_state(
     device: torch.device,
     sconv_width: int,
 ) -> Inkling2PrefixTreeState:
-    """Return attached ``Inkling2PrefixTreeState`` or build a causal fallback from ``packed_seq_params``."""
     state = require_inkling2_state(attention_bias)
     if state is not None:
         return state

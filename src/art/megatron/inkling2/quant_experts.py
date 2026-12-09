@@ -1,5 +1,3 @@
-"""Frozen NVFP4 & MXFP8 Megatron grouped-expert linear and TEGroupedMLP modules."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -147,13 +145,6 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
 
 
 class FrozenQuantGroupedLinear(torch.nn.Module):
-    """Frozen NVFP4 or MXFP8 grouped expert linear backed by contiguous 3D buffers.
-
-    Exposes ``weight0..weight{E-1}`` buffer views (with paired scale/amax/denom views
-    via ``_art_paired_buffers`` for EDP > 1 broadcast in ``_fast_weight_loader.py``)
-    while executing fast 3D Triton dequantization into ``_GLOBAL_INKLING2_SCRATCH_POOL``.
-    """
-
     def __init__(
         self,
         num_gemms: int,
@@ -236,7 +227,6 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         return torch.float8_e4m3fn, torch.uint8
 
     def validate_storage_dtypes(self) -> None:
-        """Assert quantized storage buffers kept exact dtypes after mixed-precision wrapping."""
         expected_w, expected_s = self._storage_dtypes()
         if self._weight_q.dtype != expected_w:
             raise RuntimeError(
@@ -362,8 +352,6 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
 
 
 class FrozenQuantColumnParallelGroupedLinear(FrozenQuantGroupedLinear):
-    """Column-parallel (``fc1``) frozen NVFP4/MXFP8 grouped linear."""
-
     def __init__(
         self,
         num_gemms: int,
@@ -396,8 +384,6 @@ class FrozenQuantColumnParallelGroupedLinear(FrozenQuantGroupedLinear):
 
 
 class FrozenQuantRowParallelGroupedLinear(FrozenQuantGroupedLinear):
-    """Row-parallel (``fc2``) frozen NVFP4/MXFP8 grouped linear."""
-
     def __init__(
         self,
         num_gemms: int,
@@ -430,8 +416,6 @@ class FrozenQuantRowParallelGroupedLinear(FrozenQuantGroupedLinear):
 
 
 class FrozenQuantTEGroupedMLP(TEGroupedMLP):
-    """``TEGroupedMLP`` subclass backed by frozen NVFP4 or MXFP8 routed experts."""
-
     def __init__(
         self,
         num_local_experts: int,

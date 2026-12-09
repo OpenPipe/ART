@@ -1,20 +1,3 @@
-"""Inkling 2 TransformerLayer, Bank-Shared Block AttnRes, Looped Core, and Output Softcap.
-
-Key architectural invariants:
-  - **Bank-shared activation checkpointing**: Completed AttnRes blocks (4 on Mini, 8 on Small)
-    live in a shared list referenced by pointer across checkpoint closures — NEVER copied or
-    concatenated per layer, cutting 262K checkpoint HBM by ~5-9x.
-  - **Inkling-2-Mini Looped Core**: Prelude ``0..5`` -> Core ``6..17`` x ``3`` passes
-    (with cross-pass AttnRes ``message_input_query`` and rank-64 ``controllers.{attn,k,v,mlp}``)
-    -> Coda ``18..23``. Single shared LoRA per physical layer accumulates gradients across all
-    3 passes automatically via autograd.
-  - **Per-visit R3 replay**: Every visit ``0..47`` binds its exact ``visit_index`` inside the
-    activation-recompute closure via ``use_route_visit`` + ``capture_routes`` (never a FIFO
-    queue, so reverse-order backward recompute replays exact pass-specific routes).
-  - **Output head**: BF16 ``hidden @ unembed.T`` (+ optional ``lm_head`` LoRA) -> FP32
-    ``30.0 * tanh(logits / 30.0)`` -> mask padded vocab rows ``>= 200_058`` to finite ``-1e30``.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -52,8 +35,6 @@ INKLING2_MASKED_LOGIT = -1e30
 
 
 class Inkling2SiTUActivation(nn.Module):
-    """Softcapped SiTU-GLU expert activation with uncapped gate inside ``sigmoid(g)``."""
-
     def __init__(self, config: Any) -> None:
         super().__init__()
         spec = require_inkling2_spec(config)
@@ -65,8 +46,6 @@ class Inkling2SiTUActivation(nn.Module):
 
 
 class Inkling2MessageGate(nn.Module):
-    """Rank-64 cross-pass controller gate for Inkling-2-Mini looped core layers."""
-
     def __init__(
         self,
         hidden_size: int,
@@ -106,8 +85,6 @@ class Inkling2MessageGate(nn.Module):
 
 
 class Inkling2FinalNorm(MegatronModule):
-    """Final RMSNorm with Block Attention Residual collapse over the shared block bank."""
-
     def __init__(
         self,
         config: Any,
@@ -163,8 +140,6 @@ class Inkling2FinalNorm(MegatronModule):
 
 
 class Inkling2TransformerLayer(TransformerLayer):
-    """Single physical Inkling 2 decoder block with Bank-Shared AttnRes and optional loop controllers."""
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         cfg = cast(Any, self.config)
@@ -181,7 +156,6 @@ class Inkling2TransformerLayer(TransformerLayer):
         device = self.input_layernorm.weight.device
         dtype = cfg.params_dtype
 
-        # Full-attention layers use 3 separate input RMSNorms (input_layernorm == q_input_norm)
         if not self.is_local:
             self.k_input_norm: nn.Module | None = TENorm(
                 cfg, hidden, cfg.layernorm_epsilon
@@ -193,7 +167,6 @@ class Inkling2TransformerLayer(TransformerLayer):
             self.k_input_norm = None
             self.v_input_norm = None
 
-        # AttnRes FP32 queries (layer 0 has no attn_res_query)
         if self.layer_idx > 0:
             q_shape = (hidden,) if self.is_local else (3, hidden)
             aq = nn.Parameter(torch.zeros(q_shape, dtype=torch.float32, device=device))
@@ -206,12 +179,10 @@ class Inkling2TransformerLayer(TransformerLayer):
         setattr(mq, "sequence_parallel", True)
         self.register_parameter("mlp_res_query", mark_keep_in_fp32(mq))
 
-        # Post-MLP static short convolution
         self.mlp_sconv_weight = nn.Parameter(
             torch.zeros((hidden, 1, self.conv_width), dtype=dtype, device=device)
         )
 
-        # Optional looped-core controllers (Inkling-2-Mini layers 6..17)
         loop = spec.loop
         self.is_loop_layer = (
             loop is not None and loop.core_start <= self.layer_idx < loop.core_end
@@ -388,11 +359,6 @@ class Inkling2TransformerLayer(TransformerLayer):
         return out, context
 
 
-# ---------------------------------------------------------------------------
-# Model-level installation: embed_norm, bank-shared looped decoder, output softcap
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class _DecoderRunConfig:
     recompute: bool
@@ -493,7 +459,6 @@ def _inkling2_decoder_forward(
     padding_mask: Tensor | None = None,
     **kwargs: Any,
 ) -> Tensor:
-    """Bank-shared Block AttnRes + optional Looped Core + Per-Visit R3 checkpointed decoder."""
     del attention_mask, context, context_mask, rotary_pos_emb, rotary_pos_cos
     del rotary_pos_sin, rotary_pos_cos_sin, inference_context, sequence_len_offset
     del padding_mask, kwargs
@@ -577,8 +542,6 @@ def _inkling2_output_layer_forward(
     runtime_gather_output: bool | None = None,
     **kwargs: Any,
 ) -> tuple[Tensor, Tensor | None]:
-    # Compute base BF16 projection + optional lm_head LoRA, then promote to FP32,
-    # apply 30.0 * tanh(logits / 30.0), and mask padded vocab columns to finite -1e30.
     base_fn = output_layer._inkling2_original_forward
     logits, bias = base_fn(
         input_,
@@ -687,7 +650,6 @@ def _install_output_patch(output_layer: Any) -> None:
 
 
 def install_inkling2_model_patches(model_chunks: Sequence[Any]) -> None:
-    """Install embed_norm, bank-shared looped decoder, output softcap, and R3 visit indices."""
     for chunk in model_chunks:
         lang_model = unwrap_language_model(chunk)
         cfg = getattr(lang_model, "config", None)

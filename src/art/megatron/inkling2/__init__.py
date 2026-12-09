@@ -1,5 +1,3 @@
-"""Megatron trainer support for Thinking Machines Lab's Inkling 2 models."""
-
 from __future__ import annotations
 
 from art.megatron.inkling2.spec import (

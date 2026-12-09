@@ -1,5 +1,3 @@
-"""CPU unit tests for Inkling 2 spec parsing, quant dequant, LoRA vLLM roundtrip, and canonicalization."""
-
 from __future__ import annotations
 
 import json
@@ -185,7 +183,6 @@ def test_spec_parsing_quant_config_and_exact_lora_param_counts(tmp_path: Path) -
     assert inkling2_expected_lora_params_per_rank(mini)["total"] == 11_597_376
     assert inkling2_expected_lora_params_per_rank(small)["total"] == 130_618_176
 
-    # Deterministic synthetic hf_quant_config.json parsing (dict + disk path)
     synthetic_quant = {
         "model": {
             "parameter_groups": [
@@ -218,8 +215,8 @@ def test_spec_parsing_quant_config_and_exact_lora_param_counts(tmp_path: Path) -
 
 def test_quant_expert_dequant_and_deinterleave() -> None:
     n_out, k_in = 2, 32
-    nib_lo = torch.tensor(3, dtype=torch.uint8)  # 1.5
-    nib_hi = torch.tensor(12, dtype=torch.uint8)  # -2.0
+    nib_lo = torch.tensor(3, dtype=torch.uint8)
+    nib_hi = torch.tensor(12, dtype=torch.uint8)
     packed = torch.full(
         (n_out, k_in // 2), int((nib_hi << 4) | nib_lo), dtype=torch.uint8
     )
@@ -232,13 +229,11 @@ def test_quant_expert_dequant_and_deinterleave() -> None:
     assert torch.allclose(out[:, 1::2], torch.full((n_out, k_in // 2), -4.0))
     assert float(_E2M1_VALUES[3]) == 1.5 and float(_E2M1_VALUES[12]) == -2.0
 
-    # MXFP8 E8M0 scale decode (128 -> 2^1 = 2.0)
     w_fp8 = torch.full((n_out, k_in), 1.5, dtype=torch.float8_e4m3fn)
     ue8m0 = torch.full((n_out, k_in // 32), 128, dtype=torch.uint8)
     out_mx = dequant_mxfp8_reference(w_fp8, ue8m0)
     assert torch.allclose(out_mx, torch.full((n_out, k_in), 3.0))
 
-    # Interleaved w13 -> [gate; up]
     w13 = torch.arange(12, dtype=torch.float32).reshape(6, 2)
     deint = deinterleave_w13(w13, dim=0)
     assert torch.equal(deint[:3], w13[0::2])
@@ -250,7 +245,7 @@ def test_lora_vllm_roundtrip_and_param_canonicalization() -> None:
     prefix = "base_model.model.model.llm.layers.0"
 
     w1_a = torch.randn(1, rank, hidden)
-    w3_a = torch.randn(1, rank, hidden) + 5.0  # strictly distinct from w1_a
+    w3_a = torch.randn(1, rank, hidden) + 5.0
     w1_b = torch.randn(num_experts, inter, rank)
     w3_b = torch.randn(num_experts, inter, rank)
     w2_a = torch.randn(num_experts, rank, inter)
@@ -331,11 +326,9 @@ def test_lora_vllm_roundtrip_and_param_canonicalization() -> None:
     for k, v in exported.items():
         assert torch.allclose(reexported[k], v)
 
-    # Validation symmetry: invalid rank fails in both directions
     with pytest.raises(RuntimeError):
         inkling2_from_vllm_lora_tensors(packed_tensors, adapter_config={"r": 0})
 
-    # Unembed alias normalization
     unembed_alias = {
         "base_model.model.model.llm.unembed.lora_A.weight": lm_a,
         "base_model.model.model.llm.unembed.lora_B.weight": lm_b,
@@ -346,7 +339,6 @@ def test_lora_vllm_roundtrip_and_param_canonicalization() -> None:
     assert torch.equal(imported_unembed["base_model.model.lm_head.lora_A.weight"], lm_a)
     assert torch.equal(imported_unembed["base_model.model.lm_head.lora_B.weight"], lm_b)
 
-    # Adapter param detection and wo_ud.linear_proj base-weight canonicalization
     for seg in (
         "decoder.layers.0.self_attention.wq_du_lora.A_T",
         "decoder.layers.0.self_attention.wr_du_lora.A_T",

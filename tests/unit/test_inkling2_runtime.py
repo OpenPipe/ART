@@ -1,5 +1,3 @@
-"""CPU unit tests for Inkling 2 R3 replay, vision sidecar, FinalNorm, quant validation, and fast weight load."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -26,7 +24,6 @@ from art.megatron.routed_experts import (
 
 
 def _ensure_stub_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Provide minimal `megatron.core` stubs on CPU hosts without Megatron installed."""
     if importlib.util.find_spec("megatron") is not None:
         return
 
@@ -215,7 +212,6 @@ def test_vision_alpha_preservation_and_checkpoint_key_remap() -> None:
 def test_final_norm_is_megatron_module_and_applies_attn_res_mix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Inkling2FinalNorm must NOT inherit TENorm.__new__ factory and must run attn_res_mix."""
     _ensure_stub_megatron(monkeypatch)
     from art.megatron.inkling2.layer import Inkling2FinalNorm
 
@@ -254,7 +250,6 @@ def test_final_norm_is_megatron_module_and_applies_attn_res_mix(
 def test_frozen_quant_storage_dtype_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """validate_storage_dtypes catches corrupted weight, scale, amax, or outer_denom dtypes."""
     _ensure_stub_megatron(monkeypatch)
     from art.megatron.inkling2.quant_experts import FrozenQuantGroupedLinear
 
@@ -275,9 +270,6 @@ def test_fast_weight_loader_expert_sliced_companion_prefetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Expert-sliced companions (`_scale`, `_amax`) & scalar `_outer_scale_denominator`
-    must be prefetched in shard waves with zero fallback disk reads and immediate eviction.
-    """
     from safetensors.torch import save_file
 
     from art.megatron.runtime._fast_weight_loader import (

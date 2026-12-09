@@ -1,20 +1,3 @@
-"""Megatron Bridge for Thinking Machines Lab's Inkling 2 (`inkling2` & `inkling2_loop`).
-
-Supports:
-  - `thinkingmachines/Inkling-2-Mini` (`model_type="inkling2_loop"`, 24 physical / 48 visit layers)
-  - `thinkingmachines/Inkling-2-Small` (`model_type="inkling2"`, 48 layers, NVFP4 L0-39 / MXFP8 L40-47)
-  - `thinkingmachines/Inkling-2-Small-MXFP8` (`model_type="inkling2"`, 48 layers, MXFP8 all layers)
-
-Key features:
-  - Streaming safetensors load via `art_hf_companion_keys` prefetching expert-sliced
-    `_scale` & `_amax` tensors alongside scalar `_outer_scale_denominator` in the same wave.
-  - De-interleaves checkpoint `w13_weight` (`[g0, u0, g1, u1, ...]`) and `w13_weight_scale`
-    into `[gate (0..I-1); up (I..2*I-1)]` at load time.
-  - Native frozen quantized experts (`ART_INKLING2_QUANT_EXPERTS=1`, default) storing NVFP4
-    and MXFP8 bytes directly in `FrozenQuantTEGroupedMLP` without BF16 materialization, OR
-    lazy per-expert BF16 dequantization (`ART_INKLING2_QUANT_EXPERTS=0`) for Mini/ablations.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
@@ -72,8 +55,6 @@ def _detect_expert_format(
 
 @dataclass(frozen=True)
 class _QuantExpertPayload:
-    """Typed HF expert tensor bundle passed from `maybe_modify_loaded_hf_weight`."""
-
     fmt: Inkling2QuantFormat
     weight: Any
     scale: Any | None = None
@@ -82,8 +63,6 @@ class _QuantExpertPayload:
 
 
 class _LazyBf16DequantExperts:
-    """Indexable per-expert dequantizer so BF16 mode never materializes all E experts at once."""
-
     def __init__(
         self,
         fmt: Inkling2QuantFormat,
@@ -113,8 +92,6 @@ class _LazyBf16DequantExperts:
 
 
 class _InterleavedBf16GateUpMapping(FusedGatedExpertMapping):
-    """BF16 mode (`ART_INKLING2_QUANT_EXPERTS=0`): de-interleave `[E, 2I, H]` -> gate + up."""
-
     def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
         del global_param_name
         return ()
@@ -226,8 +203,6 @@ class _FrozenQuantExpertMappingMixin:
 class _Inkling2FrozenQuantGateUpMapping(
     _FrozenQuantExpertMappingMixin, ColumnParallelMapping
 ):
-    """Load native NVFP4/MXFP8/BF16 `w13_weight` + scales into `FrozenQuantColumnParallelGroupedLinear`."""
-
     def __init__(self, megatron_param: str, hf_param: str) -> None:
         ColumnParallelMapping.__init__(self, megatron_param, hf_param)
         self.allow_hf_name_mismatch = True
@@ -245,8 +220,6 @@ class _Inkling2FrozenQuantGateUpMapping(
 class _Inkling2FrozenQuantDownMapping(
     _FrozenQuantExpertMappingMixin, RowParallelMapping
 ):
-    """Load native NVFP4/MXFP8/BF16 `w2_weight` + scales into `FrozenQuantRowParallelGroupedLinear`."""
-
     def __init__(self, megatron_param: str, hf_param: str) -> None:
         RowParallelMapping.__init__(self, megatron_param, hf_param)
         self.allow_hf_name_mismatch = True
@@ -262,10 +235,8 @@ class _Inkling2FrozenQuantDownMapping(
 
 
 class _Inkling2MessageQueriesMapping(ReplicatedMapping):
-    """Merge `middle_cycle_cross_pass_queries` + `middle_cycle_cross_pass_kv_queries` -> `[L_loop, 4, H]`."""
-
     def __init__(self, megatron_param: str, hf_param: dict[str, str]) -> None:
-        super().__init__(megatron_param, hf_param)  # type: ignore[arg-type]
+        super().__init__(megatron_param, hf_param)
         self.allow_hf_name_mismatch = True
 
     def hf_to_megatron(
@@ -274,12 +245,13 @@ class _Inkling2MessageQueriesMapping(ReplicatedMapping):
         megatron_module: torch.nn.Module,
     ) -> torch.Tensor:
         if self.tp_rank == 0:
-            qm = hf_weights["qm"].float()
-            kv = hf_weights["kv"].float()
-            qm_u = qm.unflatten(0, (-1, 2))
-            kv_u = kv.unflatten(0, (-1, 2))
-            # Exact HF Inkling2LoopMergeMessageQueries order: (q, k, v, mlp)
-            merged = torch.cat((qm_u[:, :1], kv_u, qm_u[:, 1:]), dim=1).contiguous()
+            q_query, mlp_query = (
+                hf_weights["q_mlp"].float().unflatten(0, (-1, 2)).unbind(1)
+            )
+            k_query, v_query = hf_weights["kv"].float().unflatten(0, (-1, 2)).unbind(1)
+            merged = torch.stack(
+                (q_query, k_query, v_query, mlp_query), dim=1
+            ).contiguous()
         else:
             merged = torch.empty_like(
                 cast(torch.Tensor, getattr(megatron_module, "message_input_query"))
@@ -288,8 +260,6 @@ class _Inkling2MessageQueriesMapping(ReplicatedMapping):
 
 
 class Inkling2GPTModelProvider(GPTModelProvider):
-    """GPTModelProvider that installs Inkling 2 patches immediately on `provide()`."""
-
     def provide(
         self,
         pre_process: bool | None = None,
@@ -317,7 +287,6 @@ def _register_inkling2_module_types() -> None:
 def _extract_hf_quant_formats(
     hf_pretrained: Any, spec: Inkling2TextSpec
 ) -> tuple[Inkling2QuantFormat, ...]:
-    """Read `hf_quant_config.json` from the checkpoint directory if available."""
     state = getattr(hf_pretrained, "state", None)
     state_source = getattr(state, "source", None)
     raw_paths = (
@@ -508,7 +477,7 @@ def _inkling2_mapping_registry(
             _Inkling2MessageQueriesMapping(
                 "decoder.message_input_query",
                 {
-                    "qm": f"{_LLM}.middle_cycle_cross_pass_queries",
+                    "q_mlp": f"{_LLM}.middle_cycle_cross_pass_queries",
                     "kv": f"{_LLM}.middle_cycle_cross_pass_kv_queries",
                 },
             )
@@ -526,8 +495,6 @@ def _inkling2_mapping_registry(
 
 
 class ArtInkling2TextOnlyBridge(MegatronModelBridge):
-    """Text-only Megatron Bridge for Inkling 2 (`Inkling2ForConditionalGeneration`)."""
-
     def provider_bridge(self, hf_pretrained: Any) -> GPTModelProvider:
         spec = parse_inkling2_text_spec(hf_pretrained.config)
         quant_experts = inkling2_quant_experts_enabled()

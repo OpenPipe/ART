@@ -1,5 +1,3 @@
-"""Model-support handler for Thinking Machines Lab's Inkling 2 (`inkling2` & `inkling2_loop`)."""
-
 from __future__ import annotations
 
 from typing import Any, Literal, Sequence
@@ -92,8 +90,6 @@ def _validate_module_mixed_precision(
 
 
 class Inkling2Handler(DefaultMoeHandler):
-    """ART Megatron model-support handler for Inkling 2 (`inkling2` & `inkling2_loop`)."""
-
     key = "inkling2"
     is_moe = True
     cp_supported = True

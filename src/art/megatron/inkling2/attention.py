@@ -1,15 +1,3 @@
-"""Inkling 2 Megatron ``Inkling2SelfAttention`` module (local SWA-1024 and full attention).
-
-Key properties:
-  - 6 LoRA target projections (``wq_du``, ``wr_du``, ``gate_attn``, ``wk_dv``, ``wv_dv``, ``wo_ud``)
-    plus permanently frozen ``attn_sink_proj``.
-  - L2-clipping on Q, K, and R, with full-layer length scaling ``tau`` applied to BOTH
-    clipped BF16 Q and clipped BF16 R in FP32 -> BF16 (matching HF ``modeling_inkling2.py``).
-  - Weightless RMSNorm on V.
-  - Static (``W=4``, ``1/sqrt(5)``) & dynamic (``W=4``, ``1/sqrt(9)``) causal short convolutions
-    using exact prefix-tree ancestor indices (zero cross-document or cross-branch leakage).
-"""
-
 from __future__ import annotations
 
 import copy
@@ -60,8 +48,6 @@ def _tp_sharded_param(tensor: Tensor, partition_dim: int) -> nn.Parameter:
 
 
 class Inkling2SelfAttention(MegatronModule):
-    """Inkling 2 attention module (local SWA-1024 or full attention) with 6 LoRA hooks."""
-
     def __init__(
         self,
         config: Any,
@@ -134,7 +120,6 @@ class Inkling2SelfAttention(MegatronModule):
             tp_group=self.tp_group,
         )
 
-        # Optional LoRA submodules attached by `apply_inkling2_attention_lora`
         self.wq_du_lora: nn.Module | None = None
         self.wr_du_lora: nn.Module | None = None
         self.gate_attn_lora: nn.Module | None = None

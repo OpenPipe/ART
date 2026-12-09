@@ -1,10 +1,3 @@
-"""CPU-safe configuration parser, visit scheduler, and Megatron block spec for Inkling 2.
-
-Parses raw ``config.json`` and ``hf_quant_config.json`` dicts directly (as well as
-``transformers`` ``PretrainedConfig`` objects when available) so CPU unit tests and
-import-boundary checks do not require ``transformers>=5.24`` or ``megatron``.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -45,7 +38,6 @@ _EXPERT_LAYER_RE = re.compile(
 
 
 def inkling2_quant_experts_enabled(raw: str | None = None) -> bool:
-    """Return True when frozen NVFP4/MXFP8 routed experts are enabled (default: True)."""
     value = (
         (os.environ.get(INKLING2_QUANT_EXPERTS_ENV, "1") if raw is None else raw)
         .strip()
@@ -62,8 +54,6 @@ def inkling2_quant_experts_enabled(raw: str | None = None) -> bool:
 
 @dataclass(frozen=True)
 class Inkling2LoopSpec:
-    """Validated looped-core geometry (non-null iff the model runs multi-pass looping)."""
-
     core_start: int
     core_end: int
     num_passes: int
@@ -83,8 +73,6 @@ class Inkling2LoopSpec:
 
 @dataclass(frozen=True)
 class Inkling2VisitStep:
-    """One logical decoder visit during forward execution."""
-
     visit_index: int
     layer_index: int
     pass_index: int
@@ -93,8 +81,6 @@ class Inkling2VisitStep:
 
 @dataclass(frozen=True)
 class Inkling2TextSpec:
-    """Validated text-decoder specification for Inkling-2-Mini and Inkling-2-Small."""
-
     model_type: str
     hidden_size: int
     num_hidden_layers: int
@@ -149,7 +135,6 @@ class Inkling2TextSpec:
         )
 
     def layer_visit_indices(self, layer_idx: int) -> tuple[int, ...]:
-        """Return every logical visit index executed by physical layer ``layer_idx``."""
         if not 0 <= layer_idx < self.num_hidden_layers:
             raise IndexError(
                 f"layer_idx={layer_idx} out of range for {self.num_hidden_layers} layers"
@@ -172,7 +157,6 @@ class Inkling2TextSpec:
 
 
 def require_inkling2_spec(config: Any) -> Inkling2TextSpec:
-    """Return the validated ``Inkling2TextSpec`` attached to a Megatron config/provider."""
     spec = getattr(config, "inkling2_spec", None)
     if not isinstance(spec, Inkling2TextSpec):
         raise ValueError(
@@ -186,14 +170,6 @@ def inkling2_visit_schedule(
     num_layers: int,
     loop: Inkling2LoopSpec | None = None,
 ) -> tuple[Inkling2VisitStep, ...]:
-    """Return ordered execution visits ``0..num_layer_visits-1``.
-
-    For Inkling-2-Mini (``L=24, core_start=6, core_end=18, num_passes=3``):
-    - Prelude ``i in 0..5`` -> visit ``i`` (``pass_index=0``)
-    - Core pass ``p in 0..2``, ``i in 6..17`` -> visit ``i + p * 12``
-    - Coda ``i in 18..23`` -> visit ``i + 24`` (``pass_index=0``)
-    Total = 48 visits, strictly matching ``[i, i + 12, i + 24]`` for core layers.
-    """
     if loop is None:
         return tuple(
             Inkling2VisitStep(visit_index=i, layer_index=i, pass_index=0)
@@ -241,7 +217,6 @@ def inkling2_expected_lora_params_per_rank(
     include_unembed: bool = True,
     expert_layout: Literal["shared_outer", "per_expert"] = "shared_outer",
 ) -> dict[str, int]:
-    """Compute exact LoRA parameters per unit rank matching Tinker's accounting."""
     h = spec.hidden_size
     hq = spec.num_attention_heads
     hkv = spec.num_key_value_heads
@@ -251,20 +226,20 @@ def inkling2_expected_lora_params_per_rank(
     inter = spec.moe_intermediate_size
     layers = spec.num_hidden_layers
 
-    # 6 attention projections: wq_du, wr_du, gate_attn, wk_dv, wv_dv, wo_ud
-    attn_per_layer = (
-        (h + hq * d)  # wq_du
-        + (h + hq * d_rel)  # wr_du
-        + (h + hq * d)  # gate_attn
-        + (h + hkv * d)  # wk_dv
-        + (h + hkv * d)  # wv_dv
-        + (hq * d + h)  # wo_ud
-    )
-    attn_total = attn_per_layer * layers
+    attn_params_by_proj = {
+        "wq_du": h + hq * d,
+        "wr_du": h + hq * d_rel,
+        "gate_attn": h + hq * d,
+        "wk_dv": h + hkv * d,
+        "wv_dv": h + hkv * d,
+        "wo_ud": hq * d + h,
+    }
+    attn_total = sum(attn_params_by_proj.values()) * layers
 
     if expert_layout == "shared_outer":
-        # Two independent shared A factors (gate_proj & up_proj) + shared B (down_proj)
-        mlp_per_layer = 3 * h + 3 * e * inter
+        shared_outer_factors = 3 * h
+        per_expert_inner_factors = 3 * e * inter
+        mlp_per_layer = shared_outer_factors + per_expert_inner_factors
     else:
         mlp_per_layer = 3 * e * (h + inter)
     mlp_total = mlp_per_layer * layers
@@ -340,7 +315,6 @@ def parse_inkling2_hf_quant_config(
     *,
     num_hidden_layers: int,
 ) -> tuple[Inkling2QuantFormat, ...]:
-    """Parse ``hf_quant_config.json`` into per-layer routed-expert formats."""
     formats: list[Inkling2QuantFormat] = ["bf16"] * num_hidden_layers
     if quant_config is None:
         return tuple(formats)
@@ -377,7 +351,6 @@ def parse_inkling2_text_spec(
     *,
     quant_config: Mapping[str, Any] | str | Path | None = None,
 ) -> Inkling2TextSpec:
-    """Parse an Inkling 2 config dict, ``config.json`` path, or ``PretrainedConfig``."""
     quant_source = quant_config
     if isinstance(config, (str, Path)):
         path = Path(config)
@@ -479,7 +452,6 @@ def build_inkling2_context_parallel_profile(
     *,
     num_pipeline_stages: int = 1,
 ) -> Any:
-    """Build an ART ContextParallelWorkloadProfile for Inkling 2."""
     from art.megatron.context_parallel.types import (
         ContextParallelStageWorkProfile,
         ContextParallelWorkloadProfile,
@@ -509,9 +481,8 @@ def build_inkling2_context_parallel_profile(
     d = int(getattr(config, "kv_channels", 128))
     inter = int(getattr(config, "moe_ffn_hidden_size", 1152))
     topk = int(getattr(config, "moe_router_topk", 8))
-    elem_bytes = 2  # BF16
+    elem_bytes = 2
 
-    # Only full-attention visits do global K/V all-gather; local SWA layers use a bounded halo.
     tile = 128
     tile_pair_flops = 4 * hq * d * tile * tile * max(1, full_count)
     query_flops_per_token = (full_count + local_count) * (
@@ -594,7 +565,6 @@ def _retarget_experts_builder(
 
 
 def get_inkling2_decoder_block_spec(config: Any, vp_stage: int | None = None) -> Any:
-    """Build the MCore ``TransformerBlockSubmodules`` for Inkling-2-Mini / Small."""
     from megatron.core.extensions.transformer_engine import TENorm
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_decoder_block_spec,

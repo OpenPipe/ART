@@ -1,15 +1,3 @@
-"""Core numerical operators for Inkling 2 (CPU-safe, exact FP32 accumulation).
-
-Implements:
-  - Block Attention Residuals (``attn_res_mix``)
-  - Looped-core rank-64 controller gate (``message_gate``)
-  - Unweighted RMSNorm (``unweighted_rms_norm``)
-  - L2 clipping with optional learned scale and full-layer ``tau`` length scaling
-  - SiTU-GLU activation (``situ_and_mul``: uncapped gate inside ``sigmoid(g)``!)
-  - Tree-aware & CP-aware static and dynamic short convolutions (``W = 4``)
-  - Prefix-tree lag-table builder (``build_prefix_tree_sconv_plan``)
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -25,7 +13,6 @@ L2_CLIP_EPS = 1e-6
 
 
 def unweighted_rms_norm(x: Tensor, eps: float = 1e-6) -> Tensor:
-    """Weightless RMSNorm preserving ``x.dtype`` with FP32 variance."""
     dtype = x.dtype
     xf = x.float()
     out = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
@@ -81,11 +68,6 @@ def message_gate(
     *,
     eps: float = ATTN_RES_EPS,
 ) -> Tensor:
-    """Exact Inkling-2-Mini rank-64 cross-pass controller gate.
-
-    Computes ``(1 - forget_gate) * hidden + gain_gate * message`` in FP32 matching
-    HF ``Inkling2LoopMessageGate``.
-    """
     hf = hidden_states.float()
     mf = message.float()
     norm_h = unweighted_rms_norm(hf, eps=eps)
@@ -104,7 +86,6 @@ def l2_clip(
     scale: Tensor | None = None,
     output_scale: Tensor | None = None,
 ) -> Tensor:
-    """Per-head L2 clip in FP32 -> round to ``x.dtype`` -> optional FP32 ``output_scale``."""
     val = x.float()
     if scale is not None:
         val = val * scale.float()
@@ -120,7 +101,6 @@ def length_scaling_tau(
     n_floor: float = 8192.0,
     alpha: float = 0.1,
 ) -> Tensor:
-    """Full-layer length scaling ``1 + alpha * log(max((pos + 1) / n_floor, 1))``."""
     return 1.0 + alpha * torch.log(
         torch.clamp((positions.float() + 1.0) / float(n_floor), min=1.0)
     )
@@ -131,7 +111,6 @@ def situ_and_mul(
     gate_softcap: float = 4.0,
     up_softcap: float = 25.0,
 ) -> Tensor:
-    """Softcapped SiTU-GLU over ``[gate, up]`` with UNCAPPED gate inside ``sigmoid(g)``."""
     gate, up = torch.chunk(inputs.float(), 2, dim=-1)
     sig = torch.sigmoid(gate)
     if gate_softcap > 0.0:
@@ -139,11 +118,6 @@ def situ_and_mul(
     if up_softcap > 0.0:
         up = up_softcap * torch.tanh(up / up_softcap)
     return (gate * sig * up).to(inputs.dtype)
-
-
-# ---------------------------------------------------------------------------
-# Differentiable CP halo & prefix-tree short convolutions
-# ---------------------------------------------------------------------------
 
 
 class ShortConvHalo(Protocol):
@@ -159,8 +133,6 @@ class ShortConvHalo(Protocol):
 
 
 class _CpRowExchange(torch.autograd.Function):
-    """Differentiable arbitrary row exchange across a CP group via ``all_to_all_single``."""
-
     @staticmethod
     def forward(
         ctx: Any,
@@ -220,7 +192,6 @@ def cp_exchange_rows(
     recv_splits: tuple[int, ...],
     cp_group: Any,
 ) -> Tensor:
-    """Exchange arbitrary local rows across ``cp_group`` with exact backward accumulation."""
     return _CpRowExchange.apply(x, send_indices, send_splits, recv_splits, cp_group)
 
 
@@ -235,7 +206,7 @@ class PrefixTreeSconvPlan:
     the document root.
     """
 
-    lag_sources: Tensor  # [W, S_local, B] int64 (or [W, S_local] when B == 1)
+    lag_sources: Tensor
     cp_group: Any | None = None
     send_indices: Tensor | None = None
     send_splits: tuple[int, ...] = ()
@@ -257,14 +228,13 @@ class PrefixTreeSconvPlan:
         if lag == 0:
             return x
         sources = self.lag_sources[lag]
-        if sources.ndim == 1:
-            shifted = extended.index_select(0, sources.clamp(min=0))
-            keep = (sources >= 0).to(shifted.dtype)
-            return shifted * keep.view(-1, *([1] * (shifted.ndim - 1)))
-        # Batched [S_local, B]
         seq_len, batch = sources.shape
+        if batch == 1:
+            row_idx = sources[:, 0]
+            shifted = extended.index_select(0, row_idx.clamp(min=0))
+            keep = (row_idx >= 0).to(shifted.dtype)
+            return shifted * keep.view(-1, *([1] * (shifted.ndim - 1)))
         clamped = sources.clamp(min=0)
-        # extended: [S_ext, B, ...]
         flat_idx = clamped.reshape(-1)
         batch_idx = (
             torch.arange(batch, device=extended.device)
@@ -338,7 +308,6 @@ def build_sconv_plan_from_parents(
     width: int,
     device: torch.device,
 ) -> PrefixTreeSconvPlan:
-    """Build CP=1 exact prefix-tree lag table ``[W, S, B]`` from precomputed ``parent_toks``."""
     batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
     lags = torch.full((width, seq_len, batch), -1, dtype=torch.int64)
     g_rows = group_ids.detach().cpu().tolist()
@@ -354,8 +323,7 @@ def build_sconv_plan_from_parents(
                 cur = parent_tok[cur] if cur >= 0 else -1
                 if cur < 0:
                     break
-    lag_sources = lags[:, :, 0] if batch == 1 else lags
-    return PrefixTreeSconvPlan(lag_sources=lag_sources.to(device=device))
+    return PrefixTreeSconvPlan(lag_sources=lags.to(device=device))
 
 
 def build_prefix_tree_sconv_plan(

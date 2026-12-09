@@ -52,7 +52,6 @@ INKLING2_ATTN_COLUMN_TARGETS: tuple[tuple[str, str, str], ...] = (
 
 
 def inkling2_adapter_layer_prefix(layer: Any) -> str:
-    """Canonical Tinker/PEFT layer prefix: `base_model.model.model.llm.layers.{i}`."""
     return f"{INKLING2_LAYER_PREFIX}{int(layer.layer_number) - 1}"
 
 
@@ -66,7 +65,6 @@ def apply_inkling2_attention_lora(
     alpha: int = LORA_ALPHA,
     lora_layout: LoraLayout | None = None,
 ) -> None:
-    """Attach LoRA to Inkling 2's 6 attention targets (`attn_sink_proj` stays frozen)."""
     prefix = f"{adapter_model_prefix}.attn"
     for target, attr, linear_attr in INKLING2_ATTN_COLUMN_TARGETS:
         if _targets_include(target_modules, target):
@@ -104,7 +102,6 @@ def wrap_inkling2_grouped_moe_experts(
     alpha: int = LORA_ALPHA,
     lora_layout: LoraLayout | None = None,
 ) -> None:
-    """Attach MoE expert LoRA with TWO INDEPENDENT `gate_proj` and `up_proj` A factors."""
     if not _targets_include(target_modules, "experts"):
         return
 
@@ -119,8 +116,6 @@ def wrap_inkling2_grouped_moe_experts(
     linear_fc1 = _unwrap_attr(experts.linear_fc1, "linear_fc1", fc1_types)
     linear_fc2 = _unwrap_attr(experts.linear_fc2, "linear_fc2", fc2_types)
 
-    # CRITICAL: fused_gate_up=False gives TWO INDEPENDENT shared [1, H, r] A factors
-    # (gate_lora for w1 and up_lora for w3), matching Tinker's exact 3*H + 3*E*I count.
     fc1_lora = MLPExpertsLinearFC1LoRA(
         adapter_model_prefix=expert_prefix,
         linear_fc1=linear_fc1,
@@ -152,14 +147,11 @@ def apply_inkling2_lm_head_lora(
     alpha: int = LORA_ALPHA,
     lora_layout: LoraLayout | None = None,
 ) -> None:
-    """Attach `base_model.model.lm_head` LoRA to `output_layer` (applied BEFORE softcap)."""
     for chunk in model_chunks:
         lang_model = unwrap_language_model(chunk)
         output_layer = getattr(lang_model, "output_layer", None)
         if output_layer is None or hasattr(output_layer, "lm_head_lora"):
             continue
-        # Note: _inkling2_output_layer_forward consumes output_layer.lm_head_lora
-        # BEFORE FP32 30*tanh(x/30) softcapping and finite -1e30 padded vocab masking.
         lm_head_lora = build_lm_head_lora(
             output_layer,
             adapter_model_prefix=INKLING2_UNEMBED_KEY_PREFIX,

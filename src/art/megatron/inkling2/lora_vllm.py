@@ -1,9 +1,7 @@
-"""CPU-safe PEFT / vLLM LoRA tensor conversion helpers for Inkling 2."""
-
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -24,15 +22,28 @@ _UNEMBED_KEY_RE = re.compile(
     r"^base_model\.model\.model\.llm\.unembed\.(?P<lora>lora_[AB])\.weight$"
 )
 
-# (peft_proj, art_module, shared_outer_slot)
-MOE_PROJECTION_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("w1", "gate_proj", "lora_A"),
-    ("w3", "up_proj", "lora_A"),
-    ("w2", "down_proj", "lora_B"),
+
+class MoeProjectionSpec(NamedTuple):
+    peft_proj: str
+    art_module: str
+    shared_outer_slot: str
+
+
+class _SlotSpec(NamedTuple):
+    peft_proj: str
+    art_module: str
+    lora: str
+    is_shared_outer: bool
+
+
+MOE_PROJECTION_SPECS: tuple[MoeProjectionSpec, ...] = (
+    MoeProjectionSpec("w1", "gate_proj", "lora_A"),
+    MoeProjectionSpec("w3", "up_proj", "lora_A"),
+    MoeProjectionSpec("w2", "down_proj", "lora_B"),
 )
-_SLOT_SPECS: tuple[tuple[str, str, str, bool], ...] = tuple(
-    (proj, art_mod, lora, lora == shared_slot)
-    for proj, art_mod, shared_slot in MOE_PROJECTION_SPECS
+_SLOT_SPECS: tuple[_SlotSpec, ...] = tuple(
+    _SlotSpec(spec.peft_proj, spec.art_module, lora, lora == spec.shared_outer_slot)
+    for spec in MOE_PROJECTION_SPECS
     for lora in ("lora_A", "lora_B")
 )
 
@@ -67,7 +78,6 @@ def _unpack_peft_3d_moe_slots(
     prefix: str,
     adapter_config: dict[str, Any],
 ) -> tuple[dict[tuple[str, str], torch.Tensor], int]:
-    """Validate and unpack 2D packed or 3D PEFT MoE LoRA slots into uniform 3D tensors."""
     required = tuple((proj, lora) for proj, _, lora, _ in _SLOT_SPECS)
     missing = [s for s in required if s not in slots]
     if missing:
@@ -216,7 +226,6 @@ def inkling2_to_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Convert Inkling 2 ART internal LoRA tensors to ``shared_outer_v1`` 3D PEFT format."""
     shared_outer = _is_shared_outer(adapter_config)
     packed_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
     per_expert_groups: dict[str, dict[int, dict[str, dict[str, torch.Tensor]]]] = {}
@@ -260,7 +269,6 @@ def inkling2_from_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
-    """Restore Inkling 2 PEFT / compact / vLLM LoRA tensors to ART per-expert keys."""
     peft_3d_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
     compact_groups: dict[str, dict[tuple[str, str, str], torch.Tensor]] = {}
     used_keys: set[str] = set()

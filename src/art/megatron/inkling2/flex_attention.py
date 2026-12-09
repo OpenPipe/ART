@@ -1,5 +1,3 @@
-"""CPU-safe relative-bias + outside-softmax sink FlexAttention and sparse BlockMask builder."""
-
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -43,7 +41,6 @@ def raise_recompile_limits() -> None:
 
 
 def flex_padded_length(seq_len: int) -> int:
-    """Bucketed sequence length for FlexAttention (``128`` up to ``1024``, then ``1024``)."""
     if seq_len <= 0:
         return _FLEX_BLOCK
     step = _FLEX_BLOCK if seq_len <= _FLEX_BUCKET else _FLEX_BUCKET
@@ -225,19 +222,18 @@ def _eager_relative_sink_attention(
     window: int | None,
     out_dtype: torch.dtype,
 ) -> Tensor:
-    """Exact FP32 eager reference for CPU unit tests (handles arbitrary prefix trees)."""
     q_len, batch, heads, head_dim = (int(d) for d in query.shape)
     kv_len = int(key.shape[0])
     kv_heads = int(key.shape[2])
     repeat = heads // kv_heads
     extent = int(rel_logits.shape[-1])
 
-    q = query.float().permute(1, 2, 0, 3)  # [B, Hq, S_q, D]
+    q = query.float().permute(1, 2, 0, 3)
     k = key.float().repeat_interleave(repeat, dim=2).permute(1, 2, 0, 3)
     v = value.float().repeat_interleave(repeat, dim=2).permute(1, 2, 0, 3)
 
     scores = torch.einsum("bhqd,bhkd->bhqk", q, k) * (head_dim**-0.5)
-    dist = q_depths[:, :, None] - kv_depths[:, None, :]  # [B, S_q, S_kv]
+    dist = q_depths[:, :, None] - kv_depths[:, None, :]
     gather_idx = (
         dist.clamp(0, extent - 1).unsqueeze(1).expand(batch, heads, q_len, kv_len)
     )
@@ -245,8 +241,8 @@ def _eager_relative_sink_attention(
     in_range = ((dist >= 0) & (dist < extent)).unsqueeze(1)
     scores = scores + torch.where(in_range, bias, torch.zeros_like(bias))
 
-    qs = q_seg_ids[:, :, None]  # [B, S_q, 1]
-    ks = kv_seg_ids[:, None, :]  # [B, 1, S_kv]
+    qs = q_seg_ids[:, :, None]
+    ks = kv_seg_ids[:, None, :]
     b_idx = torch.arange(batch, device=query.device)[:, None, None]
     anc = is_ancestor[b_idx, qs.clamp(min=0), ks.clamp(min=0)]
     visible = (qs >= 0) & (ks >= 0) & anc & (dist >= 0)
@@ -474,7 +470,6 @@ def relative_sink_flex_attention(
     structure_signature: tuple[Any, ...],
     out_dtype: torch.dtype = torch.float32,
 ) -> Tensor:
-    """Run FlexAttention (CUDA) or eager reference (CPU) with tree-depth relative bias + sink."""
     if rel_logits is None and (rel is None or rel_logits_proj is None):
         raise ValueError(
             "relative_sink_flex_attention requires either rel_logits or (rel, rel_logits_proj)."

@@ -1,5 +1,3 @@
-"""CPU unit tests for Inkling 2 ops, prefix-tree state, CP exchange plans, and FlexAttention masks."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -38,7 +36,7 @@ def test_ops_math_and_prefix_tree_sconv_isolation() -> None:
     )
     assert torch.allclose(actual, expected, atol=1e-6)
 
-    v = torch.tensor([[30.0, 40.0]])  # norm=50
+    v = torch.tensor([[30.0, 40.0]])
     clipped = l2_clip(v, 10.0)
     assert torch.allclose(clipped, torch.tensor([[6.0, 8.0]]), atol=1e-5)
 
@@ -59,7 +57,6 @@ def test_ops_math_and_prefix_tree_sconv_isolation() -> None:
     )
     assert blended.shape == h.shape
 
-    # Prefix-tree sconv: root [0..3], branch A [4..6] parent=0, branch B [7..9] parent=0.
     group_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 2, 2, 2]], dtype=torch.int64)
     parent_ids = torch.tensor([[-1, -1, -1, -1, 0, 0, 0, 0, 0, 0]], dtype=torch.int64)
     parent_tok, depths, _ = compute_prefix_tree_ancestors_and_depths(
@@ -92,7 +89,6 @@ def test_ops_math_and_prefix_tree_sconv_isolation() -> None:
 
 
 def test_prefix_tree_self_parent_multi_root_and_attention_isolation() -> None:
-    """Canonical self-parented roots (`parent_id == group_id`) must never spin or leak."""
     group_ids = torch.tensor(
         [[0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]], dtype=torch.int64
     )
@@ -160,7 +156,6 @@ def test_prefix_tree_self_parent_multi_root_and_attention_isolation() -> None:
 
 
 def test_uneven_cp_state_sizing_and_full_kv_all_to_all_plan() -> None:
-    """CP > 1 must size per-rank buffers to local_padded and all-to-all uneven valid_counts."""
     group_ids = torch.tensor(
         [[0] * 640 + [1] * 432 + [2] * 760 + [3] * 728], dtype=torch.int64
     )
@@ -203,7 +198,6 @@ def test_uneven_cp_state_sizing_and_full_kv_all_to_all_plan() -> None:
 
 
 def test_sparse_block_mask_matches_dense_oracle() -> None:
-    """Sparse BlockMask.from_kv_blocks must match dense mask_mod across windows & Q!=KV."""
     kv_len, q_len = 640, 384
     group_ids = torch.tensor(
         [[0] * 160 + [1] * 160 + [2] * 160 + [3] * 160], dtype=torch.int64
@@ -274,7 +268,6 @@ def test_sparse_block_mask_matches_dense_oracle() -> None:
 
 
 def test_plan_flex_head_chunks_prevents_int32_stride_overflow() -> None:
-    """Head chunking keeps every chunk uniform in shape and strictly <= 2^30 elements."""
     for n_q, n_kv in ((24, 8), (48, 8)):
         for pad_q_len in (2560, 65536, 131072, 262144):
             chunks = _plan_flex_head_chunks(

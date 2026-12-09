@@ -20,6 +20,8 @@ from torch import Tensor
 
 NVFP4_BLOCK_SIZE = 16
 MXFP8_BLOCK_SIZE = 32
+_NVFP4_PAIRS_PER_BLOCK_SHIFT = (NVFP4_BLOCK_SIZE // 2).bit_length() - 1
+_MXFP8_BLOCK_SHIFT = MXFP8_BLOCK_SIZE.bit_length() - 1
 _E2M1_VALUES = (
     0.0,
     0.5,
@@ -112,10 +114,6 @@ def dequant_mxfp8_reference(values: Tensor, scale: Tensor) -> Tensor:
     return values.float() * exponents
 
 
-# ---------------------------------------------------------------------------
-# Fast Triton CUDA kernels for 3D expert tensors (int64 indexing for > 2^31)
-# ---------------------------------------------------------------------------
-
 _TRITON_KERNELS_LOADED = False
 _nvfp4_3d_kernel: Any = None
 _mxfp8_3d_kernel: Any = None
@@ -131,9 +129,6 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
 
     @triton.jit
     def _decode_e2m1_nibble(nib, full_scale):
-        # Bit-exact E2M1 decoding without shared-memory LUT lookups:
-        # mag in 0..7: exp = mag >> 1, man = mag & 1
-        # exp == 0 -> man * 0.5; else (2.0 + man) * (1 << (exp - 1)) * 0.5
         mag = nib & 7
         exp = mag >> 1
         man = (mag & 1).to(tl.float32)
@@ -156,16 +151,16 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
         k_scales,
         total_pairs,
         BLOCK_PAIRS: tl.constexpr,
+        SCALE_SHIFT: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         pair_offs = pid * BLOCK_PAIRS + tl.arange(0, BLOCK_PAIRS).to(tl.int64)
         mask = pair_offs < total_pairs
 
-        # pair_offs indexes into [E, N, K//2]
         col_pair = pair_offs % k_half
         row_flat = pair_offs // k_half
         expert_idx = row_flat // n_rows_per_expert
-        scale_col = col_pair >> 3  # 16 elements = 8 packed uint8 pairs per block
+        scale_col = col_pair >> SCALE_SHIFT
 
         packed = tl.load(packed_ptr + pair_offs, mask=mask, other=0).to(tl.int32)
         s_val = tl.load(
@@ -191,6 +186,7 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
         k_scales,
         total_elems,
         BLOCK_ELEMS: tl.constexpr,
+        SCALE_SHIFT: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS).to(tl.int64)
@@ -198,7 +194,7 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
 
         col = offs % k_cols
         row_flat = offs // k_cols
-        scale_col = col >> 5  # block-32 along K
+        scale_col = col >> SCALE_SHIFT
 
         val = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         raw_scale = tl.load(
@@ -261,6 +257,7 @@ def dequant_nvfp4_3d_to_bf16(
         int(scale_c.shape[2]),
         total_pairs,
         BLOCK_PAIRS=block_pairs,
+        SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
         num_warps=4,
     )
     return out
@@ -304,14 +301,13 @@ def dequant_mxfp8_3d_to_bf16(
         int(scale_c.shape[2]),
         total_elems,
         BLOCK_ELEMS=block_elems,
+        SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
         num_warps=4,
     )
     return out
 
 
 class StaticScratchPool:
-    """Single reused BF16 scratch buffer per device sized to ``max(w13, w2)`` elements."""
-
     def __init__(self) -> None:
         self._buf_by_device: dict[torch.device, Tensor] = {}
 

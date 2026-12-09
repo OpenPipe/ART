@@ -1,5 +1,3 @@
-"""Frozen BF16 HF ``Inkling2VisionModel`` sidecar with alpha-preserving RGBA preprocessing."""
-
 from __future__ import annotations
 
 import io
@@ -65,7 +63,6 @@ def _remap_visual_key(key: str) -> str:
 def _remap_inkling2_visual_state_dict(
     raw_state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    """Normalize raw ``model.visual.*`` checkpoint keys to HF ``Inkling2VisionModel`` keys."""
     return {_remap_visual_key(k): v for k, v in raw_state_dict.items()}
 
 
@@ -104,8 +101,6 @@ def _coerce_inkling2_vision_config(vision_config: Any, vision_cfg_cls: Any) -> A
 
 
 class Inkling2VisionSidecar(_FrozenGridVisionSidecar):
-    """Frozen BF16 HF ``Inkling2VisionModel`` sidecar for Inkling 2 (``inkling2`` / ``inkling2_loop``)."""
-
     uses_mrope = False
     _decode_image = staticmethod(_decode_preserving_alpha_image)
     _grid_thw_kwarg = "image_grid_thw"
