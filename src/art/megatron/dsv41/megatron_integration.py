@@ -40,6 +40,7 @@ from art.megatron.dsv41.attention import (
     Dsv41ContextParallelInfo,
     Dsv41PrefixTreeState,
     Dsv41SharedContext,
+    all_gather_to_global_nograd,
 )
 from art.megatron.dsv41.engram import (
     Dsv41Engram,
@@ -877,6 +878,27 @@ def _slice_engram_hashes_for_cp(
     if cp_info is None or cp_info.cp_size <= 1:
         return engram_hashes
     out: dict[int, Tensor] = {}
+    if cp_info.local_to_global is not None:
+        l2g = cp_info.local_to_global.detach().cpu().to(torch.long)
+        valid = (
+            cp_info.local_valid_mask.detach().cpu()
+            if cp_info.local_valid_mask is not None
+            else (l2g >= 0)
+        )
+        l2g_clamped = l2g.clamp_min(0)
+        for lid, h in engram_hashes.items():
+            if int(h.shape[1]) == int(local_seq_len) and int(h.shape[1]) != int(
+                cp_info.global_seq_len
+            ):
+                out[lid] = h
+            else:
+                idx = l2g_clamped.to(device=h.device)
+                sliced = h.index_select(1, idx).contiguous()
+                if not bool(valid.all().item()):
+                    v_mask = valid.to(device=h.device).view(1, -1, 1)
+                    sliced = torch.where(v_mask, sliced, torch.zeros_like(sliced))
+                out[lid] = sliced
+        return out
     s0 = cp_info.local_start
     s1 = s0 + int(local_seq_len)
     for lid, h in engram_hashes.items():
@@ -940,6 +962,7 @@ def install_dsv41_decoder_runtime(
             def _dsv41_preprocess(
                 *args: Any,
                 _orig: Any = orig_preprocess,
+                _gpt: Any = gpt,
                 _decoder: Any = decoder,
                 **kwargs: Any,
             ) -> Any:
@@ -947,7 +970,20 @@ def install_dsv41_decoder_runtime(
                 position_ids = args[1] if len(args) > 1 else kwargs.get("position_ids")
                 setattr(_decoder, "_art_dsv41_pending_input_ids", input_ids)
                 setattr(_decoder, "_art_dsv41_pending_position_ids", position_ids)
-                output = list(_orig(*args, **kwargs))
+                # DSV4.1 computes its own per-layer YaRN RoPE from `prefix_tree.position_ids`
+                # inside `Dsv41Attention` and discards Megatron's `rotary_pos_emb`.
+                # Temporarily disable `rotary_pos_emb.cp_group` during `_orig` so
+                # Megatron's `get_pos_emb_on_this_cp_rank` does not reshape-crash when
+                # general-CP `local_seq_len` is not even (e.g. odd/short sequences).
+                rotary_pos_emb = getattr(_gpt, "rotary_pos_emb", None)
+                rotary_cp_group = getattr(rotary_pos_emb, "cp_group", None)
+                if rotary_cp_group is not None:
+                    setattr(rotary_pos_emb, "cp_group", None)
+                try:
+                    output = list(_orig(*args, **kwargs))
+                finally:
+                    if rotary_cp_group is not None:
+                        setattr(rotary_pos_emb, "cp_group", rotary_cp_group)
                 decoder_input = cast(Tensor | None, output[0])
                 if (
                     decoder_input is not None
@@ -996,15 +1032,19 @@ def install_dsv41_decoder_runtime(
                     sequence_len_offset,
                 )
                 S_local = int(hidden_states.shape[0])
-                cp_info = _resolve_cp_info(_decoder, S_local)
-
-                # Extract prefix-tree state prepared by `Dsv41Handler.build_prefix_tree_model_state`.
+                # Extract prefix-tree & general CP state prepared by `Dsv41Handler.build_prefix_tree_model_state`.
                 prefix_tree: Dsv41PrefixTreeState | None = None
+                cp_info: Dsv41ContextParallelInfo | None = None
                 model_state = getattr(attention_bias, "model_state", None)
                 if isinstance(model_state, dict):
                     pt = model_state.get("dsv41")
                     if isinstance(pt, Dsv41PrefixTreeState):
                         prefix_tree = pt
+                    cp_from_state = model_state.get("dsv41_cp_info")
+                    if isinstance(cp_from_state, Dsv41ContextParallelInfo):
+                        cp_info = cp_from_state
+                if cp_info is None:
+                    cp_info = _resolve_cp_info(_decoder, S_local)
 
                 # Compute Engram hashes from captured `input_ids` when hasher is attached.
                 input_ids = getattr(_decoder, "_art_dsv41_pending_input_ids", None)
@@ -1014,10 +1054,31 @@ def install_dsv41_decoder_runtime(
                 engram_hashes: dict[int, Tensor] = {}
                 hasher = getattr(_decoder, "_art_dsv41_ngram_hasher", None)
                 if isinstance(hasher, NgramHashState) and isinstance(input_ids, Tensor):
-                    group_ids = getattr(attention_bias, "group_ids", None)
-                    parent_ids = getattr(attention_bias, "parent_ids", None)
+                    group_ids = (
+                        prefix_tree.group_ids
+                        if prefix_tree is not None
+                        else getattr(attention_bias, "group_ids", None)
+                    )
+                    parent_ids = (
+                        prefix_tree.parent_ids
+                        if prefix_tree is not None
+                        else getattr(attention_bias, "parent_ids", None)
+                    )
+                    hash_input_ids = input_ids
+                    if (
+                        cp_info is not None
+                        and cp_info.cp_size > 1
+                        and cp_info.global_to_gathered is not None
+                        and int(input_ids.shape[-1]) == S_local
+                    ):
+                        ids_2d = (
+                            input_ids if input_ids.ndim == 2 else input_ids.unsqueeze(0)
+                        )
+                        hash_input_ids = all_gather_to_global_nograd(
+                            ids_2d, cp_info=cp_info
+                        )
                     raw_hashes = hasher.hash_batch(
-                        input_ids,
+                        hash_input_ids,
                         group_ids=group_ids,
                         parent_ids=parent_ids,
                     )

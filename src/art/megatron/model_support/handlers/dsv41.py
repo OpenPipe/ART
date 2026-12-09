@@ -6,7 +6,10 @@ from typing import Any, Literal, Mapping, Sequence
 
 import torch
 
-from art.megatron.dsv41.attention import build_dsv41_prefix_tree_state
+from art.megatron.dsv41.attention import (
+    build_dsv41_cp_info_from_layout_index,
+    build_dsv41_prefix_tree_state,
+)
 from art.megatron.dsv41.bridge import ensure_dsv41_bridge_registered as _ensure_bridge
 from art.megatron.dsv41.layer import Dsv41HyperConnection
 from art.megatron.dsv41.lora import (
@@ -169,19 +172,54 @@ class Dsv41Handler(DefaultMoeHandler):
         self,
         context: PrefixTreeModelStateContext,
     ) -> dict[str, Any]:
-        if context.input_pos is None:
-            raise RuntimeError(
-                "DSV4.1 prefix-tree compression layouts require input_pos."
+        cp_state = context.context_parallel_state
+        cp_info = None
+        if cp_state is not None:
+            rank_plan = cp_state.rank_plan
+            cp_group = cp_state.cp_group
+            cp_size = int(cp_group.size()) if cp_group is not None else 1
+            cp_rank = int(rank_plan.rank)
+            global_seq_len = int(rank_plan.original_seq_len)
+            local_seq_len = (
+                int(context.input_pos.shape[-1])
+                if context.input_pos is not None
+                else global_seq_len
             )
+            if cp_size > 1 and rank_plan.token_layout_index is not None:
+                cp_info = build_dsv41_cp_info_from_layout_index(
+                    token_layout_index=rank_plan.token_layout_index,
+                    cp_rank=cp_rank,
+                    cp_size=cp_size,
+                    cp_group=cp_group,
+                    global_seq_len=global_seq_len,
+                    local_seq_len=local_seq_len,
+                    device=context.device,
+                )
+            global_pos = cp_state.input_pos
+            global_group_ids = cp_state.group_ids
+            global_parent_ids = cp_state.parent_ids
+        else:
+            if context.input_pos is None:
+                raise RuntimeError(
+                    "DSV4.1 prefix-tree compression layouts require input_pos."
+                )
+            global_pos = context.input_pos
+            global_group_ids = context.group_ids
+            global_parent_ids = context.parent_ids
+
         state = build_dsv41_prefix_tree_state(
-            position_ids=context.input_pos,
-            group_ids=context.group_ids,
-            parent_ids=context.parent_ids,
+            position_ids=global_pos,
+            group_ids=global_group_ids,
+            parent_ids=global_parent_ids,
             sliding_window=128,
             ratios=(1, 2),
             device=context.device,
+            cp_info=cp_info,
         )
-        return {"dsv41": state}
+        out: dict[str, Any] = {"dsv41": state}
+        if cp_info is not None:
+            out["dsv41_cp_info"] = cp_info
+        return out
 
     def collect_layer_families(self, provider: Any) -> list[LayerFamilyInstance]:
         del provider

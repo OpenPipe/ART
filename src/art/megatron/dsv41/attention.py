@@ -45,6 +45,10 @@ from art.megatron.dsv41.indexer import (
     ste_fp8_ue8m0_act_quant,
 )
 from art.megatron.dsv41.spec import Dsv41Config
+from art.megatron.prefix_tree import (
+    parse_prefix_tree,
+    prefix_tree_row_predecessors,
+)
 
 
 def _rms_norm_fp32(x: Tensor, weight: Tensor, eps: float) -> Tensor:
@@ -278,26 +282,133 @@ def sparse_mqa_attention(
 
 
 @dataclass(frozen=True)
+class Dsv41CompactVisibility:
+    """O(S) packed/prefix-tree visibility representation (zero O(S^2) materialization)."""
+
+    q_group_idx: Tensor  # [B, S_q] int64
+    q_pos: Tensor  # [B, S_q] int64
+    q_valid: Tensor  # [B, S_q] bool
+    comp_group_idx: Tensor  # [B, S_c] int64
+    comp_end_pos: Tensor  # [B, S_c] int64
+    comp_valid: Tensor  # [B, S_c] bool
+    group_visible: Tensor  # [B, G, G] bool
+
+    def slice_mask(self, s0: int, s1: int, device: torch.device) -> Tensor:
+        qg = self.q_group_idx[:, s0:s1].to(device)
+        qp = self.q_pos[:, s0:s1].to(device)
+        qv = self.q_valid[:, s0:s1].to(device)
+        cg = self.comp_group_idx.to(device)
+        ce = self.comp_end_pos.to(device)
+        cv = self.comp_valid.to(device)
+        gv = self.group_visible.to(device)
+        B = int(qg.shape[0])
+        b_idx = torch.arange(B, device=device).view(B, 1, 1)
+        anc_ok = gv[b_idx, qg.unsqueeze(-1), cg.unsqueeze(1)]
+        pos_ok = ce.unsqueeze(1) <= qp.unsqueeze(-1)
+        return anc_ok & pos_ok & qv.unsqueeze(-1) & cv.unsqueeze(1)
+
+
+@dataclass(frozen=True)
 class Dsv41RatioLayout:
     """Prefix-tree / packed compression layout for a single compression ratio (`1` or `2`)."""
 
     ratio: int
     pair_indices: Tensor  # [B, S_c, ratio] int64 physical token indices
     comp_start_pos: Tensor  # [B, S_c] int64 logical start position for RoPE
-    visible_mask: Tensor  # [B, S, S_c] bool causal + ancestry visibility
+    visible_mask: Tensor | None = None  # [B, S, S_c] bool (small S only)
+    compact_visibility: Dsv41CompactVisibility | None = None
 
 
 @dataclass(frozen=True)
 class Dsv41PrefixTreeState:
     """Packed / prefix-tree metadata ensuring zero cross-sequence leakage."""
 
-    position_ids: Tensor  # [B, S] int64 logical token positions
-    group_ids: Tensor  # [B, S] int64 segment ids
-    parent_ids: Tensor  # [B, S] int64 parent segment ids (-1 for root)
+    position_ids: Tensor  # [B, S_q] int64 logical token positions (local when CP > 1)
+    group_ids: Tensor  # [B, S_global] int64 segment ids
+    parent_ids: Tensor  # [B, S_global] int64 parent segment ids (-1 for root)
     swa_indices: (
-        Tensor  # [B, S, W] int32 exact SWA-128 physical key indices (-1 masked)
+        Tensor  # [B, S_q, W] int32 exact SWA-128 physical key indices (-1 masked)
     )
     ratio_layouts: dict[int, Dsv41RatioLayout]
+    is_single_causal_chain: bool = False
+    local_valid_mask: Tensor | None = None  # [S_q] bool (True for non-padding rows)
+
+
+def build_dsv41_cp_info_from_layout_index(
+    *,
+    token_layout_index: Any,
+    cp_rank: int,
+    cp_size: int,
+    cp_group: Any,
+    global_seq_len: int,
+    local_seq_len: int,
+    device: torch.device | None = None,
+) -> Dsv41ContextParallelInfo:
+    """Build exact general-layout CP metadata from ART's `TokenLayoutIndex`.
+
+    Handles arbitrary contiguous, 2-slab zigzag, packed prefix-tree, padded,
+    and uneven per-rank causal-ramp token counts (padding to `max_local_len`
+    across ranks before `all_gather`).
+    """
+    ranges_by_rank = token_layout_index.ownership_ranges_by_rank
+    max_rank_end = int(local_seq_len)
+    max_global_end = int(global_seq_len)
+    for rank in range(int(cp_size)):
+        for g_start, g_end, l_start in ranges_by_rank[rank]:
+            end_l = int(l_start) + max(0, int(g_end) - int(g_start))
+            if end_l > max_rank_end:
+                max_rank_end = end_l
+            if int(g_end) > max_global_end:
+                max_global_end = int(g_end)
+    global_seq_len = max_global_end
+    if getattr(token_layout_index, "token_counts_by_rank", None):
+        max_rank_end = max(
+            max_rank_end,
+            max(int(c) for c in token_layout_index.token_counts_by_rank),
+        )
+    # Use a uniform `gather_seq_len` shared across ALL CP ranks for `all_gather`.
+    # If `local_seq_len` exceeds `max_rank_end` due to per-rank padding, synchronize
+    # via `all_reduce(MAX)` when `cp_group` is live.
+    gather_seq_len = max_rank_end
+    if cp_group is not None and int(cp_size) > 1 and dist.is_initialized():
+        len_dev = device if device is not None else torch.device("cpu")
+        t_len = torch.tensor([gather_seq_len], dtype=torch.long, device=len_dev)
+        dist.all_reduce(t_len, op=dist.ReduceOp.MAX, group=cp_group)
+        gather_seq_len = int(t_len.item())
+
+    local_to_global_all = torch.full(
+        (int(cp_size), gather_seq_len), -1, dtype=torch.long
+    )
+    global_to_gathered = torch.zeros(int(global_seq_len), dtype=torch.long)
+    for rank in range(int(cp_size)):
+        for g_start, g_end, l_start in ranges_by_rank[rank]:
+            length = int(g_end) - int(g_start)
+            if length <= 0:
+                continue
+            g_range = torch.arange(int(g_start), int(g_end), dtype=torch.long)
+            l_range = torch.arange(
+                int(l_start), int(l_start) + length, dtype=torch.long
+            )
+            local_to_global_all[rank, l_range] = g_range
+            global_to_gathered[g_range] = rank * gather_seq_len + l_range
+    my_l2g = local_to_global_all[int(cp_rank), : int(local_seq_len)].contiguous()
+    my_valid = my_l2g >= 0
+    dev = device if device is not None else torch.device("cpu")
+    local_start = (
+        int(my_l2g[0].item()) if int(local_seq_len) > 0 and bool(my_valid[0]) else 0
+    )
+    return Dsv41ContextParallelInfo(
+        cp_rank=int(cp_rank),
+        cp_size=int(cp_size),
+        cp_group=cp_group,
+        global_seq_len=int(global_seq_len),
+        local_start=local_start,
+        local_len=int(local_seq_len),
+        gather_seq_len=int(gather_seq_len),
+        local_to_global=my_l2g.to(dev),
+        global_to_gathered=global_to_gathered.to(dev),
+        local_valid_mask=my_valid.to(dev),
+    )
 
 
 def build_dsv41_prefix_tree_state(
@@ -308,17 +419,13 @@ def build_dsv41_prefix_tree_state(
     sliding_window: int = 128,
     ratios: tuple[int, ...] = (1, 2),
     device: torch.device | None = None,
+    cp_info: Dsv41ContextParallelInfo | None = None,
 ) -> Dsv41PrefixTreeState:
     """Build exact ratio `(1, 2)` compression layouts and SWA-128 window indices.
 
     Guarantees ZERO cross-sequence leakage for arbitrary packed sequences and
-    prefix trees:
-      - SWA-128 walks strictly along each token's ancestor chain.
-      - Ratio-2 pairs consecutive logical tokens `(2*j, 2*j + 1)` strictly within
-        a token's ancestor chain (straddling a prefix-child boundary cleanly when
-        the prefix has odd length, and NEVER pairing tokens from unrelated sequences!).
-      - Ratio-1 and ratio-2 `visible_mask[b, q, c]` is True iff compressed token `c`'s
-        group is an ancestor of query `q`'s group AND `comp_end_pos[c] <= pos[q]`.
+    prefix trees, and scales in O(S) memory/time up to 262K+ tokens on CP=1..8
+    (both contiguous and 2-slab zigzag CP layouts).
     """
     dev = device if device is not None else position_ids.device
     pos = position_ids.detach().cpu().to(torch.long)
@@ -326,132 +433,203 @@ def build_dsv41_prefix_tree_state(
     par = parent_ids.detach().cpu().to(torch.long)
     if pos.ndim == 1:
         pos = pos.unsqueeze(0)
+    if grp.ndim == 1:
         grp = grp.unsqueeze(0)
+    if par.ndim == 1:
         par = par.unsqueeze(0)
     B, S = pos.shape
 
-    swa_all = torch.full((B, S, sliding_window), -1, dtype=torch.int32)
-    per_ratio_pairs: dict[int, list[list[list[int]]]] = {r: [] for r in ratios}
-    per_ratio_start: dict[int, list[list[int]]] = {r: [] for r in ratios}
-    per_ratio_vis: dict[int, list[Tensor]] = {r: [] for r in ratios}
+    use_cp_map = (
+        cp_info is not None
+        and cp_info.cp_size > 1
+        and cp_info.local_to_global is not None
+    )
+    if use_cp_map:
+        assert cp_info is not None and cp_info.local_to_global is not None
+        my_l2g_cpu = cp_info.local_to_global.detach().cpu().to(torch.long)
+        my_valid_cpu = my_l2g_cpu >= 0
+        S_q = int(my_l2g_cpu.shape[0])
+    else:
+        my_l2g_cpu = torch.arange(S, dtype=torch.long)
+        my_valid_cpu = torch.ones(S, dtype=torch.bool)
+        S_q = S
 
-    for b in range(B):
-        pos_b = pos[b].tolist()
-        grp_b = grp[b].tolist()
-        par_b = par[b].tolist()
+    # Parse through ART's canonical prefix-tree parser (single source of truth for
+    # self-parent roots, contiguous group runs, and padding tail validation).
+    rows = parse_prefix_tree(group_ids=grp, parent_ids=par)
 
-        # Map segment -> parent and segment -> physical token indices in order.
-        seg_parent: dict[int, int] = {}
-        seg_tokens: dict[int, list[int]] = {}
-        for t in range(S):
-            g = int(grp_b[t])
-            if g not in seg_parent:
-                seg_parent[g] = int(par_b[t])
-                seg_tokens[g] = []
-            seg_tokens[g].append(t)
+    # O(S) fast path for unbranched single causal sequence (e.g. 262K stress,
+    # parity captures, single-rollout microbatches). Avoids any O(S^2) mask or
+    # Python loop over S while preserving small-S CP=1 unit-test dense layouts.
+    expected_pos = torch.arange(S, dtype=torch.long)
+    is_single_chain = bool(
+        torch.all(pos == expected_pos.unsqueeze(0)).item()
+        and all(row.valid_tokens == S and len(row.segments) == 1 for row in rows)
+    )
+    if is_single_chain and (use_cp_map or S > 2048):
+        local_pos = my_l2g_cpu.clamp_min(0).unsqueeze(0).expand(B, -1).contiguous()
+        deltas = torch.arange(sliding_window - 1, -1, -1, dtype=torch.long)
+        cand = my_l2g_cpu.unsqueeze(-1) - deltas.unsqueeze(0)
+        valid_w = (my_l2g_cpu.unsqueeze(-1) >= 0) & (cand >= 0)
+        swa_local = (
+            torch.where(valid_w, cand, torch.full_like(cand, -1))
+            .to(torch.int32)
+            .unsqueeze(0)
+            .expand(B, -1, -1)
+            .contiguous()
+        )
+        return Dsv41PrefixTreeState(
+            position_ids=local_pos.to(dev),
+            group_ids=grp.to(dev),
+            parent_ids=par.to(dev),
+            swa_indices=swa_local.to(dev),
+            ratio_layouts={},
+            is_single_causal_chain=True,
+            local_valid_mask=my_valid_cpu.to(dev),
+        )
 
-        # Precompute ancestor sets for every group.
-        ancestors: dict[int, set[int]] = {}
-        for g in seg_parent:
-            anc: set[int] = set()
-            cur = g
-            while cur >= 0 and cur not in anc:
-                anc.add(cur)
-                cur = seg_parent.get(cur, -1)
-            ancestors[g] = anc
+    swa_all = torch.full((B, S_q, sliding_window), -1, dtype=torch.int32)
+    per_ratio_pairs: dict[int, list[Tensor]] = {r: [] for r in ratios}
+    per_ratio_start: dict[int, list[Tensor]] = {r: [] for r in ratios}
+    per_ratio_end: dict[int, list[Tensor]] = {r: [] for r in ratios}
+    per_ratio_comp_gidx: dict[int, list[Tensor]] = {r: [] for r in ratios}
+    q_gidx_rows: list[Tensor] = []
+    q_pos_rows: list[Tensor] = []
+    q_valid_rows: list[Tensor] = []
+    group_vis_rows: list[Tensor] = []
 
-        # Build 1-step physical predecessor along prefix tree.
-        step1 = [-1] * S
-        for t in range(S):
-            if t > 0 and grp_b[t] == grp_b[t - 1]:
-                step1[t] = t - 1
-            else:
-                pg = seg_parent[int(grp_b[t])]
-                if pg >= 0 and pg in seg_tokens and seg_tokens[pg]:
-                    step1[t] = seg_tokens[pg][-1]
+    materialize_dense = (not use_cp_map) and (S * S <= 4_194_304)
+    l2g_clamped = my_l2g_cpu.clamp_min(0)
+    neg_ones_q = torch.full((S_q,), -1, dtype=torch.long)
 
-        # Exact SWA-128 window indices [S, W] (ascending chronological order, -1 padded).
-        for t in range(S):
-            chain: list[int] = []
-            cur = t
-            while cur >= 0 and len(chain) < sliding_window:
-                chain.append(cur)
-                cur = step1[cur]
-            chain.reverse()
-            start_col = sliding_window - len(chain)
-            for offset_i, phys_k in enumerate(chain):
-                swa_all[b, t, start_col + offset_i] = phys_k
+    for b, row in enumerate(rows):
+        seg_to_idx = {seg.group_id: idx for idx, seg in enumerate(row.segments)}
+        G = max(len(row.segments), 1)
+        gv_b = torch.zeros((G, G), dtype=torch.bool)
+        tok_seg_idx = torch.zeros(S, dtype=torch.long)
+        for seg_idx, seg in enumerate(row.segments):
+            gv_b[seg_idx, seg_idx] = True
+            tok_seg_idx[seg.start : seg.end] = seg_idx
+            for anc_gid in seg.ancestors:
+                gv_b[seg_idx, seg_to_idx[anc_gid]] = True
+        group_vis_rows.append(gv_b)
 
-        # Build compression pairs & visibility for each requested ratio.
+        step1 = prefix_tree_row_predecessors(row, seq_len=S)
+
+        # Vectorized SWA-128 window indices [S_q, W] in O(sliding_window) tensor steps
+        # (zero O(S_q * W) Python loop even on 262K packed/padded batches).
+        valid_q = (my_l2g_cpu >= 0) & (my_l2g_cpu < row.valid_tokens)
+        q_valid_rows.append(valid_q)
+        q_gidx_rows.append(
+            torch.where(valid_q, tok_seg_idx.index_select(0, l2g_clamped), 0)
+        )
+        q_pos_rows.append(torch.where(valid_q, pos[b].index_select(0, l2g_clamped), 0))
+
+        cur = torch.where(valid_q, my_l2g_cpu, neg_ones_q)
+        for col in range(sliding_window - 1, -1, -1):
+            swa_all[b, :, col] = cur.to(torch.int32)
+            if col > 0:
+                has_cur = cur >= 0
+                next_cur = step1.index_select(0, cur.clamp_min(0))
+                cur = torch.where(has_cur, next_cur, neg_ones_q)
+
+        # Vectorized global compression pairs & metadata for each ratio.
+        v_len = int(row.valid_tokens)
         for r in ratios:
-            pairs_b: list[list[int]] = []
-            starts_b: list[int] = []
-            ends_b: list[int] = []
-            comp_grps_b: list[int] = []
-
             if r == 1:
-                for t in range(S):
-                    pairs_b.append([t])
-                    starts_b.append(int(pos_b[t]))
-                    ends_b.append(int(pos_b[t]))
-                    comp_grps_b.append(int(grp_b[t]))
+                pairs_b = torch.arange(v_len, dtype=torch.long).unsqueeze(-1)
+                starts_b = pos[b, :v_len]
+                ends_b = pos[b, :v_len]
+                comp_gidx_b = tok_seg_idx[:v_len]
             elif r == 2:
-                for t in range(S):
-                    p_t = int(pos_b[t])
-                    if p_t % 2 == 1:
-                        prev_t = step1[t]
-                        if prev_t >= 0 and int(pos_b[prev_t]) == p_t - 1:
-                            pairs_b.append([prev_t, t])
-                            starts_b.append(p_t - 1)
-                            ends_b.append(p_t)
-                            comp_grps_b.append(int(grp_b[t]))
+                if v_len == 0:
+                    pairs_b = torch.empty((0, 2), dtype=torch.long)
+                    starts_b = torch.empty((0,), dtype=torch.long)
+                    ends_b = torch.empty((0,), dtype=torch.long)
+                    comp_gidx_b = torch.empty((0,), dtype=torch.long)
+                else:
+                    t_valid = torch.arange(v_len, dtype=torch.long)
+                    p_valid = pos[b, :v_len]
+                    prev_valid = step1[:v_len]
+                    prev_pos = pos[b].index_select(0, prev_valid.clamp_min(0))
+                    is_pair = (
+                        ((p_valid % 2) == 1)
+                        & (prev_valid >= 0)
+                        & (prev_pos == (p_valid - 1))
+                    )
+                    t_sel = t_valid[is_pair]
+                    prev_sel = prev_valid[is_pair]
+                    pairs_b = torch.stack((prev_sel, t_sel), dim=-1)
+                    ends_b = p_valid[is_pair]
+                    starts_b = ends_b - 1
+                    comp_gidx_b = tok_seg_idx[t_sel]
             else:
                 raise ValueError(f"Unsupported compression ratio {r}; expected 1 or 2")
 
-            S_c = len(pairs_b)
-            vis_b = torch.zeros((S, S_c), dtype=torch.bool)
-            for q_t in range(S):
-                q_anc = ancestors[int(grp_b[q_t])]
-                q_pos = int(pos_b[q_t])
-                for c_idx in range(S_c):
-                    if comp_grps_b[c_idx] in q_anc and ends_b[c_idx] <= q_pos:
-                        vis_b[q_t, c_idx] = True
-
             per_ratio_pairs[r].append(pairs_b)
             per_ratio_start[r].append(starts_b)
-            per_ratio_vis[r].append(vis_b)
+            per_ratio_end[r].append(ends_b)
+            per_ratio_comp_gidx[r].append(comp_gidx_b)
+
+    max_G = max(int(gv.shape[0]) for gv in group_vis_rows)
+    gv_t = torch.zeros((B, max_G, max_G), dtype=torch.bool)
+    for b, gv_b in enumerate(group_vis_rows):
+        g_b = int(gv_b.shape[0])
+        gv_t[b, :g_b, :g_b] = gv_b
+    q_gidx_t = torch.stack(q_gidx_rows, dim=0)
+    q_pos_t = torch.stack(q_pos_rows, dim=0)
+    q_valid_t = torch.stack(q_valid_rows, dim=0)
 
     ratio_layouts: dict[int, Dsv41RatioLayout] = {}
     for r in ratios:
-        max_sc = max((len(p) for p in per_ratio_pairs[r]), default=0)
+        max_sc = max((int(p.shape[0]) for p in per_ratio_pairs[r]), default=0)
         pair_t = torch.zeros((B, max_sc, r), dtype=torch.long)
         start_t = torch.zeros((B, max_sc), dtype=torch.long)
-        vis_t = torch.zeros((B, S, max_sc), dtype=torch.bool)
+        end_t = torch.zeros((B, max_sc), dtype=torch.long)
+        cgidx_t = torch.zeros((B, max_sc), dtype=torch.long)
+        cvalid_t = torch.zeros((B, max_sc), dtype=torch.bool)
         for b in range(B):
-            sc = len(per_ratio_pairs[r][b])
+            sc = int(per_ratio_pairs[r][b].shape[0])
             if sc > 0:
-                pair_t[b, :sc] = torch.tensor(per_ratio_pairs[r][b], dtype=torch.long)
-                start_t[b, :sc] = torch.tensor(per_ratio_start[r][b], dtype=torch.long)
-                vis_t[b, :, :sc] = per_ratio_vis[r][b]
+                pair_t[b, :sc] = per_ratio_pairs[r][b]
+                start_t[b, :sc] = per_ratio_start[r][b]
+                end_t[b, :sc] = per_ratio_end[r][b]
+                cgidx_t[b, :sc] = per_ratio_comp_gidx[r][b]
+                cvalid_t[b, :sc] = True
+        compact_vis = Dsv41CompactVisibility(
+            q_group_idx=q_gidx_t.to(dev),
+            q_pos=q_pos_t.to(dev),
+            q_valid=q_valid_t.to(dev),
+            comp_group_idx=cgidx_t.to(dev),
+            comp_end_pos=end_t.to(dev),
+            comp_valid=cvalid_t.to(dev),
+            group_visible=gv_t.to(dev),
+        )
+        vis_t: Tensor | None = (
+            compact_vis.slice_mask(0, S_q, dev) if materialize_dense else None
+        )
         ratio_layouts[r] = Dsv41RatioLayout(
             ratio=r,
             pair_indices=pair_t.to(dev),
             comp_start_pos=start_t.to(dev),
-            visible_mask=vis_t.to(dev),
+            visible_mask=vis_t,
+            compact_visibility=compact_vis,
         )
 
     return Dsv41PrefixTreeState(
-        position_ids=pos.to(dev),
+        position_ids=q_pos_t.to(dev),
         group_ids=grp.to(dev),
         parent_ids=par.to(dev),
         swa_indices=swa_all.to(dev),
         ratio_layouts=ratio_layouts,
+        is_single_causal_chain=False,
+        local_valid_mask=my_valid_cpu.to(dev),
     )
 
 
 @dataclass
 class Dsv41ContextParallelInfo:
-    """Contiguous-shard Context Parallelism metadata for one forward pass."""
+    """Context Parallelism metadata (contiguous or general TokenLayoutIndex)."""
 
     cp_rank: int = 0
     cp_size: int = 1
@@ -459,6 +637,10 @@ class Dsv41ContextParallelInfo:
     global_seq_len: int = 0
     local_start: int = 0
     local_len: int = 0
+    gather_seq_len: int = 0
+    local_to_global: Tensor | None = None  # [S_local] int64 (-1 for padding)
+    global_to_gathered: Tensor | None = None  # [S_global] int64
+    local_valid_mask: Tensor | None = None  # [S_local] bool
 
 
 @dataclass
@@ -673,6 +855,114 @@ def all_gather_compress_kv(
             local_kv, cp_info.cp_rank, cp_info.cp_size, cp_info.cp_group
         ),
     )
+
+
+class _AllGatherToGlobalFn(torch.autograd.Function):
+    """Differentiable general-CP all-gather + reorder to global token order `[B, S_global, ...]`."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        local_tensor: Tensor,
+        cp_size: int,
+        cp_group: Any,
+        gather_seq_len: int,
+        global_to_gathered: Tensor,
+        local_to_global: Tensor,
+        local_valid_mask: Tensor,
+    ) -> Tensor:
+        ctx.cp_size = cp_size
+        ctx.cp_group = cp_group
+        ctx.save_for_backward(local_to_global, local_valid_mask)
+        if cp_size <= 1 or cp_group is None:
+            return local_tensor
+        send_t = local_tensor.contiguous()
+        cur_len = int(send_t.shape[1])
+        target_len = int(gather_seq_len) if int(gather_seq_len) > 0 else cur_len
+        if cur_len < target_len:
+            pad_shape = (send_t.shape[0], target_len - cur_len, *send_t.shape[2:])
+            send_t = torch.cat((send_t, send_t.new_zeros(pad_shape)), dim=1)
+        chunks = [torch.empty_like(send_t) for _ in range(cp_size)]
+        dist.all_gather(chunks, send_t, group=cp_group)
+        gathered = torch.cat(chunks, dim=1)
+        g2g = global_to_gathered.to(device=gathered.device, dtype=torch.long)
+        return gathered.index_select(1, g2g)
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
+        grad_global = grad_outputs[0]
+        cp_size = ctx.cp_size
+        cp_group = ctx.cp_group
+        local_to_global, local_valid_mask = ctx.saved_tensors
+        if cp_size <= 1 or cp_group is None:
+            return grad_global, None, None, None, None, None, None
+        grad_sum = grad_global.clone()
+        dist.all_reduce(grad_sum, op=dist.ReduceOp.SUM, group=cp_group)
+        l2g = local_to_global.to(device=grad_sum.device, dtype=torch.long)
+        valid = local_valid_mask.to(device=grad_sum.device)
+        grad_local = grad_sum.index_select(1, l2g.clamp_min(0))
+        if not bool(valid.all().item()):
+            view_shape = [1, int(valid.shape[0])] + [1] * (grad_local.ndim - 2)
+            grad_local = grad_local * valid.view(*view_shape).to(grad_local.dtype)
+        return grad_local, None, None, None, None, None, None
+
+
+def all_gather_to_global(
+    local_tensor: Tensor,
+    *,
+    cp_info: Dsv41ContextParallelInfo | None,
+) -> Tensor:
+    """Differentiable all-gather & reorder `[B, S_local, ...]` -> `[B, S_global, ...]`."""
+    if (
+        cp_info is None
+        or cp_info.cp_size <= 1
+        or cp_info.cp_group is None
+        or cp_info.global_to_gathered is None
+        or cp_info.local_to_global is None
+        or cp_info.local_valid_mask is None
+    ):
+        return local_tensor
+    return cast(
+        Tensor,
+        _AllGatherToGlobalFn.apply(
+            local_tensor,
+            cp_info.cp_size,
+            cp_info.cp_group,
+            cp_info.gather_seq_len,
+            cp_info.global_to_gathered,
+            cp_info.local_to_global,
+            cp_info.local_valid_mask,
+        ),
+    )
+
+
+@torch.no_grad()
+def all_gather_to_global_nograd(
+    local_tensor: Tensor,
+    *,
+    cp_info: Dsv41ContextParallelInfo | None,
+) -> Tensor:
+    """Non-differentiable all-gather & reorder `[B, S_local, ...]` -> `[B, S_global, ...]`."""
+    if (
+        cp_info is None
+        or cp_info.cp_size <= 1
+        or cp_info.cp_group is None
+        or cp_info.global_to_gathered is None
+    ):
+        return local_tensor
+    send_t = local_tensor.contiguous()
+    cur_len = int(send_t.shape[1])
+    target_len = (
+        int(cp_info.gather_seq_len) if int(cp_info.gather_seq_len) > 0 else cur_len
+    )
+    if cur_len < target_len:
+        pad_shape = (send_t.shape[0], target_len - cur_len, *send_t.shape[2:])
+        send_t = torch.cat((send_t, send_t.new_zeros(pad_shape)), dim=1)
+    chunks = [torch.empty_like(send_t) for _ in range(cp_info.cp_size)]
+    dist.all_gather(chunks, send_t, group=cp_info.cp_group)
+    gathered = torch.cat(chunks, dim=1)
+    g2g = cp_info.global_to_gathered.to(device=gathered.device, dtype=torch.long)
+    return gathered.index_select(1, g2g)
 
 
 class Dsv41Compressor(nn.Module):
@@ -975,13 +1265,27 @@ class Dsv41Attention(nn.Module):
         if use_fq:
             kv_win = ste_fp8_ue8m0_act_quant(kv_win, block_size=32)
 
-        # CP SWA-128 left halo exchange (no-op when CP == 1).
-        kv_win_with_halo, halo_len = exchange_swa_left_halo(
-            kv_win, sliding_window=self.sliding_window, cp_info=cp_info
+        # CP SWA-128 window assembly:
+        # - General TokenLayoutIndex CP (contiguous, 2-slab zigzag, packed, padded):
+        #   differentiable all-gather to exact global order + exact `prefix_tree.swa_indices`.
+        # - Legacy contiguous-only CP without layout index: left-halo P2P exchange.
+        general_cp = (
+            cp_info is not None
+            and cp_info.cp_size > 1
+            and cp_info.cp_group is not None
+            and cp_info.global_to_gathered is not None
         )
-        win_idxs = self._build_swa_window_idxs(
-            B, S_local, halo_len, local_start, device, prefix_tree
-        )
+        if general_cp:
+            kv_win_with_halo = all_gather_to_global(kv_win, cp_info=cp_info)
+            assert prefix_tree is not None
+            win_idxs = prefix_tree.swa_indices.to(device=device, dtype=torch.int32)
+        else:
+            kv_win_with_halo, halo_len = exchange_swa_left_halo(
+                kv_win, sliding_window=self.sliding_window, cp_info=cp_info
+            )
+            win_idxs = self._build_swa_window_idxs(
+                B, S_local, halo_len, local_start, device, prefix_tree
+            )
 
         # CED compression + 4-layer CP all-gather + Indexer.
         compress_kv_out = compress_kv_in
@@ -990,68 +1294,214 @@ class Dsv41Attention(nn.Module):
             topk_idxs = win_idxs
         else:
             ratio_layout = (
-                prefix_tree.ratio_layouts[self.compress_ratio]
-                if prefix_tree is not None
+                prefix_tree.ratio_layouts.get(self.compress_ratio)
+                if prefix_tree is not None and not prefix_tree.is_single_causal_chain
                 else None
             )
             if self.owns_kv:
                 assert self.compressor is not None
                 assert self.indexer is not None
-                latent = self.compressor(x, ratio_layout=ratio_layout)
-                S_c_local = int(latent.shape[1])
-                if ratio_layout is not None:
-                    comp_pos = ratio_layout.comp_start_pos.to(device)
-                else:
-                    comp_start_token = local_start // self.compress_ratio
-                    comp_pos = (
-                        (
-                            torch.arange(
-                                comp_start_token,
-                                comp_start_token + S_c_local,
-                                device=device,
-                            )
-                            * self.compress_ratio
+                if general_cp:
+                    if self.compress_ratio == 1:
+                        latent_local = self.compressor(x, ratio_layout=None)
+                        comp_cos, comp_sin = compute_dsv41_rope_cos_sin(
+                            q_positions, inv_freqs
                         )
-                        .unsqueeze(0)
-                        .expand(B, -1)
-                    )
-                comp_cos, comp_sin = compute_dsv41_rope_cos_sin(comp_pos, inv_freqs)
-
-                # Indexer K derived from PRE-RoPE compressor latent!
-                local_index_k = self.indexer.compute_index_k(
-                    latent, comp_cos, comp_sin, fake_quant=shared_ctx.fake_quant
-                )
-
-                # Apply RoPE to compress_kv after pre-RoPE latent fed indexer.
-                ck_nope = latent[..., : -self.rope_dim]
-                ck_pe = apply_dsv41_rope(
-                    latent[..., -self.rope_dim :], comp_cos, comp_sin
-                )
-                local_compress_kv = torch.cat((ck_nope, ck_pe), dim=-1)
-                if use_fq:
-                    local_compress_kv = ste_fp4_act_quant(
-                        local_compress_kv, block_size=16, scale_fmt="e4m3fn"
-                    )
-
-                # All-gather across CP ranks ONLY at the 4 KV-source layers [2, 8, 14, 20]!
-                compress_kv_out = all_gather_compress_kv(
-                    local_compress_kv, cp_info=cp_info
-                )
-                if (
-                    cp_info is not None
-                    and cp_info.cp_size > 1
-                    and cp_info.cp_group is not None
-                ):
-                    k_chunks = [
-                        torch.empty_like(local_index_k) for _ in range(cp_info.cp_size)
-                    ]
-                    dist.all_gather(
-                        k_chunks, local_index_k.contiguous(), group=cp_info.cp_group
-                    )
-                    global_index_k = torch.cat(k_chunks, dim=1)
+                        local_index_k = self.indexer.compute_index_k(
+                            latent_local,
+                            comp_cos,
+                            comp_sin,
+                            fake_quant=shared_ctx.fake_quant,
+                        )
+                        ck_nope = latent_local[..., : -self.rope_dim]
+                        ck_pe = apply_dsv41_rope(
+                            latent_local[..., -self.rope_dim :], comp_cos, comp_sin
+                        )
+                        local_compress_kv = torch.cat((ck_nope, ck_pe), dim=-1)
+                        if use_fq:
+                            local_compress_kv = ste_fp4_act_quant(
+                                local_compress_kv, block_size=16, scale_fmt="e4m3fn"
+                            )
+                        compress_kv_out = all_gather_to_global(
+                            local_compress_kv, cp_info=cp_info
+                        )
+                        global_index_k = all_gather_to_global_nograd(
+                            local_index_k, cp_info=cp_info
+                        )
+                        if ratio_layout is not None:
+                            S_c_g = int(ratio_layout.pair_indices.shape[1])
+                            if S_c_g == 0:
+                                compress_kv_out = compress_kv_out.new_empty(
+                                    (B, 0, self.head_dim)
+                                )
+                                global_index_k = global_index_k.new_empty(
+                                    (B, 0, global_index_k.shape[-1])
+                                )
+                            else:
+                                pair_idx = ratio_layout.pair_indices.squeeze(-1).to(
+                                    device=device, dtype=torch.long
+                                )
+                                compress_kv_out = torch.gather(
+                                    compress_kv_out,
+                                    1,
+                                    pair_idx.unsqueeze(-1).expand(
+                                        -1, -1, self.head_dim
+                                    ),
+                                )
+                                global_index_k = torch.gather(
+                                    global_index_k,
+                                    1,
+                                    pair_idx.unsqueeze(-1).expand(
+                                        -1, -1, global_index_k.shape[-1]
+                                    ),
+                                )
+                    else:
+                        assert self.compressor.wgate is not None
+                        x_f = x.float()
+                        kv_global = all_gather_to_global(
+                            self.compressor.wkv(x_f), cp_info=cp_info
+                        )
+                        score_global = all_gather_to_global(
+                            self.compressor.wgate(x_f), cp_info=cp_info
+                        )
+                        if ratio_layout is not None:
+                            S_c_g = int(ratio_layout.pair_indices.shape[1])
+                            if S_c_g == 0:
+                                latent_global = x.new_empty((B, 0, self.head_dim))
+                            else:
+                                flat_idx = ratio_layout.pair_indices.to(
+                                    device=device
+                                ).reshape(B, S_c_g * self.compress_ratio)
+                                kv_grp = torch.gather(
+                                    kv_global,
+                                    1,
+                                    flat_idx.unsqueeze(-1).expand(
+                                        -1, -1, self.head_dim
+                                    ),
+                                ).reshape(B, S_c_g, self.compress_ratio, self.head_dim)
+                                sc_grp = torch.gather(
+                                    score_global,
+                                    1,
+                                    flat_idx.unsqueeze(-1).expand(
+                                        -1, -1, self.head_dim
+                                    ),
+                                ).reshape(B, S_c_g, self.compress_ratio, self.head_dim)
+                                pooled = (
+                                    (kv_grp * sc_grp.softmax(dim=2))
+                                    .sum(dim=2)
+                                    .to(x.dtype)
+                                )
+                                latent_global = _rms_norm_fp32(
+                                    pooled,
+                                    self.compressor.norm_weight,
+                                    self.rms_norm_eps,
+                                )
+                            comp_pos = ratio_layout.comp_start_pos.to(device)
+                        else:
+                            S_g = int(kv_global.shape[1])
+                            n_groups = S_g // self.compress_ratio
+                            if n_groups == 0:
+                                latent_global = x.new_empty((B, 0, self.head_dim))
+                            else:
+                                used = n_groups * self.compress_ratio
+                                kv_f = kv_global[:, :used, :].unflatten(
+                                    1, (n_groups, self.compress_ratio)
+                                )
+                                sc_f = score_global[:, :used, :].unflatten(
+                                    1, (n_groups, self.compress_ratio)
+                                )
+                                pooled = (
+                                    (kv_f * sc_f.softmax(dim=2)).sum(dim=2).to(x.dtype)
+                                )
+                                latent_global = _rms_norm_fp32(
+                                    pooled,
+                                    self.compressor.norm_weight,
+                                    self.rms_norm_eps,
+                                )
+                            comp_pos = (
+                                (
+                                    torch.arange(n_groups, device=device)
+                                    * self.compress_ratio
+                                )
+                                .unsqueeze(0)
+                                .expand(B, -1)
+                            )
+                        comp_cos, comp_sin = compute_dsv41_rope_cos_sin(
+                            comp_pos, inv_freqs
+                        )
+                        global_index_k = self.indexer.compute_index_k(
+                            latent_global,
+                            comp_cos,
+                            comp_sin,
+                            fake_quant=shared_ctx.fake_quant,
+                        )
+                        ck_nope = latent_global[..., : -self.rope_dim]
+                        ck_pe = apply_dsv41_rope(
+                            latent_global[..., -self.rope_dim :], comp_cos, comp_sin
+                        )
+                        compress_kv_out = torch.cat((ck_nope, ck_pe), dim=-1)
+                        if use_fq:
+                            compress_kv_out = ste_fp4_act_quant(
+                                compress_kv_out, block_size=16, scale_fmt="e4m3fn"
+                            )
+                    shared_ctx.index_k_by_source[self.layer_id] = global_index_k
                 else:
-                    global_index_k = local_index_k
-                shared_ctx.index_k_by_source[self.layer_id] = global_index_k
+                    latent = self.compressor(x, ratio_layout=ratio_layout)
+                    S_c_local = int(latent.shape[1])
+                    if ratio_layout is not None:
+                        comp_pos = ratio_layout.comp_start_pos.to(device)
+                    else:
+                        comp_start_token = local_start // self.compress_ratio
+                        comp_pos = (
+                            (
+                                torch.arange(
+                                    comp_start_token,
+                                    comp_start_token + S_c_local,
+                                    device=device,
+                                )
+                                * self.compress_ratio
+                            )
+                            .unsqueeze(0)
+                            .expand(B, -1)
+                        )
+                    comp_cos, comp_sin = compute_dsv41_rope_cos_sin(comp_pos, inv_freqs)
+
+                    # Indexer K derived from PRE-RoPE compressor latent!
+                    local_index_k = self.indexer.compute_index_k(
+                        latent, comp_cos, comp_sin, fake_quant=shared_ctx.fake_quant
+                    )
+
+                    # Apply RoPE to compress_kv after pre-RoPE latent fed indexer.
+                    ck_nope = latent[..., : -self.rope_dim]
+                    ck_pe = apply_dsv41_rope(
+                        latent[..., -self.rope_dim :], comp_cos, comp_sin
+                    )
+                    local_compress_kv = torch.cat((ck_nope, ck_pe), dim=-1)
+                    if use_fq:
+                        local_compress_kv = ste_fp4_act_quant(
+                            local_compress_kv, block_size=16, scale_fmt="e4m3fn"
+                        )
+
+                    # All-gather across CP ranks ONLY at the 4 KV-source layers [2, 8, 14, 20]!
+                    compress_kv_out = all_gather_compress_kv(
+                        local_compress_kv, cp_info=cp_info
+                    )
+                    if (
+                        cp_info is not None
+                        and cp_info.cp_size > 1
+                        and cp_info.cp_group is not None
+                    ):
+                        k_chunks = [
+                            torch.empty_like(local_index_k)
+                            for _ in range(cp_info.cp_size)
+                        ]
+                        dist.all_gather(
+                            k_chunks, local_index_k.contiguous(), group=cp_info.cp_group
+                        )
+                        global_index_k = torch.cat(k_chunks, dim=1)
+                    else:
+                        global_index_k = local_index_k
+                    shared_ctx.index_k_by_source[self.layer_id] = global_index_k
 
             assert self.kv_source_layer is not None
             assert self.index_source_layer is not None
@@ -1060,21 +1510,34 @@ class Dsv41Attention(nn.Module):
             if self.owns_index:
                 assert self.indexer is not None
                 index_k = shared_ctx.index_k_by_source[self.kv_source_layer]
-                compress_lens = (
-                    None
-                    if ratio_layout is not None
-                    else (q_positions + 1) // self.compress_ratio
-                )
-                visible_mask = (
-                    ratio_layout.visible_mask.to(device)
-                    if ratio_layout is not None
-                    else None
-                )
-                logical_comp_pos = (
-                    (ratio_layout.comp_start_pos.to(device) // self.compress_ratio)
-                    if ratio_layout is not None
-                    else None
-                )
+                if ratio_layout is None:
+                    compress_lens = (q_positions + 1) // self.compress_ratio
+                    if (
+                        prefix_tree is not None
+                        and prefix_tree.local_valid_mask is not None
+                    ):
+                        q_valid = prefix_tree.local_valid_mask.to(device).unsqueeze(0)
+                        compress_lens = torch.where(
+                            q_valid, compress_lens, torch.zeros_like(compress_lens)
+                        )
+                    visible_mask = None
+                    compact_vis = None
+                    logical_comp_pos = None
+                else:
+                    compress_lens = None
+                    visible_mask = (
+                        None
+                        if ratio_layout.visible_mask is None
+                        else ratio_layout.visible_mask.to(device)
+                    )
+                    compact_vis = (
+                        None
+                        if visible_mask is not None
+                        else ratio_layout.compact_visibility
+                    )
+                    logical_comp_pos = (
+                        ratio_layout.comp_start_pos.to(device) // self.compress_ratio
+                    )
                 comp_idxs, cand_out = self.indexer.select_topk(
                     x,
                     qr,
@@ -1083,6 +1546,7 @@ class Dsv41Attention(nn.Module):
                     q_sin,
                     compress_lens=compress_lens,
                     visible_mask=visible_mask,
+                    compact_visibility=compact_vis,
                     logical_comp_pos=logical_comp_pos,
                     candidates_in=shared_ctx.candidates,
                     key_offset=win_kv_len,
