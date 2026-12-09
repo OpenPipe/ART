@@ -2783,3 +2783,86 @@ def test_packed_262k_prefix_tree_state_is_vectorized_and_o_s() -> None:
     )
     # Trailing padding tokens on rank 0's second slab must have all -1 SWA indices.
     assert int(st.swa_indices[0, -1, -1].item()) == -1
+
+
+def test_dsv41_bridge_provider_disables_megatron_dropout_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `ArtDeepSeekV41Bridge.provider_bridge` explicitly disables GPTModelProvider's 0.1 dropout defaults."""
+    import sys
+    import types
+
+    from art.megatron.dsv41 import bridge as dsv41_bridge
+
+    captured: dict[str, Any] = {}
+    registered_cls: list[type] = []
+
+    class _FakeProvider:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    class _FakeModelBridge:
+        @classmethod
+        def register_bridge(cls, **_kwargs: Any) -> Any:
+            def _dec(sub: type) -> type:
+                registered_cls.append(sub)
+                return sub
+
+            return _dec
+
+    fake_modules = {
+        "megatron": types.ModuleType("megatron"),
+        "megatron.bridge": types.ModuleType("megatron.bridge"),
+        "megatron.bridge.models": types.ModuleType("megatron.bridge.models"),
+        "megatron.bridge.models.conversion": types.ModuleType(
+            "megatron.bridge.models.conversion"
+        ),
+        "megatron.bridge.models.conversion.mapping_registry": types.ModuleType(
+            "megatron.bridge.models.conversion.mapping_registry"
+        ),
+        "megatron.bridge.models.conversion.model_bridge": types.ModuleType(
+            "megatron.bridge.models.conversion.model_bridge"
+        ),
+        "megatron.bridge.models.gpt_provider": types.ModuleType(
+            "megatron.bridge.models.gpt_provider"
+        ),
+        "megatron.core": types.ModuleType("megatron.core"),
+        "megatron.core.models": types.ModuleType("megatron.core.models"),
+        "megatron.core.models.gpt": types.ModuleType("megatron.core.models.gpt"),
+        "megatron.core.models.gpt.gpt_model": types.ModuleType(
+            "megatron.core.models.gpt.gpt_model"
+        ),
+    }
+    setattr(
+        fake_modules["megatron.bridge.models.conversion.mapping_registry"],
+        "MegatronMappingRegistry",
+        object,
+    )
+    setattr(
+        fake_modules["megatron.bridge.models.conversion.model_bridge"],
+        "MegatronModelBridge",
+        _FakeModelBridge,
+    )
+    setattr(
+        fake_modules["megatron.bridge.models.gpt_provider"],
+        "GPTModelProvider",
+        _FakeProvider,
+    )
+    setattr(
+        fake_modules["megatron.core.models.gpt.gpt_model"],
+        "GPTModel",
+        object,
+    )
+    for mod_name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(dsv41_bridge, "_BRIDGE_REGISTERED", False)
+
+    dsv41_bridge.ensure_dsv41_bridge_registered()
+    assert len(registered_cls) == 1
+    cfg = _mini_dsv41_config(num_layers=8, n_routed_experts=2)
+    hf_pre = types.SimpleNamespace(config=types.SimpleNamespace(dsv41_config=cfg))
+    registered_cls[0]().provider_bridge(hf_pre)
+
+    assert captured["hidden_dropout"] == 0.0
+    assert captured["attention_dropout"] == 0.0
+    assert captured["moe_router_load_balancing_type"] == "none"
