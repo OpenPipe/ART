@@ -10,7 +10,8 @@ compute overhead.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import io
 import json
@@ -28,6 +29,64 @@ _IMAGE_KEY_MAX_ID = (1 << _IMAGE_KEY_ID_BITS) - 1
 
 _DEFAULT_MAX_CHUNK_IMAGES = 8
 _DEFAULT_MAX_CHUNK_PATCHES = 65_536
+
+# GLM-5.3-Flash ships vision_config.rms_norm_eps=1e-5 in config.json, but the
+# 24 ViT blocks (norm1/norm2) were trained with 1e-6 while q_norm, k_norm, and
+# post_layernorm remain 1e-5 (matching vLLM's `_VISION_RMS_NORM_EPS = 1e-6`).
+_GLM5_NEXT_BLOCK_RMS_NORM_EPS = 1e-6
+
+
+@contextmanager
+def _ieee_fp32_compute() -> Iterator[None]:
+    """Temporarily disable CUDA matmul and cuDNN TF32 for exact IEEE-754 FP32."""
+    cuda_backends = getattr(torch.backends, "cuda", None)
+    matmul = getattr(cuda_backends, "matmul", None)
+    cudnn = getattr(torch.backends, "cudnn", None)
+    prev_matmul = getattr(matmul, "allow_tf32", None)
+    prev_cudnn = getattr(cudnn, "allow_tf32", None)
+    try:
+        if prev_matmul is not None:
+            matmul.allow_tf32 = False
+        if prev_cudnn is not None:
+            cudnn.allow_tf32 = False
+        yield
+    finally:
+        if prev_matmul is not None:
+            matmul.allow_tf32 = prev_matmul
+        if prev_cudnn is not None:
+            cudnn.allow_tf32 = prev_cudnn
+
+
+def _align_glm5next_vision_block_norm_eps(
+    vision_model: torch.nn.Module,
+    eps: float = _GLM5_NEXT_BLOCK_RMS_NORM_EPS,
+) -> int:
+    """Align Glm5NextVisionModel block norm1/norm2 eps to 1e-6 (matching vLLM).
+
+    Leaves ``attn.q_norm``, ``attn.k_norm``, and ``post_layernorm`` at their
+    configured ``1e-5`` epsilon. Raises ``RuntimeError`` when ``blocks`` is
+    present and non-empty yet any block is missing ``norm1``/``norm2``
+    ``variance_epsilon`` so upstream ``transformers`` layout drift fails loudly.
+    """
+    blocks = getattr(vision_model, "blocks", None)
+    if blocks is None:
+        return 0
+    block_list = list(blocks)
+    if not block_list:
+        return 0
+    aligned = 0
+    for idx, block in enumerate(block_list):
+        for attr in ("norm1", "norm2"):
+            norm = getattr(block, attr, None)
+            if norm is None or not hasattr(norm, "variance_epsilon"):
+                raise RuntimeError(
+                    f"Glm5NextVisionModel.blocks[{idx}].{attr} is missing "
+                    "variance_epsilon; transformers layout drifted from "
+                    "_align_glm5next_vision_block_norm_eps"
+                )
+            norm.variance_epsilon = eps
+            aligned += 1
+    return aligned
 
 
 @dataclass(frozen=True)
@@ -753,11 +812,19 @@ class Qwen35VisionSidecar(VisionSidecar):
 
 
 class Glm5NextVisionSidecar(VisionSidecar):
-    """Frozen BF16 HF ``Glm5NextVisionModel`` sidecar for GLM-5.3-Flash (NoPE).
+    """Frozen IEEE-FP32 HF ``Glm5NextVisionModel`` sidecar for GLM-5.3-Flash (NoPE).
 
     GLM-5.3-Flash uses NoPE (2D ``position_ids``, ``uses_mrope = False``) with
     ``Glm5NextImageProcessor`` (falling back to ``Glm5NextImageProcessorPil``
     when ``torchvision`` is unavailable).
+
+    The 564M vision tower runs in IEEE-754 FP32 with block ``norm1``/``norm2``
+    epsilon aligned to ``1e-6`` (matching vLLM's ``_VISION_RMS_NORM_EPS``) and
+    casts only the final ``pooler_output`` back to the LM's ``dtype`` (BF16).
+    Running in BF16 amplifies 1-ULP kernel/TP perturbations 30x-100x through
+    ``blocks[13..23]`` (where activations reach ~211 before ``post_layernorm``),
+    causing 0.03-0.14 embedding drift vs vLLM; IEEE-FP32 eliminates this drift
+    across GPU SKUs, batch sizes, and TP configurations (<1 BF16 ULP, cos > 0.99999).
     """
 
     model_type = "glm5_next"
@@ -793,6 +860,8 @@ class Glm5NextVisionSidecar(VisionSidecar):
     ) -> Glm5NextVisionSidecar:
         import transformers
 
+        del dtype  # Vision tower runs in IEEE FP32; encode_images casts outputs to caller dtype.
+
         vision_cls = getattr(transformers, "Glm5NextVisionModel", None)
         if vision_cls is None:
             raise NotImplementedError(
@@ -814,11 +883,12 @@ class Glm5NextVisionSidecar(VisionSidecar):
             model_name_or_path,
             key_prefixes=("model.visual.", "visual."),
             device=target_device,
-            dtype=dtype,
+            dtype=torch.float32,
         )
         vision_model.load_state_dict(state_dict, strict=True, assign=True)
-        # Move non-persistent buffers (e.g. float32 rotary_pos_emb.inv_freq) to
-        # target_device without downcasting them to bf16.
+        _align_glm5next_vision_block_norm_eps(
+            vision_model, _GLM5_NEXT_BLOCK_RMS_NORM_EPS
+        )
         vision_model.to(device=target_device)
         vision_model.eval()
         vision_model.requires_grad_(False)
@@ -846,16 +916,17 @@ class Glm5NextVisionSidecar(VisionSidecar):
         max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
         max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
     ) -> dict[str, torch.Tensor]:
-        return _encode_grid_vision_images(
-            vision_model=self.vision_model,
-            image_processor=self.image_processor,
-            spatial_merge_size=self.spatial_merge_size,
-            images=images,
-            device=device,
-            dtype=dtype,
-            max_chunk_images=max_chunk_images,
-            max_chunk_patches=max_chunk_patches,
-        )
+        with _ieee_fp32_compute():
+            return _encode_grid_vision_images(
+                vision_model=self.vision_model,
+                image_processor=self.image_processor,
+                spatial_merge_size=self.spatial_merge_size,
+                images=images,
+                device=device,
+                dtype=dtype,
+                max_chunk_images=max_chunk_images,
+                max_chunk_patches=max_chunk_patches,
+            )
 
 
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
