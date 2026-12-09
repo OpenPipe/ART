@@ -563,6 +563,54 @@ def _resolve_hf_pretrained_dir(hf_pretrained: Any) -> Path:
     )
 
 
+def _resolve_dsv41_tokenizer_source(hf_pretrained: Any, model_dir: Path) -> Any:
+    """Resolve `tokenizer.json` (or loaded tokenizer) required for Engram n-gram hashing.
+
+    Megatron-Bridge's weight snapshot downloads `config.json` and `*.safetensors` but
+    may omit `tokenizer.json`. Fetch it once per node via `hf_hub_download` (with
+    distributed barrier coordination) or reuse `hf_pretrained.tokenizer`. Never
+    silently leave Engram disabled when Engram tables are loaded.
+    """
+    tok_json = model_dir / "tokenizer.json"
+    if tok_json.is_file():
+        return tok_json
+
+    loaded_tok = getattr(hf_pretrained, "tokenizer", None)
+    if loaded_tok is not None:
+        return loaded_tok
+
+    cfg = getattr(hf_pretrained, "config", None)
+    repo_id = getattr(hf_pretrained, "model_name_or_path", None) or getattr(
+        cfg, "_name_or_path", None
+    )
+    if repo_id is not None and not Path(str(repo_id)).is_dir():
+        import os
+
+        from huggingface_hub import hf_hub_download
+        import torch.distributed as dist
+
+        is_dist = (
+            dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        )
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        downloaded: str | None = None
+        if not is_dist or local_rank == 0:
+            downloaded = hf_hub_download(str(repo_id), filename="tokenizer.json")
+        if is_dist:
+            dist.barrier()
+            if downloaded is None:
+                downloaded = hf_hub_download(
+                    str(repo_id), filename="tokenizer.json", local_files_only=True
+                )
+        assert downloaded is not None
+        return Path(downloaded)
+
+    raise FileNotFoundError(
+        f"DeepSeek-V4.1 Engram requires tokenizer.json under {model_dir} (or a resolvable "
+        "HF repo_id / loaded tokenizer on hf_pretrained); refusing to silently disable Engram."
+    )
+
+
 def _coordinate_node_engram_shm_load(
     model_dir: Path,
     cfg: Dsv41Config,
@@ -799,9 +847,9 @@ def ensure_dsv41_bridge_registered() -> None:
                 model_dir, cfg, local_layer_ids
             )
             hasher: NgramHashState | None = None
-            tok_json = model_dir / "tokenizer.json"
-            if engram_tables and tok_json.exists():
-                token_map, compressed_vocab = build_compressed_token_map(tok_json)
+            if engram_tables:
+                tok_source = _resolve_dsv41_tokenizer_source(hf_pretrained, model_dir)
+                token_map, compressed_vocab = build_compressed_token_map(tok_source)
                 if compressed_vocab != cfg.engram_compressed_vocab_size:
                     raise RuntimeError(
                         f"DeepSeek-V4.1 compressed tokenizer vocab size mismatch: "

@@ -2866,3 +2866,50 @@ def test_dsv41_bridge_provider_disables_megatron_dropout_defaults(
     assert captured["hidden_dropout"] == 0.0
     assert captured["attention_dropout"] == 0.0
     assert captured["moe_router_load_balancing_type"] == "none"
+
+
+def test_resolve_dsv41_tokenizer_source_downloads_when_missing_and_fails_loud(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Engram tokenizer resolution downloads tokenizer.json if omitted from snapshot, and fails loud if unavailable."""
+    import sys
+    import types
+
+    from art.megatron.dsv41.bridge import _resolve_dsv41_tokenizer_source
+
+    # 1. Local tokenizer.json present -> returned immediately with no network call.
+    local_tok = tmp_path / "tokenizer.json"
+    local_tok.write_text("{}")
+    assert (
+        _resolve_dsv41_tokenizer_source(types.SimpleNamespace(), tmp_path) == local_tok
+    )
+    local_tok.unlink()
+
+    # 2. Missing from weight-only snapshot -> downloads via hf_hub_download using model_name_or_path.
+    downloaded_path = tmp_path / "downloaded_tokenizer.json"
+    downloaded_path.write_text("{}")
+    calls: list[tuple[str, str]] = []
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _fake_download(repo_id: str, *, filename: str, **_kw: Any) -> str:
+        calls.append((repo_id, filename))
+        return str(downloaded_path)
+
+    setattr(fake_hf, "hf_hub_download", _fake_download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    hf_pre = types.SimpleNamespace(
+        model_name_or_path="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        tokenizer=None,
+    )
+    resolved = _resolve_dsv41_tokenizer_source(hf_pre, tmp_path)
+    assert resolved == downloaded_path
+    assert calls == [("deepseek-ai/DeepSeek-V4.1-Flash-1017", "tokenizer.json")]
+
+    # 3. Missing from local-only directory with no repo_id or loaded tokenizer -> raises loudly!
+    with pytest.raises(FileNotFoundError, match="refusing to silently disable Engram"):
+        _resolve_dsv41_tokenizer_source(
+            types.SimpleNamespace(model_name_or_path=str(tmp_path), tokenizer=None),
+            tmp_path,
+        )
