@@ -1,4 +1,6 @@
 from art.megatron.model_support.registry import (
+    DEEPSEEK_V41_MOE_MODELS,
+    DEEPSEEK_V41_MOE_SPEC,
     DEFAULT_DENSE_SPEC,
     GEMMA4_DENSE_MODELS,
     GEMMA4_DENSE_SPEC,
@@ -64,6 +66,8 @@ def __getattr__(name: str):
 
 __all__ = [
     "ArchitectureReport",
+    "DEEPSEEK_V41_MOE_MODELS",
+    "DEEPSEEK_V41_MOE_SPEC",
     "DEFAULT_DENSE_SPEC",
     "DependencyFloor",
     "GEMMA4_DENSE_MODELS",

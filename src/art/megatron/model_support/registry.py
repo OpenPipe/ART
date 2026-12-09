@@ -16,6 +16,7 @@ _QWEN3_5_MOE_HANDLER_KEY = "qwen3_5_moe"
 _GEMMA4_DENSE_HANDLER_KEY = "gemma4_dense"
 _GEMMA4_MOE_HANDLER_KEY = "gemma4_moe"
 _DSV4_HANDLER_KEY = "dsv4"
+_DSV41_HANDLER_KEY = "dsv41"
 _GLM52_HANDLER_KEY = "glm52"
 _GLM53_HANDLER_KEY = "glm53"
 _GPT_OSS_MOE_HANDLER_KEY = "gpt_oss_moe"
@@ -77,6 +78,16 @@ _DSV4_TARGET_MODULES = (
     "up_proj",
     "down_proj",
     "experts",
+)
+_DSV41_TARGET_MODULES = (
+    "wq_a",
+    "wkv",
+    "wo_b",
+    "w1",
+    "w3",
+    "down_proj",
+    "experts",
+    "lm_head",
 )
 _GLM52_TARGET_MODULES = (
     "q_a_proj",
@@ -267,6 +278,19 @@ DSV4_SPEC = ModelSupportSpec(
     dependency_floor=DependencyFloor(transformers="5.12.1"),
 )
 
+DEEPSEEK_V41_MOE_SPEC = ModelSupportSpec(
+    key="dsv41",
+    handler_key=_DSV41_HANDLER_KEY,
+    is_moe=True,
+    model_names=(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+    ),
+    default_target_modules=_DSV41_TARGET_MODULES,
+    native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(transformers="5.12.1"),
+)
+
 GLM52_SPEC = ModelSupportSpec(
     key="glm52",
     handler_key=_GLM52_HANDLER_KEY,
@@ -352,6 +376,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     GEMMA4_MOE_SPEC,
     GEMMA4_DENSE_SPEC,
     DSV4_SPEC,
+    DEEPSEEK_V41_MOE_SPEC,
     GLM52_SPEC,
     GLM53_SPEC,
     GPT_OSS_MOE_SPEC,
@@ -412,6 +437,10 @@ _HANDLER_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.dsv4",
         "DSV4_HANDLER",
     ),
+    _DSV41_HANDLER_KEY: (
+        "art.megatron.model_support.handlers.dsv41",
+        "DSV41_HANDLER",
+    ),
     _GLM52_HANDLER_KEY: (
         "art.megatron.model_support.handlers.glm52",
         "GLM52_HANDLER",
@@ -454,6 +483,10 @@ _BRIDGE_REGISTRATION_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.dsv4",
         "ensure_dsv4_bridge_registered",
     ),
+    "dsv41": (
+        "art.megatron.model_support.handlers.dsv41",
+        "ensure_dsv41_bridge_registered",
+    ),
     "glm53": (
         "art.megatron.model_support.handlers.glm53",
         "ensure_glm53_bridge_registered",
@@ -475,6 +508,7 @@ QWEN3_5_MODELS = QWEN3_5_DENSE_MODELS | QWEN3_5_MOE_MODELS
 GEMMA4_MOE_MODELS = frozenset(GEMMA4_MOE_SPEC.model_names)
 GEMMA4_DENSE_MODELS = frozenset(GEMMA4_DENSE_SPEC.model_names)
 DSV4_MODELS = frozenset(DSV4_SPEC.model_names)
+DEEPSEEK_V41_MOE_MODELS = frozenset(DEEPSEEK_V41_MOE_SPEC.model_names)
 GLM52_MODELS = frozenset(GLM52_SPEC.model_names)
 GLM53_MODELS = frozenset(GLM53_SPEC.model_names)
 GPT_OSS_MOE_MODELS = frozenset(GPT_OSS_MOE_SPEC.model_names)

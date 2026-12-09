@@ -890,22 +890,30 @@ def _install_selective_checkpointed_forward_dispatch() -> None:
 
 def _reject_glm53_mhc_offload_conflict(decoder: Any) -> None:
     """Selective recompute replaces the checkpointed forward wholesale, so it would
-    bypass the GLM-5.3 mHC pinned-host offload scope; refuse instead of dropping it."""
-    controller = getattr(decoder, "_art_glm53_mhc_offload_controller", None)
-    if controller is None:
-        return
+    bypass the GLM-5.3 or DSV4.1 mHC pinned-host offload scope; refuse instead."""
     import torch
 
-    offload_layers = controller.resolve_offload_layers(
-        is_cuda=torch.cuda.is_available()
-    )
-    if offload_layers:
-        raise ValueError(
-            "ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY cannot be combined with GLM-5.3 "
-            f"mHC pinned-host offload ({len(offload_layers)} layers): the selective "
-            "checkpointed forward would bypass the offload scope. Set "
-            "ART_GLM53_MHC_OFFLOAD_LAYERS=0 or disable the selective policy."
+    for attr, label, env_name in (
+        (
+            "_art_glm53_mhc_offload_controller",
+            "GLM-5.3",
+            "ART_GLM53_MHC_OFFLOAD_LAYERS",
+        ),
+        ("_art_dsv41_mhc_offload_controller", "DSV4.1", "ART_DSV41_MHC_OFFLOAD_LAYERS"),
+    ):
+        controller = getattr(decoder, attr, None)
+        if controller is None:
+            continue
+        offload_layers = controller.resolve_offload_layers(
+            is_cuda=torch.cuda.is_available()
         )
+        if offload_layers:
+            raise ValueError(
+                f"ART_MEGATRON_SELECTIVE_RECOMPUTE_POLICY cannot be combined with {label} "
+                f"mHC pinned-host offload ({len(offload_layers)} layers): the selective "
+                f"checkpointed forward would bypass the offload scope. Set "
+                f"{env_name}=0 or disable the selective policy."
+            )
 
 
 def _install_decoder_selective_checkpointed_forward(
