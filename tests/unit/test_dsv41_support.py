@@ -2410,3 +2410,376 @@ def test_dsv41_preprocess_temporarily_clears_rotary_cp_group() -> None:
         gpt._preprocess(torch.tensor([[1, 2, 3]]), raise_err=True)
     assert seen_cp_groups == [None, None]
     assert rotary.cp_group == "fake_cp_group"
+
+
+def test_compact_candidate_indices_match_dense_on_packed_prefix_tree() -> None:
+    """Compact int32 candidates match dense bool candidates bit-for-bit on packed prefix trees."""
+    from art.megatron.dsv41.attention import build_dsv41_prefix_tree_state
+    from art.megatron.dsv41.indexer import (
+        Dsv41Indexer,
+        select_candidate_block_indices,
+        select_candidate_blocks,
+    )
+
+    torch.manual_seed(17)
+    # Multi-segment packed prefix tree with trailing -1 padding (S=24, valid=20).
+    pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0]],
+        dtype=torch.long,
+    )
+    grp = torch.tensor(
+        [[0] * 5 + [1] * 5 + [2] * 4 + [3] * 6 + [-1] * 4], dtype=torch.long
+    )
+    par = torch.tensor(
+        [[0] * 5 + [0] * 5 + [0] * 4 + [3] * 6 + [-1] * 4], dtype=torch.long
+    )
+    pt = build_dsv41_prefix_tree_state(
+        position_ids=pos, group_ids=grp, parent_ids=par, sliding_window=8
+    )
+    r1 = pt.ratio_layouts[1]
+    assert r1.visible_mask is not None and r1.compact_visibility is not None
+    S_c = int(r1.pair_indices.shape[1])
+    assert S_c == 20
+
+    # Include deliberate ties in scores to verify identical tie-breaking.
+    scores = torch.randint(0, 4, (1, 24, S_c), dtype=torch.int32).float()
+    scores = scores.masked_fill(~r1.visible_mask, float("-inf"))
+    logical_pos = r1.comp_start_pos
+
+    dense_cand = select_candidate_blocks(
+        scores,
+        None,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+        visible_mask=r1.visible_mask,
+        logical_comp_pos=logical_pos,
+    )
+    compact_cand = select_candidate_block_indices(
+        scores,
+        None,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+        visible_mask=r1.visible_mask,
+        logical_comp_pos=logical_pos,
+    )
+    assert compact_cand.dtype == torch.int32
+    logical_block_ref = logical_pos // 2
+    num_blocks_ref = int(logical_block_ref.max().item()) + 1
+    sel_ref = torch.zeros((1, 24, num_blocks_ref + 1), dtype=torch.bool)
+    safe_ref = torch.where(
+        compact_cand >= 0,
+        compact_cand.to(torch.long),
+        torch.full_like(compact_cand, num_blocks_ref, dtype=torch.long),
+    )
+    sel_ref.scatter_(-1, safe_ref, True)
+    expanded_compact = (
+        sel_ref[..., :num_blocks_ref].gather(
+            -1, logical_block_ref.unsqueeze(1).expand(1, 24, S_c)
+        )
+        & r1.visible_mask
+    )
+    assert torch.equal(expanded_compact, dense_cand)
+
+    # Downstream indexer with compact int32 candidates MUST match dense bool candidates identically!
+    idx_prod = Dsv41Indexer(
+        layer_id=20,
+        hidden_size=32,
+        q_lora_rank=16,
+        head_dim=32,
+        n_heads=2,
+        index_head_dim=16,
+        qk_rope_head_dim=8,
+        index_topk=4,
+        owns_k=True,
+        produces_candidates=True,
+        uses_candidates=False,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+        dtype=torch.float32,
+    )
+    idx_cons = Dsv41Indexer(
+        layer_id=24,
+        hidden_size=32,
+        q_lora_rank=16,
+        head_dim=32,
+        n_heads=2,
+        index_head_dim=16,
+        qk_rope_head_dim=8,
+        index_topk=4,
+        owns_k=False,
+        produces_candidates=False,
+        uses_candidates=True,
+        candidate_topk_blocks=2,
+        candidate_block_size=2,
+        dtype=torch.float32,
+    )
+    x = torch.randn(1, 24, 32)
+    qr = torch.randn(1, 24, 16)
+    k = torch.randn(1, S_c, 16)
+    cos = torch.ones(1, 24, 4)
+    sin = torch.zeros(1, 24, 4)
+
+    _, cand_int32 = idx_prod.select_topk(
+        x,
+        qr,
+        k,
+        cos,
+        sin,
+        compress_lens=None,
+        visible_mask=None,
+        compact_visibility=r1.compact_visibility,
+        logical_comp_pos=logical_pos,
+    )
+    assert cand_int32 is not None and cand_int32.dtype == torch.int32
+
+    # Reconstruct dense boolean mask from `cand_int32` and verify downstream select_topk parity.
+    logical_block = logical_pos // 2
+    num_blocks = int(logical_block.max().item()) + 1
+    sel_blk = torch.zeros((1, 24, num_blocks + 1), dtype=torch.bool)
+    safe_blk = torch.where(
+        cand_int32 >= 0,
+        cand_int32.to(torch.long),
+        torch.full_like(cand_int32, num_blocks, dtype=torch.long),
+    )
+    sel_blk.scatter_(-1, safe_blk, True)
+    sel_blk = sel_blk[..., :num_blocks]
+    cand_bool = (
+        sel_blk.gather(-1, logical_block.unsqueeze(1).expand(1, 24, S_c))
+        & r1.visible_mask
+    )
+
+    out_compact, _ = idx_cons.select_topk(
+        x,
+        qr,
+        k,
+        cos,
+        sin,
+        compress_lens=None,
+        visible_mask=None,
+        compact_visibility=r1.compact_visibility,
+        logical_comp_pos=logical_pos,
+        candidates_in=cand_int32,
+    )
+    out_dense, _ = idx_cons.select_topk(
+        x,
+        qr,
+        k,
+        cos,
+        sin,
+        compress_lens=None,
+        visible_mask=r1.visible_mask,
+        logical_comp_pos=logical_pos,
+        candidates_in=cand_bool,
+    )
+    assert torch.equal(out_compact, out_dense)
+    assert dense_cand.shape == (1, 24, S_c)
+
+
+def test_general_cp_ratio1_packed_with_padding_tail_matches_cp1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ratio-1 KV-source layer under general CP must slice/gather `pair_indices` on padded packed batches."""
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41 import attention as dsv41_attn
+    from art.megatron.dsv41.attention import (
+        Dsv41Attention,
+        Dsv41SharedContext,
+        build_dsv41_cp_info_from_layout_index,
+        build_dsv41_prefix_tree_state,
+    )
+
+    torch.manual_seed(23)
+    cfg = _mini_dsv41_config(num_layers=8, n_routed_experts=2)
+    # Layer 4 in 8-layer mini config is the ratio-1 KV-source layer (`owns_kv=True, owns_index=True, produces_candidates=True`).
+    ratio1_lid = cfg.kv_source_layer_ids[-1]
+    attn = Dsv41Attention(cfg, layer_id=ratio1_lid, dtype=torch.float32)
+    assert attn.compress_ratio == 1
+
+    # S_global = 24 with 18 valid packed prefix-tree tokens + 6 trailing -1 padding tokens.
+    S_global = 24
+    pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0]],
+        dtype=torch.long,
+    )
+    grp = torch.tensor([[0] * 5 + [1] * 4 + [2] * 3 + [3] * 6 + [-1] * 6])
+    par = torch.tensor([[0] * 5 + [0] * 4 + [0] * 3 + [3] * 6 + [-1] * 6])
+    x_global = torch.randn(1, S_global, cfg.hidden_size)
+    ckv_in = torch.empty(1, 0, cfg.head_dim)
+
+    # Reference CP=1 output.
+    pt_cp1 = build_dsv41_prefix_tree_state(
+        position_ids=pos,
+        group_ids=grp,
+        parent_ids=par,
+        sliding_window=cfg.sliding_window,
+    )
+    ctx_cp1 = Dsv41SharedContext(prefix_tree=pt_cp1)
+    out_cp1, ckv_cp1 = attn.forward_bsh(x_global, ckv_in, ctx_cp1)
+    assert ckv_cp1.shape == (1, 18, cfg.head_dim)
+
+    # Simulated CP=2 general TokenLayoutIndex (2-slab zigzag: rank 0 owns [0..6) & [18..24), rank 1 owns [6..18)).
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=(
+            ((0, 6, 0), (18, 24, 6)),
+            ((6, 18, 0),),
+        ),
+        token_counts_by_rank=(12, 12),
+    )
+    cp_infos = [
+        build_dsv41_cp_info_from_layout_index(
+            token_layout_index=layout,
+            cp_rank=r,
+            cp_size=2,
+            cp_group="fake_group",
+            global_seq_len=S_global,
+            local_seq_len=12,
+        )
+        for r in range(2)
+    ]
+    x_locals = [x_global.index_select(1, cp_infos[r].local_to_global) for r in range(2)]
+
+    def _run_two_ranks() -> tuple[torch.Tensor, torch.Tensor]:
+        # Capture per-rank local_kv_win, local_compress_kv, local_index_k by calling
+        # with synchronized two-phase mock (simulating dist.all_gather across ranks).
+        pt_ranks = [
+            build_dsv41_prefix_tree_state(
+                position_ids=pos,
+                group_ids=grp,
+                parent_ids=par,
+                sliding_window=cfg.sliding_window,
+                cp_info=cp_infos[r],
+            )
+            for r in range(2)
+        ]
+        # Compute exact local projections on each rank, stitch into global tensors,
+        # then feed the stitched global tensors back via monkeypatched all_gather_to_global*.
+        from art.megatron.dsv41.attention import (
+            _rms_norm_fp32,
+            apply_dsv41_rope,
+            compute_dsv41_rope_cos_sin,
+        )
+
+        inv_freqs = attn._get_inv_freqs(x_global.device, ctx_cp1)
+        kv_win_chunks, ckv_chunks, idxk_chunks = [], [], []
+        for r in range(2):
+            xr = x_locals[r]
+            q_pos_r = pt_ranks[r].position_ids
+            q_cos_r, q_sin_r = compute_dsv41_rope_cos_sin(q_pos_r, inv_freqs)
+            kvw = _rms_norm_fp32(attn.wkv(xr), attn.kv_norm_weight, attn.rms_norm_eps)
+            kvw = torch.cat(
+                (
+                    kvw[..., : -attn.rope_dim],
+                    apply_dsv41_rope(kvw[..., -attn.rope_dim :], q_cos_r, q_sin_r),
+                ),
+                dim=-1,
+            )
+            kv_win_chunks.append(kvw)
+            assert attn.compressor is not None and attn.indexer is not None
+            lat = attn.compressor(xr, ratio_layout=None)
+            idxk_chunks.append(
+                attn.indexer.compute_index_k(lat, q_cos_r, q_sin_r, fake_quant=False)
+            )
+            ckv_chunks.append(
+                torch.cat(
+                    (
+                        lat[..., : -attn.rope_dim],
+                        apply_dsv41_rope(lat[..., -attn.rope_dim :], q_cos_r, q_sin_r),
+                    ),
+                    dim=-1,
+                )
+            )
+
+        g2g = cp_infos[0].global_to_gathered
+        assert g2g is not None
+        g_kvw = torch.cat(kv_win_chunks, dim=1).index_select(1, g2g)
+        g_ckv = torch.cat(ckv_chunks, dim=1).index_select(1, g2g)
+        g_idxk = torch.cat(idxk_chunks, dim=1).index_select(1, g2g)
+
+        outs = []
+        ckv_out = None
+        for r in range(2):
+            call_count = {"grad": 0}
+
+            def _mock_ag(t: torch.Tensor, *, cp_info: Any) -> torch.Tensor:
+                del t, cp_info
+                call_count["grad"] += 1
+                return g_kvw if call_count["grad"] == 1 else g_ckv
+
+            def _mock_ag_ng(t: torch.Tensor, *, cp_info: Any) -> torch.Tensor:
+                del t, cp_info
+                return g_idxk
+
+            monkeypatch.setattr(dsv41_attn, "all_gather_to_global", _mock_ag)
+            monkeypatch.setattr(dsv41_attn, "all_gather_to_global_nograd", _mock_ag_ng)
+            ctx_r = Dsv41SharedContext(prefix_tree=pt_ranks[r], cp_info=cp_infos[r])
+            out_r, ckv_r = attn.forward_bsh(x_locals[r], ckv_in, ctx_r)
+            outs.append(out_r)
+            ckv_out = ckv_r
+            assert (
+                ctx_r.candidates is not None and ctx_r.candidates.dtype == torch.int32
+            )
+        assert ckv_out is not None
+        return torch.cat(outs, dim=1).index_select(1, g2g), ckv_out
+
+    out_cp2, ckv_cp2 = _run_two_ranks()
+    assert ckv_cp2.shape == (1, 18, cfg.head_dim)
+    assert torch.allclose(ckv_cp2, ckv_cp1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_cp2[:, :18], out_cp1[:, :18], atol=1e-5, rtol=1e-5)
+
+
+def test_packed_262k_prefix_tree_state_is_vectorized_and_o_s() -> None:
+    """262K packed multi-rollout prefix tree with padding stays O(S) with compact visibility."""
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.dsv41.attention import (
+        build_dsv41_cp_info_from_layout_index,
+        build_dsv41_prefix_tree_state,
+    )
+
+    S = 262_144
+    n_rollouts = 8
+    rollout_len = 32_700  # 8 * 32,700 = 261,600 valid + 544 padding tokens
+    pos = torch.zeros(1, S, dtype=torch.long)
+    grp = torch.full((1, S), -1, dtype=torch.long)
+    par = torch.full((1, S), -1, dtype=torch.long)
+    for idx in range(n_rollouts):
+        s0 = idx * rollout_len
+        s1 = s0 + rollout_len
+        pos[0, s0:s1] = torch.arange(rollout_len, dtype=torch.long)
+        grp[0, s0:s1] = idx
+        par[0, s0:s1] = idx
+
+    half = S // 8
+    layout = TokenLayoutIndex(
+        ownership_ranges_by_rank=tuple(
+            ((r * half, (r + 1) * half, 0), (S - (r + 1) * half, S - r * half, half))
+            for r in range(4)
+        ),
+        token_counts_by_rank=(S // 4,) * 4,
+    )
+    cp_info = build_dsv41_cp_info_from_layout_index(
+        token_layout_index=layout,
+        cp_rank=0,
+        cp_size=4,
+        cp_group=None,
+        global_seq_len=S,
+        local_seq_len=S // 4,
+    )
+    st = build_dsv41_prefix_tree_state(
+        position_ids=pos,
+        group_ids=grp,
+        parent_ids=par,
+        sliding_window=128,
+        cp_info=cp_info,
+    )
+    assert st.is_single_causal_chain is False
+    assert st.swa_indices.shape == (1, S // 4, 128)
+    assert st.ratio_layouts[1].visible_mask is None
+    assert st.ratio_layouts[1].compact_visibility is not None
+    assert st.ratio_layouts[1].pair_indices.shape == (1, n_rollouts * rollout_len, 1)
+    assert st.ratio_layouts[2].pair_indices.shape == (
+        1,
+        n_rollouts * (rollout_len // 2),
+        2,
+    )
+    # Trailing padding tokens on rank 0's second slab must have all -1 SWA indices.
+    assert int(st.swa_indices[0, -1, -1].item()) == -1

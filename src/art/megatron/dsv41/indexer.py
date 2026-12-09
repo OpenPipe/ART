@@ -308,14 +308,18 @@ def select_candidate_blocks(
 
 def select_candidate_block_indices(
     index_score: Tensor,
-    compress_lens: Tensor,
+    compress_lens: Tensor | None,
     candidate_topk_blocks: int = 2048,
     candidate_block_size: int = 8,
+    *,
+    visible_mask: Tensor | None = None,
+    logical_comp_pos: Tensor | None = None,
 ) -> Tensor:
     """Compact `int32` candidate block indices `[B, S, k_blocks]` (`-1` for invalid).
 
-    Bitwise equivalent to `select_candidate_blocks(..., visible_mask=None)` while
-    using `256 MiB` instead of `8.6 GiB` at `S_local = 32768, S_c = 262144`!
+    Bitwise equivalent to `select_candidate_blocks(...)` for both single-chain and
+    packed/prefix-tree (`visible_mask` + `logical_comp_pos`) modes, while using
+    `256-512 MiB` instead of `8-16 GiB` at `S = 262,144`!
     """
     width = int(index_score.shape[-1])
     block_size = int(candidate_block_size)
@@ -323,23 +327,63 @@ def select_candidate_block_indices(
         return torch.empty(
             (*index_score.shape[:-1], 0), dtype=torch.int32, device=index_score.device
         )
-    padded_width = ((width + block_size - 1) // block_size) * block_size
-    padded = (
-        F.pad(index_score, (0, padded_width - width), value=float("-inf"))
-        if padded_width > width
-        else index_score
-    )
-    block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = int(block_scores.shape[-1])
-    last_block = ((compress_lens - 1).clamp_min(0) // block_size).unsqueeze(-1)
-    pin_mask = (compress_lens > 0).unsqueeze(-1)
-    block_scores = torch.where(
-        torch.zeros_like(block_scores, dtype=torch.bool).scatter(
-            -1, last_block, pin_mask
-        ),
-        torch.full_like(block_scores, float("inf")),
-        block_scores,
-    )
+
+    if visible_mask is not None and logical_comp_pos is not None:
+        B, S, _ = index_score.shape
+        logical_block = (logical_comp_pos.to(index_score.device) // block_size).to(
+            torch.long
+        )
+        num_blocks = int(logical_block.max().item()) + 1
+        idx_exp = logical_block.unsqueeze(1).expand(B, S, width)
+        block_scores = torch.full(
+            (B, S, num_blocks),
+            float("-inf"),
+            dtype=index_score.dtype,
+            device=index_score.device,
+        )
+        block_scores.scatter_reduce_(
+            -1, idx_exp, index_score, reduce="amax", include_self=True
+        )
+        has_any = visible_mask.any(dim=-1, keepdim=True)
+        newest_block = (
+            torch.where(visible_mask, idx_exp, torch.full_like(idx_exp, -1))
+            .amax(dim=-1, keepdim=True)
+            .clamp_min(0)
+        )
+        block_scores = torch.where(
+            torch.zeros_like(block_scores, dtype=torch.bool).scatter(
+                -1, newest_block, has_any
+            ),
+            torch.full_like(block_scores, float("inf")),
+            block_scores,
+        )
+    else:
+        padded_width = ((width + block_size - 1) // block_size) * block_size
+        padded = (
+            F.pad(index_score, (0, padded_width - width), value=float("-inf"))
+            if padded_width > width
+            else index_score
+        )
+        block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
+        num_blocks = int(block_scores.shape[-1])
+        if visible_mask is not None:
+            has_any = visible_mask.any(dim=-1)
+            pos_grid = torch.arange(width, device=index_score.device).view(1, 1, width)
+            newest_key = torch.where(visible_mask, pos_grid, -1).amax(dim=-1)
+            last_block = (newest_key.clamp_min(0) // block_size).unsqueeze(-1)
+            pin_mask = has_any.unsqueeze(-1)
+        else:
+            assert compress_lens is not None
+            last_block = ((compress_lens - 1).clamp_min(0) // block_size).unsqueeze(-1)
+            pin_mask = (compress_lens > 0).unsqueeze(-1)
+        block_scores = torch.where(
+            torch.zeros_like(block_scores, dtype=torch.bool).scatter(
+                -1, last_block, pin_mask
+            ),
+            torch.full_like(block_scores, float("inf")),
+            block_scores,
+        )
+
     k = min(int(candidate_topk_blocks), num_blocks)
     top_vals, top_idx = block_scores.topk(k, dim=-1)
     valid = top_vals > float("-inf")
@@ -486,7 +530,7 @@ class Dsv41Indexer(nn.Module):
                 (B, S, self.index_topk), -1, dtype=torch.int32, device=x.device
             )
             empty_cand = (
-                torch.zeros((B, S, 0), dtype=torch.bool, device=x.device)
+                torch.empty((B, S, 0), dtype=torch.int32, device=x.device)
                 if self.produces_candidates
                 else None
             )
@@ -570,21 +614,23 @@ class Dsv41Indexer(nn.Module):
         out_idx = torch.full(
             (B, S, self.index_topk), -1, dtype=torch.int32, device=x.device
         )
-        use_compact_cand = self.produces_candidates and not has_custom_vis
+        logical_block: Tensor | None = None
+        if has_custom_vis and logical_comp_pos is not None:
+            logical_block = (
+                logical_comp_pos.to(x.device) // self.candidate_block_size
+            ).to(torch.long)
+            num_blocks = int(logical_block.max().item()) + 1
+        else:
+            num_blocks = (
+                S_c + self.candidate_block_size - 1
+            ) // self.candidate_block_size
+
         candidates_out: Tensor | None = None
         if self.produces_candidates:
-            if use_compact_cand:
-                num_blocks = (
-                    S_c + self.candidate_block_size - 1
-                ) // self.candidate_block_size
-                k_blocks = min(self.candidate_topk_blocks, num_blocks)
-                candidates_out = torch.full(
-                    (B, S, k_blocks), -1, dtype=torch.int32, device=x.device
-                )
-            else:
-                candidates_out = torch.zeros(
-                    (B, S, S_c), dtype=torch.bool, device=x.device
-                )
+            k_blocks = min(self.candidate_topk_blocks, num_blocks)
+            candidates_out = torch.full(
+                (B, S, k_blocks), -1, dtype=torch.int32, device=x.device
+            )
 
         k_pos = (
             torch.arange(S_c, device=x.device).view(1, 1, S_c)
@@ -617,28 +663,41 @@ class Dsv41Indexer(nn.Module):
                 )
 
             if self.produces_candidates and candidates_out is not None:
-                if use_compact_cand:
-                    assert compress_lens is not None
-                    candidates_out[:, s0:s1, :] = select_candidate_block_indices(
-                        score_c,
-                        compress_lens[:, s0:s1],
-                        self.candidate_topk_blocks,
-                        self.candidate_block_size,
-                    )
-                else:
-                    candidates_out[:, s0:s1, :] = select_candidate_blocks(
-                        score_c,
-                        None if compress_lens is None else compress_lens[:, s0:s1],
-                        self.candidate_topk_blocks,
-                        self.candidate_block_size,
-                        visible_mask=vm_c,
-                        logical_comp_pos=logical_comp_pos,
-                    )
+                candidates_out[:, s0:s1, :] = select_candidate_block_indices(
+                    score_c,
+                    None if compress_lens is None else compress_lens[:, s0:s1],
+                    self.candidate_topk_blocks,
+                    self.candidate_block_size,
+                    visible_mask=vm_c,
+                    logical_comp_pos=logical_comp_pos,
+                )
 
             if self.uses_candidates and candidates_in is not None:
-                score_c = score_c.masked_fill(
-                    ~candidates_in[:, s0:s1, :], float("-inf")
-                )
+                if candidates_in.dtype == torch.bool:
+                    cand_mask_c = candidates_in[:, s0:s1, :]
+                else:
+                    blk_c = candidates_in[:, s0:s1, :]
+                    # Route invalid `-1` entries to a throwaway sentinel column so they
+                    # can never overwrite valid block `0` during scatter_.
+                    sel_blk_c = torch.zeros(
+                        (B, qc, num_blocks + 1), dtype=torch.bool, device=x.device
+                    )
+                    safe_blk = torch.where(
+                        blk_c >= 0,
+                        blk_c.to(torch.long),
+                        torch.full_like(blk_c, num_blocks, dtype=torch.long),
+                    )
+                    sel_blk_c.scatter_(-1, safe_blk, True)
+                    sel_blk_c = sel_blk_c[..., :num_blocks]
+                    if logical_block is not None:
+                        cand_mask_c = sel_blk_c.gather(
+                            -1, logical_block.unsqueeze(1).expand(B, qc, S_c)
+                        )
+                    else:
+                        cand_mask_c = sel_blk_c.repeat_interleave(
+                            self.candidate_block_size, dim=-1
+                        )[..., :S_c]
+                score_c = score_c.masked_fill(~cand_mask_c, float("-inf"))
 
             top_vals, top_idx = score_c.topk(k_sel, dim=-1)
             valid = top_vals > float("-inf")
