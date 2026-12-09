@@ -448,7 +448,7 @@ def test_engram_packed_zero_cross_sequence_leakage_and_mask() -> None:
     seq_b = torch.tensor([[7, 11, 14, 19]])
     packed = torch.cat((seq_a, seq_b), dim=1)
     gids = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1]])
-    pids = torch.tensor([[-1, -1, -1, -1, -1, -1, -1, -1, -1]])
+    pids = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1]])
 
     h_a = hs.hash_batch(seq_a)
     h_b = hs.hash_batch(seq_b)
@@ -458,13 +458,13 @@ def test_engram_packed_zero_cross_sequence_leakage_and_mask() -> None:
         assert torch.equal(h_packed[lid][:, :5], h_a[lid])
         assert torch.equal(h_packed[lid][:, 5:], h_b[lid])
 
-    # Prefix tree: [prefix (g=0, p=-1), branchA (g=1, p=0), branchB (g=2, p=0)].
+    # Prefix tree: [prefix (g=0, p=0), branchA (g=1, p=0), branchB (g=2, p=0)].
     prefix = torch.tensor([[3, 6, 8]])
     br_a = torch.tensor([[10, 13, 16]])
     br_b = torch.tensor([[21, 22, 23, 24]])
     tree_ids = torch.cat((prefix, br_a, br_b), dim=1)
     tree_g = torch.tensor([[0, 0, 0, 1, 1, 1, 2, 2, 2, 2]])
-    tree_p = torch.tensor([[-1, -1, -1, 0, 0, 0, 0, 0, 0, 0]])
+    tree_p = torch.tensor([[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]])
     h_tree = hs.hash_batch(tree_ids, group_ids=tree_g, parent_ids=tree_p)
     h_pb = hs.hash_batch(torch.cat((prefix, br_b), dim=1))
     for lid in cfg.engram_layer_ids:
@@ -679,7 +679,7 @@ def test_packed_varlen_and_prefix_tree_zero_cross_sequence_leakage() -> None:
     packed = torch.cat((seq_a, seq_b), dim=1)
     pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7]])
     gids = torch.tensor([[0] * 7 + [1] * 8])
-    pids = torch.tensor([[-1] * 15])
+    pids = torch.tensor([[0] * 7 + [1] * 8])
 
     pt_state = build_dsv41_prefix_tree_state(
         position_ids=pos,
@@ -708,7 +708,7 @@ def test_packed_varlen_and_prefix_tree_zero_cross_sequence_leakage() -> None:
     tree_ids = torch.cat((prefix, br_a, br_b), dim=1)
     tree_pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8, 9]])
     tree_g = torch.tensor([[0] * 5 + [1] * 4 + [2] * 5])
-    tree_p = torch.tensor([[-1] * 5 + [0] * 4 + [0] * 5])
+    tree_p = torch.tensor([[0] * 5 + [0] * 4 + [0] * 5])
     tree_state = build_dsv41_prefix_tree_state(
         position_ids=tree_pos,
         group_ids=tree_g,
@@ -2177,7 +2177,7 @@ def test_compact_visibility_matches_dense_visible_mask_on_prefix_tree() -> None:
         [[0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]], dtype=torch.long
     )
     par = torch.tensor(
-        [[-1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1]], dtype=torch.long
+        [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3]], dtype=torch.long
     )
     state = build_dsv41_prefix_tree_state(
         position_ids=pos, group_ids=grp, parent_ids=par, sliding_window=128
@@ -2374,6 +2374,7 @@ def test_self_parent_root_segments_causality_swa_and_engram() -> None:
     assert prev_p[7].tolist() == [7, 3, 2, 1]
     assert prev_p[10].tolist() == [10, -1, -1, -1]
     assert prev_p[12].tolist() == [12, 11, 10, -1]
+    assert prev_p[13].tolist() == [-1, -1, -1, -1]
 
 
 def test_dsv41_preprocess_temporarily_clears_rotary_cp_group() -> None:

@@ -45,6 +45,10 @@ from art.megatron.dsv41.indexer import (
     ste_fp8_ue8m0_act_quant,
 )
 from art.megatron.dsv41.spec import Dsv41Config
+from art.megatron.prefix_tree import (
+    parse_prefix_tree,
+    prefix_tree_row_predecessors,
+)
 
 
 def _rms_norm_fp32(x: Tensor, weight: Tensor, eps: float) -> Tensor:
@@ -450,16 +454,17 @@ def build_dsv41_prefix_tree_state(
         my_valid_cpu = torch.ones(S, dtype=torch.bool)
         S_q = S
 
+    # Parse through ART's canonical prefix-tree parser (single source of truth for
+    # self-parent roots, contiguous group runs, and padding tail validation).
+    rows = parse_prefix_tree(group_ids=grp, parent_ids=par)
+
     # O(S) fast path for unbranched single causal sequence (e.g. 262K stress,
     # parity captures, single-rollout microbatches). Avoids any O(S^2) mask or
     # Python loop over S while preserving small-S CP=1 unit-test dense layouts.
     expected_pos = torch.arange(S, dtype=torch.long)
-    is_root_par = (par < 0) | (par == grp)
     is_single_chain = bool(
         torch.all(pos == expected_pos.unsqueeze(0)).item()
-        and torch.all(is_root_par).item()
-        and torch.all(grp == grp[:, :1]).item()
-        and bool((grp[:, :1] >= 0).all().item())
+        and all(row.valid_tokens == S and len(row.segments) == 1 for row in rows)
     )
     if is_single_chain and (use_cp_map or S > 2048):
         local_pos = my_l2g_cpu.clamp_min(0).unsqueeze(0).expand(B, -1).contiguous()
@@ -497,64 +502,30 @@ def build_dsv41_prefix_tree_state(
     my_l2g_list = my_l2g_cpu.tolist()
     materialize_dense = (not use_cp_map) and (S * S <= 4_194_304)
 
-    for b in range(B):
+    for b, row in enumerate(rows):
         pos_b = pos[b].tolist()
         grp_b = grp[b].tolist()
-        par_b = par[b].tolist()
 
-        # Map segment -> compact index 0..G-1, parent, and physical token indices.
-        # ART's prefix-tree convention marks root segments with EITHER `parent_id < 0`
-        # OR self-parent `parent_id == group_id` (e.g. `group_id=0, parent_id=0`),
-        # and uses negative `group_id` (`-1`) for padding tokens.
-        seg_parent: dict[int, int] = {}
-        seg_tokens: dict[int, list[int]] = {}
-        seg_to_idx: dict[int, int] = {}
-        for t in range(S):
-            g = int(grp_b[t])
-            if g < 0:
-                continue
-            if g not in seg_parent:
-                seg_to_idx[g] = len(seg_to_idx)
-                raw_p = int(par_b[t])
-                seg_parent[g] = -1 if (raw_p < 0 or raw_p == g) else raw_p
-                seg_tokens[g] = []
-            seg_tokens[g].append(t)
-
-        G = max(len(seg_to_idx), 1)
+        seg_to_idx = {seg.group_id: idx for idx, seg in enumerate(row.segments)}
+        G = max(len(row.segments), 1)
         ancestors: dict[int, set[int]] = {}
         gv_b = torch.zeros((G, G), dtype=torch.bool)
-        for g, g_idx in seg_to_idx.items():
-            anc: set[int] = set()
-            cur = g
-            while cur >= 0 and cur not in anc:
-                anc.add(cur)
-                if cur in seg_to_idx:
-                    gv_b[g_idx, seg_to_idx[cur]] = True
-                cur = seg_parent.get(cur, -1)
-            ancestors[g] = anc
+        for seg_idx, seg in enumerate(row.segments):
+            anc = set(seg.ancestors) | {seg.group_id}
+            ancestors[seg.group_id] = anc
+            gv_b[seg_idx, seg_idx] = True
+            for anc_gid in seg.ancestors:
+                gv_b[seg_idx, seg_to_idx[anc_gid]] = True
         group_vis_rows.append(gv_b)
 
-        # Build 1-step physical predecessor along prefix tree (strictly causal: prev < t).
-        step1 = [-1] * S
-        for t in range(S):
-            g = int(grp_b[t])
-            if g < 0:
-                continue
-            if t > 0 and grp_b[t] == grp_b[t - 1]:
-                step1[t] = t - 1
-            else:
-                pg = seg_parent[g]
-                if pg >= 0 and pg != g and pg in seg_tokens and seg_tokens[pg]:
-                    cand_prev = seg_tokens[pg][-1]
-                    if cand_prev < t:
-                        step1[t] = cand_prev
+        step1 = prefix_tree_row_predecessors(row, seq_len=S).tolist()
 
         # Exact SWA-128 window indices [S_q, W] for THIS rank's local queries.
         q_gidx_b: list[int] = []
         q_pos_b: list[int] = []
         q_valid_b: list[bool] = []
         for q_row, g_t in enumerate(my_l2g_list):
-            if g_t < 0 or int(grp_b[g_t]) < 0:
+            if g_t < 0 or g_t >= row.valid_tokens:
                 q_gidx_b.append(0)
                 q_pos_b.append(0)
                 q_valid_b.append(False)
@@ -584,29 +555,25 @@ def build_dsv41_prefix_tree_state(
             comp_grps_b: list[int] = []
 
             if r == 1:
-                for t in range(S):
-                    g = int(grp_b[t])
-                    if g < 0:
-                        continue
-                    pairs_b.append([t])
-                    starts_b.append(int(pos_b[t]))
-                    ends_b.append(int(pos_b[t]))
-                    comp_grps_b.append(g)
-                    comp_gidx_b.append(seg_to_idx[g])
+                for seg_idx, seg in enumerate(row.segments):
+                    for t in range(seg.start, seg.end):
+                        pairs_b.append([t])
+                        starts_b.append(int(pos_b[t]))
+                        ends_b.append(int(pos_b[t]))
+                        comp_grps_b.append(seg.group_id)
+                        comp_gidx_b.append(seg_idx)
             elif r == 2:
-                for t in range(S):
-                    g = int(grp_b[t])
-                    if g < 0:
-                        continue
-                    p_t = int(pos_b[t])
-                    if p_t % 2 == 1:
-                        prev_t = step1[t]
-                        if prev_t >= 0 and int(pos_b[prev_t]) == p_t - 1:
-                            pairs_b.append([prev_t, t])
-                            starts_b.append(p_t - 1)
-                            ends_b.append(p_t)
-                            comp_grps_b.append(g)
-                            comp_gidx_b.append(seg_to_idx[g])
+                for seg_idx, seg in enumerate(row.segments):
+                    for t in range(seg.start, seg.end):
+                        p_t = int(pos_b[t])
+                        if p_t % 2 == 1:
+                            prev_t = step1[t]
+                            if prev_t >= 0 and int(pos_b[prev_t]) == p_t - 1:
+                                pairs_b.append([prev_t, t])
+                                starts_b.append(p_t - 1)
+                                ends_b.append(p_t)
+                                comp_grps_b.append(seg.group_id)
+                                comp_gidx_b.append(seg_idx)
             else:
                 raise ValueError(f"Unsupported compression ratio {r}; expected 1 or 2")
 
@@ -615,7 +582,7 @@ def build_dsv41_prefix_tree_state(
             if materialize_dense:
                 vis_b = torch.zeros((S_q, S_c), dtype=torch.bool)
                 for q_row, g_t in enumerate(my_l2g_list):
-                    if g_t < 0 or int(grp_b[g_t]) < 0:
+                    if g_t < 0 or g_t >= row.valid_tokens:
                         continue
                     q_anc = ancestors[int(grp_b[g_t])]
                     q_pos = int(pos_b[g_t])

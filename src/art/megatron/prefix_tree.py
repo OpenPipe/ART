@@ -140,6 +140,30 @@ def parse_prefix_tree_row(
     )
 
 
+def prefix_tree_row_predecessors(
+    row: PrefixTreeRow,
+    *,
+    seq_len: int | None = None,
+) -> torch.Tensor:
+    """Return 1-step physical predecessor indices `[seq_len]` (`-1` for roots/padding)."""
+    length = row.valid_tokens if seq_len is None else int(seq_len)
+    if length < row.valid_tokens:
+        raise ValueError(
+            f"seq_len ({length}) must be >= row.valid_tokens ({row.valid_tokens})"
+        )
+    step1 = torch.full((length,), -1, dtype=torch.int64)
+    end_by_group: dict[int, int] = {}
+    for seg in row.segments:
+        if seg.end > seg.start + 1:
+            step1[seg.start + 1 : seg.end] = torch.arange(
+                seg.start, seg.end - 1, dtype=torch.int64
+            )
+        if seg.ancestors:
+            step1[seg.start] = end_by_group[seg.ancestors[-1]] - 1
+        end_by_group[seg.group_id] = seg.end
+    return step1
+
+
 def _valid_length(
     group_ids: torch.Tensor,
     parent_ids: torch.Tensor,
