@@ -2075,7 +2075,9 @@ def _exchange_cp_batch_stream(
 
 
 def _apply_gated_rms_norm(gdn: Any, x: Tensor, gate: Tensor) -> Tensor:
-    if x.dtype != torch.float32 and int(x.numel()) != 0:
+    if int(x.numel()) != 0 and (
+        getattr(gdn, "_art_custom_gated_norm", False) or x.dtype != torch.float32
+    ):
         return gdn._apply_gated_norm(x, gate)
     x_dtype = x.dtype
     hidden = _apply_explicit_norm(

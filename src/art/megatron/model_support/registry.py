@@ -13,6 +13,7 @@ _QWEN3_DENSE_HANDLER_KEY = "qwen3_dense"
 _QWEN3_MOE_HANDLER_KEY = "qwen3_moe"
 _QWEN3_5_DENSE_HANDLER_KEY = "qwen3_5_dense"
 _QWEN3_5_MOE_HANDLER_KEY = "qwen3_5_moe"
+_QWEN4_MOE_HANDLER_KEY = "qwen4_moe"
 _GEMMA4_DENSE_HANDLER_KEY = "gemma4_dense"
 _GEMMA4_MOE_HANDLER_KEY = "gemma4_moe"
 _DSV4_HANDLER_KEY = "dsv4"
@@ -54,6 +55,19 @@ _QWEN3_5_DENSE_TARGET_MODULES = (
 )
 
 _QWEN3_5_MOE_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "out_proj",
+    "experts",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+_QWEN4_MOE_TARGET_MODULES = (
     "q_proj",
     "k_proj",
     "v_proj",
@@ -320,6 +334,19 @@ GLM53_SPEC = ModelSupportSpec(
     ),
 )
 
+QWEN4_MOE_SPEC = ModelSupportSpec(
+    key="qwen4_moe",
+    handler_key=_QWEN4_MOE_HANDLER_KEY,
+    is_moe=True,
+    model_names=("Qwen/Qwen4-35B-A3B",),
+    default_target_modules=_QWEN4_MOE_TARGET_MODULES,
+    native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(
+        transformers="5.26.0",
+        megatron_bridge="e1a207ac757e5d0ed94d8ffbe1cbd28e81d8c084",
+    ),
+)
+
 GPT_OSS_MOE_SPEC = ModelSupportSpec(
     key="gpt_oss_moe",
     handler_key=_GPT_OSS_MOE_HANDLER_KEY,
@@ -373,6 +400,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     QWEN3_DENSE_SPEC,
     QWEN3_5_MOE_SPEC,
     QWEN3_5_DENSE_SPEC,
+    QWEN4_MOE_SPEC,
     GEMMA4_MOE_SPEC,
     GEMMA4_DENSE_SPEC,
     DSV4_SPEC,
@@ -425,6 +453,10 @@ _HANDLER_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.qwen3_5",
         "QWEN3_5_MOE_HANDLER",
     ),
+    _QWEN4_MOE_HANDLER_KEY: (
+        "art.megatron.model_support.handlers.qwen4",
+        "QWEN4_MOE_HANDLER",
+    ),
     _GEMMA4_MOE_HANDLER_KEY: (
         "art.megatron.model_support.handlers.gemma4",
         "GEMMA4_MOE_HANDLER",
@@ -471,6 +503,10 @@ _BRIDGE_REGISTRATION_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.qwen3_5",
         "ensure_qwen35_text_only_bridge_registered",
     ),
+    "qwen4_moe": (
+        "art.megatron.model_support.handlers.qwen4",
+        "ensure_qwen4_bridge_registered",
+    ),
     "gemma4_moe": (
         "art.megatron.model_support.handlers.gemma4",
         "ensure_gemma4_text_only_bridge_registered",
@@ -505,6 +541,7 @@ QWEN3_MOE_MODELS = frozenset(QWEN3_MOE_SPEC.model_names)
 QWEN3_5_DENSE_MODELS = frozenset(QWEN3_5_DENSE_SPEC.model_names)
 QWEN3_5_MOE_MODELS = frozenset(QWEN3_5_MOE_SPEC.model_names)
 QWEN3_5_MODELS = QWEN3_5_DENSE_MODELS | QWEN3_5_MOE_MODELS
+QWEN4_MOE_MODELS = frozenset(QWEN4_MOE_SPEC.model_names)
 GEMMA4_MOE_MODELS = frozenset(GEMMA4_MOE_SPEC.model_names)
 GEMMA4_DENSE_MODELS = frozenset(GEMMA4_DENSE_SPEC.model_names)
 DSV4_MODELS = frozenset(DSV4_SPEC.model_names)

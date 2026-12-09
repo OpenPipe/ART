@@ -825,7 +825,11 @@ class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
                 f"HF config for {model_name_or_path!r} does not define vision_config"
             )
 
-        if model_type == "qwen3_5_moe":
+        if model_type == "qwen4_moe":
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+                Qwen4MoeVisionModel as vision_cls,
+            )
+        elif model_type == "qwen3_5_moe":
             from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
                 Qwen3_5MoeVisionModel as vision_cls,
             )
@@ -981,6 +985,7 @@ def _load_inkling2_vision_sidecar(
 
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5_moe", Qwen35VisionSidecar.from_hf_pretrained)
+register_vision_sidecar("qwen4_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("glm5_next", Glm5NextVisionSidecar.from_hf_pretrained)
 register_vision_sidecar("inkling2", _load_inkling2_vision_sidecar)
 register_vision_sidecar("inkling2_loop", _load_inkling2_vision_sidecar)
