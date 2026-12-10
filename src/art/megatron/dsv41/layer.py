@@ -53,7 +53,8 @@ from art.megatron.dsv41.mxfp4_experts import (
     apply_swiglu_with_limit,
 )
 from art.megatron.dsv41.spec import Dsv41Config
-from art.megatron.hc_post import HcPostFn as _HcPostFn
+from art.megatron.hc_post import HcPostFn as _HcPostFn  # noqa: F401
+from art.megatron.hc_post import hc_post_fp32
 
 DSV41_MHC_OFFLOAD_LAYERS_ENV = "ART_DSV41_MHC_OFFLOAD_LAYERS"
 DEFAULT_DSV41_MHC_OFFLOAD_LAYERS_COMPACT_HBM = 24  # 8xH200 (<= 160 GiB)
@@ -283,7 +284,7 @@ class Dsv41HyperConnection(nn.Module):
         Matches `dsv41_ref/inference/model.py:967`:
           `y[..., k, d] = post[..., k] * x[..., d] + sum_j comb[..., j, k] * residual[..., j, d]`
         """
-        return cast(Tensor, _HcPostFn.apply(sublayer_out, residual, post, comb))
+        return hc_post_fp32(sublayer_out, residual, post, comb)
 
     @staticmethod
     def expand(hidden_states: Tensor, hc_mult: int) -> Tensor:

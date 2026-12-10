@@ -104,8 +104,15 @@ class HcPostFn(torch.autograd.Function):
         )
 
 
+@torch.compiler.disable
 def hc_post_fp32(
     sublayer_out: Tensor, residual: Tensor, post: Tensor, comb: Tensor
 ) -> Tensor:
-    """Mix `sublayer_out [..., D]` into `residual [..., hc, D]` in FP32 -> `[..., hc, D]`."""
+    """Mix `sublayer_out [..., D]` into `residual [..., hc, D]` in FP32 -> `[..., hc, D]`.
+
+    Decorated with `@torch.compiler.disable` because `HcPostFn.forward` chunks over
+    dynamic `n_tok` (`SymInt`), which crashes TorchDynamo's `autograd_function_apply`
+    tracer (`overwrite_tensor_vt_proxy`) when called from compiled layer forwards
+    such as `Glm53Layer.forward`.
+    """
     return cast(Tensor, HcPostFn.apply(sublayer_out, residual, post, comb))
