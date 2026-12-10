@@ -2323,7 +2323,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                 conv_initial,
                 conv_w,
                 None,
-                activation=PackedConvActivation.SILU,
+                activation=PackedConvActivation.SILU_FP32,
                 output_final_state=conv_output_final_state,
             )
         else:
@@ -2472,7 +2472,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                 conv_initial,
                 conv_w,
                 None,
-                activation=PackedConvActivation.SILU,
+                activation=PackedConvActivation.SILU_FP32,
                 output_final_state=conv_output_final_state,
             )
         else:
@@ -2842,11 +2842,12 @@ class Glm53KdaSelfAttention(MegatronModule):
         conv_w = torch.cat(
             (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight), dim=0
         )
+        # SiLU of the FP32 conv sum, rounded once, like vLLM's KDA conv kernels.
         mixed = (
             F.silu(
                 F.conv1d(
-                    qkv.transpose(1, 2).to(conv_w.dtype),
-                    conv_w,
+                    qkv.transpose(1, 2).float(),
+                    conv_w.float(),
                     padding=self.conv_kernel_size - 1,
                     groups=3 * self.local_qkv_dim,
                 )[:, :, :seq_len]
