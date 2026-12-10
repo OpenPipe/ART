@@ -3194,9 +3194,9 @@ def _group_rank(group: Any | None) -> int:
 
 
 def _l2norm(x: Tensor) -> Tensor:
-    from .l2norm import dynamic_l2norm
+    from .l2norm import dynamic_l2norm_fp32
 
-    return dynamic_l2norm(x)
+    return dynamic_l2norm_fp32(x)
 
 
 class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
@@ -3222,10 +3222,10 @@ class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
         cu_seqlens: Tensor | None,
         cu_seqlens_cpu: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
-        from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_fwd
         from fla.ops.utils import prepare_chunk_indices
 
         from ..segmented_gdn import _ACTIVE as native_gdn_reductions_active
+        from .fp32_fwd import fp32_chunk_gated_delta_rule_fwd
 
         q = q.contiguous()
         k = k.contiguous()
@@ -3237,6 +3237,7 @@ class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
         if cu_seqlens is not None:
             cu_seqlens = cu_seqlens.contiguous()
 
+        v_dtype = v.dtype
         device_ctx = torch.cuda.device(q.device) if q.is_cuda else nullcontext()
         with device_ctx:
             chunk_indices = (
@@ -3244,7 +3245,7 @@ class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
                 if cu_seqlens is not None
                 else None
             )
-            g_c, o, a_mat, final_state, init_out, _ = chunk_gated_delta_rule_fwd(
+            g_c, o, a_inv, final_state = fp32_chunk_gated_delta_rule_fwd(
                 q=q,
                 k=k,
                 v=v,
@@ -3255,22 +3256,23 @@ class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
                 output_final_state=output_final_state,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
-                use_exp2=False,
             )
         ctx.save_for_backward(
-            q,
-            k,
+            q.to(v_dtype),
+            k.to(v_dtype),
             v,
             g_c,
             beta,
-            a_mat,
-            init_out,
+            a_inv.to(v_dtype),
+            initial_state,
             cu_seqlens,
             chunk_indices,
         )
         ctx.scale = scale
+        ctx.q_dtype = q.dtype
+        ctx.k_dtype = k.dtype
         ctx._art_native_gdn_reductions = native_gdn_reductions_active.get()
-        return o.to(q.dtype), final_state
+        return o.to(v_dtype), final_state
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
@@ -3314,8 +3316,8 @@ class _UnifiedChunkGatedDeltaRule(torch.autograd.Function):
         finally:
             native_gdn_reductions_active.reset(token)
         return (
-            dq.to(q),
-            dk.to(k),
+            dq.to(dtype=ctx.q_dtype),
+            dk.to(dtype=ctx.k_dtype),
             dv.to(v),
             dg.to(g_c),
             db.to(beta),

@@ -264,33 +264,39 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
     ) -> tuple[Tensor, Tensor | None]:
         ensure_blackwell_fwd_h_configs()
         ensure_tilelang_varlen_bwd()
-        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
-        from fla.ops.common.chunk_o import chunk_fwd_o
-        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
         from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 
+        from .fp32_fwd import fp32_chunk_fwd_h, fp32_chunk_fwd_intra, fp32_chunk_fwd_o
+
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = g.contiguous()
+        beta = beta.contiguous()
+        initial_state = initial_state.contiguous()
+        if cu_seqlens is not None:
+            cu_seqlens = cu_seqlens.contiguous()
+
+        v_dtype = v.dtype
         chunk_indices = (
             prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
             if cu_seqlens is not None
             else None
         )
         chunk_local_cumsum = cast(Any, chunk_local_cumsum)
-        chunk_fwd_o = cast(Any, chunk_fwd_o)
-        chunk_gated_delta_rule_fwd_intra = cast(Any, chunk_gated_delta_rule_fwd_intra)
         g_cumsum = chunk_local_cumsum(
             g,
             chunk_size=64,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-        w, u, a = chunk_gated_delta_rule_fwd_intra(
+        w, u, a = fp32_chunk_fwd_intra(
             k=k,
             v=v,
             g=g_cumsum,
             beta=beta,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            use_exp2=False,
         )
         if (
             precomputed_local_initial is not None
@@ -299,7 +305,14 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
         ):
             local_initial = precomputed_local_initial.float().contiguous()
         else:
-            summary = _fwd_summary(k=k, w=w, u=u, g=g_cumsum, cu_seqlens=cu_seqlens)
+            summary = _fwd_summary(
+                k=k,
+                w=w,
+                u=u,
+                g=g_cumsum,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
             local_initial = _compute_fwd_local_initial(summary, initial_state, group)
             if (
                 capture_local_initial is not None
@@ -307,40 +320,52 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
                 <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
             ):
                 capture_local_initial.append(local_initial.detach())
-        h, v_new, local_final_state = chunk_gated_delta_rule_fwd_h(
+        h, v_new, local_final_state, _ = fp32_chunk_fwd_h(
             k=k,
             w=w,
             u=u,
             g=g_cumsum,
             initial_state=local_initial,
             output_final_state=output_final_state,
+            save_h=True,
+            save_new_value=True,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            use_exp2=False,
         )
-        out = chunk_fwd_o(
+        assert h is not None and v_new is not None
+        out = fp32_chunk_fwd_o(
             q=q,
             k=k,
-            v=v_new,
+            v_new=v_new,
             h=h,
             g=g_cumsum,
             scale=scale,
+            out_dtype=v_dtype,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            use_exp2=False,
         )
         final_state = (
             _broadcast_chain_final_state(local_final_state, group)
             if output_final_state
             else None
         )
-        ctx.save_for_backward(q, k, v, g_cumsum, beta, a, local_initial)
+        ctx.save_for_backward(
+            q.to(v_dtype),
+            k.to(v_dtype),
+            v,
+            g_cumsum,
+            beta,
+            a.to(v_dtype),
+            local_initial,
+        )
         ctx.cu_seqlens = cu_seqlens
         ctx.chunk_indices = chunk_indices
         ctx.group = group
         ctx.scale = scale
+        ctx.q_dtype = q.dtype
+        ctx.k_dtype = k.dtype
         ctx.output_final_state = output_final_state
-        return out.to(q.dtype), final_state
+        return out.to(v_dtype), final_state
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
@@ -481,8 +506,8 @@ class _NativeCpChunkGatedDeltaRule(torch.autograd.Function):
             chunk_indices=ctx.chunk_indices,
         )
         return (
-            dq.to(q),
-            dk.to(k),
+            dq.to(dtype=ctx.q_dtype),
+            dk.to(dtype=ctx.k_dtype),
             dv.to(v),
             dg.to(g),
             db.to(beta),
@@ -520,11 +545,9 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
     ) -> tuple[Tensor, Tensor | None, Tensor]:
         ensure_blackwell_fwd_h_configs()
         ensure_tilelang_varlen_bwd()
-        from fla.ops.common.chunk_o import chunk_fwd_o
-        from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
         from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 
-        from .fla_hld_kernels import chunk_gated_delta_rule_fwd_h_with_snapshots
+        from .fp32_fwd import fp32_chunk_fwd_h, fp32_chunk_fwd_intra, fp32_chunk_fwd_o
 
         q = q.contiguous()
         k = k.contiguous()
@@ -535,28 +558,26 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
         if cu_seqlens is not None:
             cu_seqlens = cu_seqlens.contiguous()
 
+        v_dtype = v.dtype
         chunk_indices = (
             prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
             if cu_seqlens is not None
             else None
         )
         chunk_local_cumsum = cast(Any, chunk_local_cumsum)
-        chunk_fwd_o = cast(Any, chunk_fwd_o)
-        chunk_gated_delta_rule_fwd_intra = cast(Any, chunk_gated_delta_rule_fwd_intra)
         g_cumsum = chunk_local_cumsum(
             g,
             chunk_size=64,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
-        w, u, a = chunk_gated_delta_rule_fwd_intra(
+        w, u, a = fp32_chunk_fwd_intra(
             k=k,
             v=v,
             g=g_cumsum,
             beta=beta,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            use_exp2=False,
         )
         if (
             precomputed_local_initial is not None
@@ -565,7 +586,14 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
         ):
             local_initial = precomputed_local_initial.float().contiguous()
         else:
-            summary = _fwd_summary(k=k, w=w, u=u, g=g_cumsum, cu_seqlens=cu_seqlens)
+            summary = _fwd_summary(
+                k=k,
+                w=w,
+                u=u,
+                g=g_cumsum,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
             local_initial = _compute_fwd_local_initial(summary, initial_state, group)
             if (
                 capture_local_initial is not None
@@ -573,32 +601,32 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
                 <= _MAX_RECOMPUTE_LOCAL_INITIAL_BYTES
             ):
                 capture_local_initial.append(local_initial.detach())
-        h, v_new, local_final_state, snapshots = (
-            chunk_gated_delta_rule_fwd_h_with_snapshots(
-                k=k,
-                w=w,
-                u=u,
-                g=g_cumsum,
-                initial_state=local_initial,
-                output_final_state=output_final_state,
-                snapshot_slot_by_chunk=snapshot_slot_by_chunk,
-                final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
-                num_snapshots=int(num_snapshots),
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                use_exp2=False,
-            )
+        h, v_new, local_final_state, snapshots = fp32_chunk_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g_cumsum,
+            initial_state=local_initial,
+            output_final_state=output_final_state,
+            save_h=True,
+            save_new_value=True,
+            snapshot_slot_by_chunk=snapshot_slot_by_chunk,
+            final_snapshot_slot_by_seq=final_snapshot_slot_by_seq,
+            num_snapshots=int(num_snapshots),
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
-        out = chunk_fwd_o(
+        assert h is not None and v_new is not None
+        out = fp32_chunk_fwd_o(
             q=q,
             k=k,
-            v=v_new,
+            v_new=v_new,
             h=h,
             g=g_cumsum,
             scale=scale,
+            out_dtype=v_dtype,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
-            use_exp2=False,
         )
         final_state = (
             _broadcast_chain_final_state(local_final_state, group)
@@ -606,12 +634,12 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
             else None
         )
         ctx.save_for_backward(
-            q,
-            k,
+            q.to(v_dtype),
+            k.to(v_dtype),
             v,
             g_cumsum,
             beta,
-            a,
+            a.to(v_dtype),
             local_initial,
             snapshot_slot_by_chunk,
             final_snapshot_slot_by_seq,
@@ -620,8 +648,10 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
         ctx.chunk_indices = chunk_indices
         ctx.group = group
         ctx.scale = scale
+        ctx.q_dtype = q.dtype
+        ctx.k_dtype = k.dtype
         ctx.output_final_state = output_final_state
-        return out.to(q.dtype), final_state, snapshots
+        return out.to(v_dtype), final_state, snapshots
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor | None) -> tuple[Any, ...]:
@@ -811,8 +841,8 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
             chunk_indices=ctx.chunk_indices,
         )
         return (
-            dq.to(q),
-            dk.to(k),
+            dq.to(dtype=ctx.q_dtype),
+            dk.to(dtype=ctx.k_dtype),
             dv.to(v),
             dg.to(g),
             db.to(beta),
@@ -831,12 +861,18 @@ class _NativeCpChunkGatedDeltaRuleWithSnapshots(torch.autograd.Function):
 
 
 def _fwd_summary(
-    *, k: Tensor, w: Tensor, u: Tensor, g: Tensor, cu_seqlens: Tensor | None = None
+    *,
+    k: Tensor,
+    w: Tensor,
+    u: Tensor,
+    g: Tensor,
+    cu_seqlens: Tensor | None = None,
+    chunk_indices: Tensor | None = None,
 ) -> Tensor:
-    from fla.ops.cp.chunk_delta_h import pre_process_fwd_kernel_merged
-    import triton
+    from .fla_cp_kernels import fill_summary_transition
+    from .fp32_fwd import fp32_chunk_fwd_h
 
-    _, token_count, head_count, key_dim = k.shape
+    _, _, head_count, key_dim = k.shape
     value_dim = u.shape[-1]
     sequence_count = 1 if cu_seqlens is None else int(cu_seqlens.numel()) - 1
     summary_shape = (
@@ -845,34 +881,23 @@ def _fwd_summary(
         else (sequence_count, head_count, key_dim, value_dim + key_dim)
     )
     summary = k.new_zeros(*summary_shape, dtype=torch.float32)
-    block_size = 32 if key_dim <= 64 else 64
-    grid = (
-        triton.cdiv(value_dim, block_size),
-        head_count,
-        *(() if cu_seqlens is None else (sequence_count,)),
-    )
-    pre_process_fwd_kernel_merged[grid](
+    _, _, zero_init_final_state, _ = fp32_chunk_fwd_h(
         k=k,
-        v=u,
         w=w,
-        g=g,
-        gk=None,
-        bg=None,
         u=u,
-        hm=summary,
+        g=g,
+        initial_state=None,
+        output_final_state=True,
+        save_h=False,
+        save_new_value=False,
         cu_seqlens=cu_seqlens,
-        T=token_count,
-        H=head_count,
-        HV=head_count,
-        K=key_dim,
-        V=value_dim,
-        BT=64,
-        BK1=max(16, triton.next_power_of_2(key_dim)),
-        USE_EXP2=False,
-        BLOCK_SIZE=block_size,
-        MULTI_SEQS=cu_seqlens is not None,
+        chunk_indices=chunk_indices,
     )
-    from .fla_cp_kernels import fill_summary_transition
+    assert zero_init_final_state is not None
+    if cu_seqlens is None:
+        summary[..., :value_dim].copy_(zero_init_final_state[0])
+    else:
+        summary[..., :value_dim].copy_(zero_init_final_state)
 
     fill_summary_transition(
         summary, k=k, w=w, g=g, cu_seqlens=cu_seqlens, reverse=False
