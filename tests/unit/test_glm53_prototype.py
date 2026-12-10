@@ -204,3 +204,45 @@ def test_mhc_post_backward_matches_fp64_reference(
         assert got.grad.dtype == got.dtype
         tol = 1e-2 if got.dtype == torch.bfloat16 else 1e-5
         torch.testing.assert_close(got.grad.double(), want.grad, rtol=tol, atol=tol)
+
+
+def test_mhc_post_works_under_torch_compile_dynamic_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: `Glm5NextHyperConnection.post` inside `torch.compile(dynamic=True)`
+    must not crash TorchDynamo's `autograd_function_apply` tracer across chunk boundaries."""
+    import art.megatron.hc_post as hc_post_mod
+
+    monkeypatch.setattr(hc_post_mod, "MHC_POST_TOKEN_CHUNK", 16)
+    torch._dynamo.reset()
+
+    @torch.compile(dynamic=True)
+    def compiled_post(
+        sub: torch.Tensor,
+        res: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        return Glm5NextHyperConnection.post(sub, res, post, comb)
+
+    for seq_len in (8, 37):
+        torch.manual_seed(seq_len)
+        sub = torch.randn(1, seq_len, 64, dtype=torch.bfloat16, requires_grad=True)
+        res = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+        post = torch.rand(1, seq_len, 4, requires_grad=True)
+        comb = torch.rand(1, seq_len, 4, 4, requires_grad=True)
+        grad = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16)
+
+        out = compiled_post(sub, res, post, comb)
+        out.backward(grad)
+
+        ref_leaves = [
+            t.detach().clone().requires_grad_(True) for t in (sub, res, post, comb)
+        ]
+        ref_out = Glm5NextHyperConnection.post(*ref_leaves)
+        ref_out.backward(grad)
+
+        torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+        for got, want in zip((sub, res, post, comb), ref_leaves, strict=True):
+            assert got.grad is not None and want.grad is not None
+            torch.testing.assert_close(got.grad, want.grad, rtol=0, atol=0)
