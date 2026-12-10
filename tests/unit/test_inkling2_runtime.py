@@ -142,6 +142,20 @@ def _install_stub_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
             del args, kwargs
             return lambda bridge_cls: bridge_cls
 
+        def mapping_registry(self) -> Any:
+            raise NotImplementedError
+
+        def build_conversion_tasks(
+            self,
+            hf_pretrained: Any,
+            megatron_model: Any,
+            weight_dtype: Any = None,
+        ) -> Any:
+            del megatron_model, weight_dtype
+            self.hf_pretrained = hf_pretrained
+            self.hf_config = getattr(hf_pretrained, "config", hf_pretrained)
+            return self.mapping_registry()
+
     def _stub_get_module_and_param(module: Any, name: str) -> tuple[Any, Any]:
         parts = name.split(".")
         cur = module
@@ -1847,3 +1861,272 @@ def test_sequential_weight_loader_tp_rank1_skips_hf_reads(
     assert torch.equal(
         task_r1.param_weight.data, torch.full((4, 8), 5, dtype=torch.uint8)
     )
+
+
+def test_inkling2_fresh_bridge_instance_resolves_quant_mappings_and_model_config(
+    stub_megatron: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: AutoBridge._model_bridge creates a fresh bridge per access."""
+    del stub_megatron
+    from art.megatron.inkling2.bridge import (
+        ArtInkling2LoopTextOnlyBridge,
+        _Bf16DownExpertMapping,
+        _Inkling2FrozenQuantDownMapping,
+        _Inkling2FrozenQuantGateUpMapping,
+        _InterleavedBf16GateUpMapping,
+        _LazyBf16DequantExperts,
+        _QuantExpertPayload,
+    )
+
+    cfg = SimpleNamespace(
+        model_type="inkling2_loop",
+        hidden_size=32,
+        num_hidden_layers=3,
+        vocab_size=64,
+        unpadded_vocab_size=60,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        d_rel=4,
+        rel_extent=16,
+        sliding_window_size=8,
+        local_layer_ids=[0, 2],
+        sconv_kernel_size=4,
+        n_layers_per_attn_res_block=3,
+        attn_res_normalize_values=True,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_shared_experts=0,
+        moe_intermediate_size=32,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+        route_scale=1.0,
+        use_gate_bias=True,
+        qk_l2_clip_threshold=22.0,
+        rel_l2_clip_threshold=8.0,
+        use_value_norm_no_gamma=True,
+        log_scaling_n_floor=8192.0,
+        log_scaling_alpha=0.1,
+        rms_norm_eps=1e-6,
+        final_logit_softcapping=30.0,
+    )
+    hf_state = {
+        "model.llm.layers.0.mlp.experts.w13_weight": torch.zeros(
+            (4, 64, 16), dtype=torch.uint8
+        ),
+        "model.llm.layers.0.mlp.experts.w13_weight_scale": torch.zeros(
+            (4, 64, 2), dtype=torch.float8_e4m3fn
+        ),
+        "model.llm.layers.0.mlp.experts.w13_weight_amax": torch.ones(
+            (4,), dtype=torch.float32
+        ),
+        "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator": torch.ones(
+            (1,), dtype=torch.float32
+        ),
+        "model.llm.layers.0.mlp.experts.w2_weight": torch.zeros(
+            (4, 32, 16), dtype=torch.uint8
+        ),
+        "model.llm.layers.0.mlp.experts.w2_weight_scale": torch.zeros(
+            (4, 32, 2), dtype=torch.float8_e4m3fn
+        ),
+        "model.llm.layers.0.mlp.experts.w2_weight_amax": torch.ones(
+            (4,), dtype=torch.float32
+        ),
+        "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator": torch.ones(
+            (1,), dtype=torch.float32
+        ),
+        "model.llm.layers.1.mlp.experts.w13_weight": torch.zeros(
+            (4, 64, 32), dtype=torch.float8_e4m3fn
+        ),
+        "model.llm.layers.1.mlp.experts.w13_weight_scale": torch.full(
+            (4, 64, 1), 127, dtype=torch.uint8
+        ),
+        "model.llm.layers.1.mlp.experts.w2_weight": torch.zeros(
+            (4, 32, 32), dtype=torch.float8_e4m3fn
+        ),
+        "model.llm.layers.1.mlp.experts.w2_weight_scale": torch.full(
+            (4, 32, 1), 127, dtype=torch.uint8
+        ),
+        "model.llm.layers.2.mlp.experts.w13_weight": torch.zeros(
+            (4, 64, 32), dtype=torch.bfloat16
+        ),
+        "model.llm.layers.2.mlp.experts.w2_weight": torch.zeros(
+            (4, 32, 32), dtype=torch.bfloat16
+        ),
+    }
+    hf_pretrained = SimpleNamespace(
+        model_name_or_path="thinkingmachines/Inkling-2-Mini",
+        config=cfg,
+        state=hf_state,
+    )
+
+    monkeypatch.setenv("ART_INKLING2_QUANT_EXPERTS", "1")
+    # Fresh instance without provider_bridge() — matches AutoBridge._model_bridge.
+    fresh_bridge = ArtInkling2LoopTextOnlyBridge()
+    fresh_bridge.hf_pretrained = hf_pretrained
+    fresh_bridge.hf_config = cfg
+    reg = fresh_bridge.mapping_registry()
+    by_param = {m.megatron_param: m for m in reg.mappings}
+    assert isinstance(
+        by_param["decoder.layers.0.mlp.experts.linear_fc1.weight*"],
+        _Inkling2FrozenQuantGateUpMapping,
+    )
+    assert isinstance(
+        by_param["decoder.layers.0.mlp.experts.linear_fc2.weight*"],
+        _Inkling2FrozenQuantDownMapping,
+    )
+    assert isinstance(
+        by_param["decoder.layers.1.mlp.experts.linear_fc1.weight*"],
+        _Inkling2FrozenQuantGateUpMapping,
+    )
+    assert isinstance(
+        by_param["decoder.layers.1.mlp.experts.linear_fc2.weight*"],
+        _Inkling2FrozenQuantDownMapping,
+    )
+    assert isinstance(
+        by_param["decoder.layers.2.mlp.experts.linear_fc1.weight*"],
+        _InterleavedBf16GateUpMapping,
+    )
+    assert isinstance(
+        by_param["decoder.layers.2.mlp.experts.linear_fc2.weight*"],
+        _Bf16DownExpertMapping,
+    )
+
+    # Fresh instance entering build_conversion_tasks with a model built as BF16
+    # (quant_experts=False) must sync from megatron_model.config even if env is "1".
+    bf16_spec = _tiny_inkling2_spec(
+        num_hidden_layers=3,
+        local_layer_ids=(0, 2),
+        n_layers_per_attn_res_block=3,
+        expert_quant_by_layer=("nvfp4", "mxfp8", "bf16"),
+    )
+    bf16_model = [
+        SimpleNamespace(
+            config=SimpleNamespace(
+                inkling2_spec=bf16_spec,
+                inkling2_quant_experts=False,
+            )
+        )
+    ]
+    bf16_bridge = ArtInkling2LoopTextOnlyBridge()
+    bf16_reg = bf16_bridge.build_conversion_tasks(hf_pretrained, bf16_model)
+    bf16_by_param = {m.megatron_param: m for m in bf16_reg.mappings}
+    assert isinstance(
+        bf16_by_param["decoder.layers.0.mlp.experts.linear_fc1.weight*"],
+        _InterleavedBf16GateUpMapping,
+    )
+    assert isinstance(
+        bf16_bridge.maybe_modify_loaded_hf_weight(
+            "model.llm.layers.0.mlp.experts.w13_weight", hf_state
+        ),
+        _LazyBf16DequantExperts,
+    )
+
+    # And when the model was built with quant_experts=True, build_conversion_tasks
+    # yields frozen quant mappings and _QuantExpertPayload for quantized layers.
+    quant_model = [
+        SimpleNamespace(
+            config=SimpleNamespace(
+                inkling2_spec=bf16_spec,
+                inkling2_quant_experts=True,
+            )
+        )
+    ]
+    quant_bridge = ArtInkling2LoopTextOnlyBridge()
+    quant_reg = quant_bridge.build_conversion_tasks(hf_pretrained, quant_model)
+    quant_by_param = {m.megatron_param: m for m in quant_reg.mappings}
+    assert isinstance(
+        quant_by_param["decoder.layers.0.mlp.experts.linear_fc1.weight*"],
+        _Inkling2FrozenQuantGateUpMapping,
+    )
+    assert isinstance(
+        quant_bridge.maybe_modify_loaded_hf_weight(
+            "model.llm.layers.0.mlp.experts.w13_weight", hf_state
+        ),
+        _QuantExpertPayload,
+    )
+
+
+def test_load_frozen_quant_expert_etp_gt1_does_not_overwrite_weight0(
+    stub_megatron: None,
+) -> None:
+    """Regression: ETP>1 in-place scatter must target local_expert, not weight0."""
+    del stub_megatron
+    from art.megatron.inkling2.bridge import (
+        _Inkling2FrozenQuantGateUpMapping,
+        _QuantExpertPayload,
+    )
+    from art.megatron.inkling2.quant_experts import FrozenQuantGroupedLinear
+
+    linear = FrozenQuantGroupedLinear(
+        num_gemms=3,
+        in_features=32,
+        out_features=4,  # 8 full rows / ETP=2 -> 4 local rows
+        config=SimpleNamespace(),
+        quant_format="nvfp4",
+        parallel_mode="column",
+    )
+
+    class _Etp2Mapping(_Inkling2FrozenQuantGateUpMapping):
+        def __init__(self, megatron_param: str, hf_param: str) -> None:
+            super().__init__(megatron_param, hf_param)
+            self.tp_size = 2
+            self.tp_rank = 0
+
+        def _normalize_expert_param_name(self, name: str) -> str:
+            return re.sub(r"\d+$", "0", name)
+
+        def scatter_to_tp_ranks(
+            self,
+            splits: list[torch.Tensor] | None,
+            output_shape: torch.Size,
+            dtype: torch.dtype,
+            device: torch.device,
+            output_tensor: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            del output_shape, dtype, device
+            assert splits is not None and output_tensor is not None
+            output_tensor.copy_(splits[0])
+            return output_tensor
+
+        def broadcast_tensor_to_tp_ranks(
+            self, tensor: torch.Tensor, src_rank: int = 0
+        ) -> torch.Tensor:
+            del src_rank
+            return tensor
+
+    hf_w = torch.stack(
+        [
+            torch.full((8, 16), 11, dtype=torch.uint8),
+            torch.full((8, 16), 22, dtype=torch.uint8),
+            torch.full((8, 16), 33, dtype=torch.uint8),
+        ]
+    )
+    hf_s = torch.stack(
+        [
+            torch.full((8, 2), 1.0, dtype=torch.float8_e4m3fn),
+            torch.full((8, 2), 2.0, dtype=torch.float8_e4m3fn),
+            torch.full((8, 2), 3.0, dtype=torch.float8_e4m3fn),
+        ]
+    )
+    payload = _QuantExpertPayload(
+        fmt="nvfp4",
+        weight=hf_w,
+        scale=hf_s,
+        amax=torch.tensor([1.5, 2.5, 3.5], dtype=torch.float32),
+        outer_denom=torch.tensor([6.0], dtype=torch.float32),
+    )
+
+    for expert_idx in range(3):
+        mapping = _Etp2Mapping(
+            f"weight{expert_idx}",
+            "model.llm.layers.0.mlp.experts.w13_weight",
+        )
+        out = mapping.hf_to_megatron(payload, linear)
+        assert out.data_ptr() == linear._weight_q[expert_idx].data_ptr()
+
+    assert torch.all(linear._weight_q[0] == 11)
+    assert torch.all(linear._weight_q[1] == 22)
+    assert torch.all(linear._weight_q[2] == 33)
+    assert torch.allclose(linear._amax, torch.tensor([1.5, 2.5, 3.5]))
