@@ -97,9 +97,23 @@ class Qwen4TransformerLayer(TransformerLayer):
 
         # Populated per microbatch by `install_preprocess_patch` / `build_pipeline_microbatch_activator`
         self._qwen4_input_ids: Tensor | None = None
+        self._qwen4_input_ids_is_global: bool = False
+        self._qwen4_expected_preprocess_ids: Tensor | None = None
 
-    def set_input_ids(self, input_ids: Tensor | None) -> None:
+    def set_input_ids(
+        self,
+        input_ids: Tensor | None,
+        *,
+        is_global: bool = False,
+        expected_preprocess_ids: Tensor | None = None,
+    ) -> None:
         self._qwen4_input_ids = input_ids
+        self._qwen4_input_ids_is_global = (
+            bool(is_global) if input_ids is not None else False
+        )
+        self._qwen4_expected_preprocess_ids = (
+            expected_preprocess_ids if input_ids is not None else None
+        )
 
     def forward(
         self,
@@ -128,6 +142,7 @@ class Qwen4TransformerLayer(TransformerLayer):
                 hidden_states,
                 self._qwen4_input_ids,
                 qwen4_state=qwen4_state,
+                input_ids_is_global=self._qwen4_input_ids_is_global,
             )
 
         attn_input, attn_inj = cast(

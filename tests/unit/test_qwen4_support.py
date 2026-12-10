@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -382,3 +384,477 @@ def test_qwen4_ple_prefix_tree_and_eos_boundaries() -> None:
 
     assert torch.allclose(out_packed[: p_len + a_len], out_a, atol=1e-5)
     assert torch.allclose(out_packed[p_len + a_len :], out_b[p_len:], atol=1e-5)
+
+
+def test_qwen4_param_name_canonicalization_o_proj_and_adapters() -> None:
+    from art.megatron.weights.param_name_canonicalization import (
+        canonical_art_param_name,
+        is_art_adapter_param_name,
+    )
+
+    assert (
+        canonical_art_param_name(
+            "module.decoder.layers.3.self_attention.o_proj.linear_proj.weight"
+        )
+        == "decoder.layers.3.self_attention.o_proj.weight"
+    )
+    assert (
+        canonical_art_param_name(
+            "module.decoder.layers.0.self_attention.out_proj.linear_proj.weight"
+        )
+        == "decoder.layers.0.self_attention.out_proj.weight"
+    )
+    assert (
+        canonical_art_param_name(
+            "module.decoder.layers.0.self_attention.in_proj.in_proj.weight"
+        )
+        == "decoder.layers.0.self_attention.in_proj.weight"
+    )
+    for name in (
+        "decoder.layers.3.self_attention.q_lora.A_T",
+        "decoder.layers.3.self_attention.k_lora.B_T",
+        "decoder.layers.3.self_attention.v_lora.A_T",
+        "decoder.layers.3.self_attention.o_proj.lora.A_T",
+        "decoder.layers.0.self_attention.in_proj.qkv_lora.A_T",
+        "decoder.layers.0.self_attention.in_proj.z_lora.B_T",
+        "output_layer.lm_head_lora.A_T",
+    ):
+        assert is_art_adapter_param_name(name), f"Expected adapter param: {name}"
+
+
+def test_qwen4_peft_codec_distinct_w1_w3_lora_a_roundtrip() -> None:
+    torch.manual_seed(7)
+    r, h, inter, num_experts = 4, 16, 8, 5
+    vllm_prefix = "base_model.model.model.language_model.layers.0.mlp.experts"
+    art_prefix = "base_model.model.model.layers.0.mlp.experts"
+
+    w1_a = torch.randn(num_experts, r, h)
+    w3_a = torch.randn(num_experts, r, h)
+    w1_b = torch.randn(num_experts, inter, r)
+    w3_b = torch.randn(num_experts, inter, r)
+    w2_a = torch.randn(num_experts, r, inter)
+    w2_b = torch.randn(1, h, r)
+
+    vllm_in = {
+        f"{vllm_prefix}.w1.lora_A.weight": w1_a,
+        f"{vllm_prefix}.w1.lora_B.weight": w1_b,
+        f"{vllm_prefix}.w3.lora_A.weight": w3_a,
+        f"{vllm_prefix}.w3.lora_B.weight": w3_b,
+        f"{vllm_prefix}.w2.lora_A.weight": w2_a,
+        f"{vllm_prefix}.w2.lora_B.weight": w2_b,
+    }
+    cfg = {"r": r, "lora_alpha": r, "target_modules": ["experts"]}
+
+    art_tensors = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(vllm_in, adapter_config=cfg)
+    for e in range(num_experts):
+        assert f"{art_prefix}.{e}.gate_up_proj.lora_A.weight" not in art_tensors
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.gate_proj.lora_A.weight"], w1_a[e]
+        )
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.gate_proj.lora_B.weight"], w1_b[e]
+        )
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.up_proj.lora_A.weight"], w3_a[e]
+        )
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.up_proj.lora_B.weight"], w3_b[e]
+        )
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.down_proj.lora_A.weight"], w2_a[e]
+        )
+        assert torch.equal(
+            art_tensors[f"{art_prefix}.{e}.down_proj.lora_B.weight"], w2_b[0]
+        )
+
+    # Lossless round-trip back to vLLM 3D format
+    vllm_out, _ = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
+        art_tensors, adapter_config=cfg
+    )
+    assert set(vllm_out.keys()) == set(vllm_in.keys())
+    for k in vllm_in:
+        assert torch.equal(vllm_out[k], vllm_in[k]), f"Mismatch on {k}"
+
+
+def test_qwen4_host_ple_table_shm_and_multirank_pp_load(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from safetensors import safe_open as real_safe_open
+    from safetensors.torch import save_file
+
+    import art.megatron.qwen4.ple as ple_mod
+    from art.megatron.qwen4.ple import HostPleTable, load_qwen4_ple_tables_from_hf
+
+    # 1. Direct HostPleTable POSIX SharedMemory lifecycle (BF16 zero-copy + unlink + close)
+    leader = HostPleTable.create_shm(12, 8, torch.bfloat16)
+    try:
+        ref = torch.randn(12, 8, dtype=torch.bfloat16)
+        leader.table.copy_(ref)
+        assert leader.shm_name is not None
+        peer = HostPleTable.attach_shm(leader.shm_name, 12, 8, torch.bfloat16)
+        try:
+            leader.unlink_shm()
+            assert torch.equal(peer.table, ref)
+            assert torch.equal(leader.table, ref)
+        finally:
+            peer.close()
+    finally:
+        leader.close()
+
+    # 2. Sharded HF safetensors header scan uses slice dtype (no extra get_tensor call)
+    def _make_ple() -> Qwen4PLELayer:
+        return Qwen4PLELayer(
+            layer_idx=1,
+            hidden_size=16,
+            hc_count=4,
+            ple_embed_dim=16,
+            vocab_size=100,
+            ngram_size=3,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=16,
+            make_ngram_vocab_size_divisible_by=8,
+            eos_token_id=99,
+        )
+
+    ple_single = _make_ple()
+    rows = ple_single.padded_vocab_size
+    dim = ple_single.head_dim_per_ngram
+    expected = torch.randn(rows, dim, dtype=torch.bfloat16)
+    half = rows // 2
+    key_prefix = "model.language_model.layers.1.ple.ple_embedding"
+    shard0 = f"{key_prefix}.ngram_embedding.shard_0.weight"
+    shard1 = f"{key_prefix}.ngram_embedding.shard_1.weight"
+    mult_key = f"{key_prefix}.layer_multipliers"
+    custom_mult = torch.tensor([11, 23, 37], dtype=torch.long)
+
+    save_file(
+        {shard0: expected[:half], mult_key: custom_mult}, tmp_path / "s0.safetensors"
+    )
+    save_file({shard1: expected[half:]}, tmp_path / "s1.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    shard0: "s0.safetensors",
+                    shard1: "s1.safetensors",
+                    mult_key: "s0.safetensors",
+                }
+            }
+        )
+    )
+
+    get_tensor_calls: list[str] = []
+
+    class _CountingSafeOpen:
+        def __init__(self, path, framework="pt", device="cpu") -> None:
+            self._ctx = real_safe_open(path, framework=framework, device=device)
+            self._handle: Any = None
+
+        def __enter__(self):
+            self._handle = self._ctx.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._ctx.__exit__(*args)
+
+        def get_slice(self, key: str):
+            assert self._handle is not None
+            return self._handle.get_slice(key)
+
+        def get_tensor(self, key: str):
+            assert self._handle is not None
+            get_tensor_calls.append(key)
+            return self._handle.get_tensor(key)
+
+        def keys(self):
+            assert self._handle is not None
+            return self._handle.keys()
+
+    monkeypatch.setattr(ple_mod, "safe_open", _CountingSafeOpen)
+    ple_single.load_ngram_table_from_hf(str(tmp_path), use_shm=False)
+    assert ple_single._ngram_table_cpu is not None
+    assert torch.equal(ple_single._ngram_table_cpu, expected)
+    assert torch.equal(ple_single._layer_multipliers_cpu, custom_mult)
+    # Exactly ONE get_tensor per shard (not 2: header inspection used sl[:1].dtype!)
+    assert get_tensor_calls.count(shard0) == 1
+    assert get_tensor_calls.count(shard1) == 1
+
+    # 3. Simulated 3-rank node (ranks 0 & 1 have PLE, rank 2 is PP stage 1 without PLE)
+    import threading
+
+    get_tensor_calls.clear()
+    ple_r0 = _make_ple()
+    ple_r1 = _make_ple()
+    empty_r2 = torch.nn.Linear(4, 4)
+    ranks_chunks = [[ple_r0], [ple_r1], [empty_r2]]
+    world_size = 3
+    tls = threading.local()
+    barrier_sync = threading.Barrier(world_size)
+    gather_lock = threading.Lock()
+    gather_slots: list[object] = [None] * world_size
+    gather_barrier_a = threading.Barrier(world_size)
+    gather_barrier_b = threading.Barrier(world_size)
+
+    class _FakeDist:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_initialized() -> bool:
+            return True
+
+        @staticmethod
+        def get_world_size(group=None) -> int:
+            del group
+            return world_size
+
+        @staticmethod
+        def get_rank(group=None) -> int:
+            del group
+            return tls.rank
+
+        @staticmethod
+        def all_gather_object(out_list, obj, group=None) -> None:
+            del group
+            with gather_lock:
+                gather_slots[tls.rank] = obj
+            gather_barrier_a.wait()
+            for i in range(world_size):
+                out_list[i] = gather_slots[i]
+            gather_barrier_b.wait()
+
+        @staticmethod
+        def barrier(group=None) -> None:
+            del group
+            barrier_sync.wait()
+
+    monkeypatch.setattr(torch, "distributed", _FakeDist)
+    errors: list[BaseException] = []
+
+    def _worker(rank: int) -> None:
+        tls.rank = rank
+        try:
+            load_qwen4_ple_tables_from_hf(
+                ranks_chunks[rank], str(tmp_path), use_shm=True
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, f"Worker errors: {errors}"
+
+    try:
+        # Only rank 0 read the shards ONCE; rank 1 attached zero-copy; rank 2 skipped cleanly!
+        assert get_tensor_calls.count(shard0) == 1
+        assert get_tensor_calls.count(shard1) == 1
+        assert ple_r0._ngram_table_cpu is not None
+        assert ple_r1._ngram_table_cpu is not None
+        assert torch.equal(ple_r0._ngram_table_cpu, expected)
+        assert torch.equal(ple_r1._ngram_table_cpu, expected)
+        assert torch.equal(ple_r1._layer_multipliers_cpu, custom_mult)
+        # Leader unlinked the POSIX shm path immediately after barrier
+        assert ple_r0._host_table is not None and ple_r0._host_table._unlinked is True
+        assert ple_r1._host_table is not None and ple_r1._host_table._owns_shm is False
+    finally:
+        if ple_r0._host_table is not None:
+            ple_r0._host_table.close()
+        if ple_r1._host_table is not None:
+            ple_r1._host_table.close()
+
+
+def test_qwen4_ple_cp_is_global_and_activator_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from art.megatron.model_support.handlers.qwen4 import _qwen4_input_activator
+    from art.megatron.qwen4.qsa_indexer import (
+        Qwen4PrefixTreeState,
+        Qwen4QsaRowPlan,
+    )
+
+    ple = Qwen4PLELayer(
+        layer_idx=1,
+        hidden_size=16,
+        hc_count=4,
+        ple_embed_dim=16,
+        vocab_size=100,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=8,
+        eos_token_id=99,
+    ).eval()
+
+    # Global sequence of 4 tokens split across 2 CP ranks, padded so S_local == global_seq_len == 4!
+    global_ids = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+    rank0_local_padded = torch.tensor(
+        [[10, 30, 99, 99]], dtype=torch.long
+    )  # length 4 == global!
+    rank1_local_padded = torch.tensor([[20, 40, 99, 99]], dtype=torch.long)
+
+    row_plan = Qwen4QsaRowPlan(
+        row_index=0,
+        valid_tokens=2,
+        pool_token_routes=torch.empty((0, 4), dtype=torch.long),
+        tail_token_routes=torch.full((2, 3), -1, dtype=torch.int32),
+        query_groups=(),
+        ple_ngram_ancestors=torch.tensor([[0, -1, -1], [2, 1, 0]], dtype=torch.long),
+        ple_conv_ancestors=torch.zeros((2, 4), dtype=torch.long),
+        ple_local_to_global=torch.tensor([0, 2], dtype=torch.long),
+        ple_global_seq_len=4,
+    )
+    fake_cp_state = SimpleNamespace(
+        cp_group="fake_cp_group",
+        rank_plan=SimpleNamespace(
+            token_layout_index=SimpleNamespace(token_counts_by_rank=(2, 2))
+        ),
+    )
+    cp_tree_state = Qwen4PrefixTreeState(
+        compress_ratio=4,
+        rows=(row_plan,),
+        combined_k_rows=4,
+        context_parallel_state=cast(Any, fake_cp_state),
+    )
+
+    gather_calls = 0
+
+    def _fake_all_gather(out_list, tensor, group=None):
+        nonlocal gather_calls
+        del group
+        gather_calls += 1
+        if tensor.ndim == 1 and int(tensor.numel()) == 1:
+            # valid_n gather
+            out_list[0].copy_(tensor)
+            out_list[1].fill_(2)
+        elif gather_calls == 2:
+            # pad_ids gather
+            out_list[0].copy_(tensor)
+            out_list[1].copy_(rank1_local_padded[0, :2])
+        else:
+            # pad_g gather
+            out_list[0].copy_(tensor)
+            out_list[1].copy_(torch.tensor([1, 3], dtype=torch.long))
+
+    monkeypatch.setattr(torch.distributed, "all_gather", _fake_all_gather)
+
+    # 1. Explicit `input_ids_is_global=True`: ZERO collectives!
+    ids_from_global = ple._compute_ngram_ids_prefix_tree(
+        global_ids,
+        cp_tree_state,
+        local_seq_len=2,
+        device=torch.device("cpu"),
+        input_ids_is_global=True,
+    )
+    assert gather_calls == 0
+
+    # 2. Explicit `input_ids_is_global=False` with padded S_local == global_seq_len:
+    #    MUST STILL all_gather and match `ids_from_global` bit-for-bit!
+    ids_from_padded_local = ple._compute_ngram_ids_prefix_tree(
+        rank0_local_padded,
+        cp_tree_state,
+        local_seq_len=2,
+        device=torch.device("cpu"),
+        input_ids_is_global=False,
+    )
+    assert gather_calls == 3
+    assert torch.equal(ids_from_padded_local, ids_from_global)
+
+    # 3. Activator + preprocess_hook preservation & preserve_pipeline_microbatch_activation
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ple = ple
+            self._qwen4_input_ids: torch.Tensor | None = None
+            self._qwen4_input_ids_is_global: bool = False
+            self._qwen4_expected_preprocess_ids: torch.Tensor | None = None
+
+        def set_input_ids(
+            self,
+            input_ids: torch.Tensor | None,
+            *,
+            is_global: bool = False,
+            expected_preprocess_ids: torch.Tensor | None = None,
+        ) -> None:
+            self._qwen4_input_ids = input_ids
+            self._qwen4_input_ids_is_global = bool(is_global)
+            self._qwen4_expected_preprocess_ids = expected_preprocess_ids
+
+    import art.megatron.model_support.handlers.qwen4 as qwen4_handler_mod
+
+    monkeypatch.setattr(
+        qwen4_handler_mod,
+        "_qwen4_ple_layers",
+        lambda root: tuple(
+            mod for mod in root.modules() if isinstance(mod, _FakeLayer)
+        ),
+    )
+    fake_chunk = _FakeLayer()
+    fake_chunk.config = SimpleNamespace(context_parallel_size=2)
+
+    micro_activator = QWEN4_MOE_HANDLER.build_pipeline_microbatch_activator(
+        [fake_chunk]
+    )
+    preprocess_activate = _qwen4_input_activator(fake_chunk)
+
+    # Dual-field prepared (global input_ids + local model_tokens)
+    prepared_dual = SimpleNamespace(
+        input_ids=global_ids,
+        model_tokens=rank0_local_padded,
+        attention_state=SimpleNamespace(model_state={"qwen4": cp_tree_state}),
+    )
+    micro_activator(prepared_dual, 0)
+    assert fake_chunk._qwen4_input_ids is global_ids
+    assert fake_chunk._qwen4_input_ids_is_global is True
+
+    # preprocess_hook with the SAME local tensor must NOT clobber global_ids
+    preprocess_activate(rank0_local_padded, is_global=False, from_preprocess=True)
+    assert fake_chunk._qwen4_input_ids is global_ids
+    assert fake_chunk._qwen4_input_ids_is_global is True
+
+    # Direct forward with a DIFFERENT local tensor MUST refresh (no stale state)
+    other_local = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
+    with QWEN4_MOE_HANDLER.preserve_pipeline_microbatch_activation([fake_chunk]):
+        preprocess_activate(other_local, is_global=False, from_preprocess=True)
+        assert fake_chunk._qwen4_input_ids is other_local
+        assert fake_chunk._qwen4_input_ids_is_global is False
+    assert fake_chunk._qwen4_input_ids is global_ids
+    assert fake_chunk._qwen4_input_ids_is_global is True
+
+    # SFT CP prepared (only local `input_ids`, no `model_tokens`) must set `is_global=False`!
+    prepared_sft_cp = SimpleNamespace(
+        input_ids=rank0_local_padded,
+        attention_state=SimpleNamespace(model_state={"qwen4": cp_tree_state}),
+    )
+    micro_activator(prepared_sft_cp, 0)
+    assert fake_chunk._qwen4_input_ids is rank0_local_padded
+    assert fake_chunk._qwen4_input_ids_is_global is False
+
+
+def test_qwen4_prefix_tree_state_custom_ngram_and_conv_sizes() -> None:
+    group_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1]], dtype=torch.int32)
+    parent_ids = torch.tensor([[-1, -1, -1, -1, 0, 0, 0]], dtype=torch.int32)
+    state = build_qwen4_prefix_tree_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        device=torch.device("cpu"),
+        ngram_size=4,
+        conv_kernel_size=5,
+        conv_dilation=2,
+    )
+    row = state.rows[0]
+    assert row.ple_ngram_ancestors is not None
+    assert tuple(row.ple_ngram_ancestors.shape) == (7, 4)
+    assert row.ple_conv_ancestors is not None
+    assert tuple(row.ple_conv_ancestors.shape) == (7, 5)
+    # Token 6 (branch child of prefix [0..3], logical pos 6):
+    # ngram lags 0..3 -> [6, 5, 4, 3]; conv taps (kernel=5, dilation=2) -> [-1, 0, 2, 4, 6]
+    assert row.ple_ngram_ancestors[6].tolist() == [6, 5, 4, 3]
+    assert row.ple_conv_ancestors[6].tolist() == [-1, 0, 2, 4, 6]

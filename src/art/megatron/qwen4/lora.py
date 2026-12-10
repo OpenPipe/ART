@@ -61,10 +61,10 @@ class Qwen4GatedDeltaNetInProjLoRA(torch.nn.Module):
         self.in_proj = in_proj
         tp_size = ps.get_tensor_model_parallel_world_size()
         self.num_value_heads_per_partition = gated_delta_net.num_value_heads // tp_size
-        self.qkv_out_features = (
-            gated_delta_net.qk_dim * 2 + gated_delta_net.v_dim
-        ) // tp_size
-        self.z_out_features = gated_delta_net.v_dim // tp_size
+        self.qk_dim_per_partition = gated_delta_net.qk_dim // tp_size
+        self.v_dim_per_partition = gated_delta_net.v_dim // tp_size
+        self.qkv_out_features = self.qk_dim_per_partition * 2 + self.v_dim_per_partition
+        self.z_out_features = self.v_dim_per_partition
 
         self.split_qkv = (
             lora_layout or LoraLayout()
@@ -137,23 +137,17 @@ class Qwen4GatedDeltaNetInProjLoRA(torch.nn.Module):
             q_out = (
                 self.q_lora(lora_in)
                 if self.q_lora is not None
-                else lora_in.new_zeros(
-                    (*lora_in.shape[:-1], self.qkv_out_features // 4)
-                )
+                else lora_in.new_zeros((*lora_in.shape[:-1], self.qk_dim_per_partition))
             )
             k_out = (
                 self.k_lora(lora_in)
                 if self.k_lora is not None
-                else lora_in.new_zeros(
-                    (*lora_in.shape[:-1], self.qkv_out_features // 4)
-                )
+                else lora_in.new_zeros((*lora_in.shape[:-1], self.qk_dim_per_partition))
             )
             v_out = (
                 self.v_lora(lora_in)
                 if self.v_lora is not None
-                else lora_in.new_zeros(
-                    (*lora_in.shape[:-1], self.qkv_out_features // 2)
-                )
+                else lora_in.new_zeros((*lora_in.shape[:-1], self.v_dim_per_partition))
             )
             qkv = torch.cat((q_out, k_out, v_out), dim=-1)
         elif self.qkv_lora is not None:
@@ -255,30 +249,26 @@ def apply_qwen4_lm_head_lora(
     lora_layout: LoraLayout | None = None,
 ) -> None:
     """Attach `base_model.model.lm_head` LoRA on `output_layer` when explicitly targeted."""
+    from art.megatron.lora import build_lm_head_lora
+    from art.megatron.training.model_chunks import unwrap_language_model
+
     for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        gpt = getattr(root, "language_model", root)
-        output_layer = getattr(gpt, "output_layer", None)
+        lang_model = unwrap_language_model(chunk)
+        output_layer = getattr(lang_model, "output_layer", None)
         if output_layer is None:
             continue
         if hasattr(output_layer, "_stark_unembed") or hasattr(
             output_layer, "lm_head_lora"
         ):
             continue
-        weight = getattr(output_layer, "weight", None)
-        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
-            continue
-        lm_head_lora = _parallel_lora(
-            adapter_model_prefix="base_model.model.lm_head",
-            linear=output_layer,
-            out_features=int(weight.shape[0]),
+        lm_head_lora = build_lm_head_lora(
+            output_layer,
             rank=rank,
             alpha=alpha,
-            layout="column",
             lora_layout=lora_layout,
         )
+        if lm_head_lora is None:
+            continue
         output_layer.lm_head_lora = lm_head_lora
         tp_group = getattr(output_layer, "tp_group", None)
         tp_size = get_pg_size(tp_group) if tp_group is not None else 1
@@ -310,6 +300,185 @@ def apply_qwen4_lm_head_lora(
             return result + delta.to(dtype=result.dtype)
 
         output_layer.register_forward_hook(_hook)
+
+
+def add_qwen4_attention_adapter_weights(
+    adapter_weights_by_base: dict[str, list[Any]],
+    *,
+    layer_prefix: str,
+    attention: Any,
+) -> None:
+    """Export Qwen4 GDN (`in_proj`/`out_proj`) and QSA (`q/k/v/o_proj`) LoRA weights."""
+    import math
+
+    from art.megatron.weights.adapter_export import (
+        _adapter_tensors,
+        _adapter_weight,
+        _fused_adapter_weight,
+        _set_adapter_weights,
+        _set_lora_weights,
+        _simple_adapter_weight,
+        _zero_adapter_weight,
+        add_self_attention_adapter_weights,
+    )
+
+    add_self_attention_adapter_weights(
+        adapter_weights_by_base,
+        layer_prefix=layer_prefix,
+        self_attention=attention,
+    )
+    prefix = f"{layer_prefix}.self_attention"
+
+    in_proj = getattr(attention, "in_proj", None)
+    if isinstance(in_proj, Qwen4GatedDeltaNetInProjLoRA):
+        base_prefix = f"{prefix}.in_proj"
+        first_lora = next(
+            (
+                mod
+                for mod in (
+                    in_proj.qkv_lora,
+                    in_proj.q_lora,
+                    in_proj.k_lora,
+                    in_proj.v_lora,
+                    in_proj.z_lora,
+                )
+                if mod is not None
+            ),
+            None,
+        )
+        if first_lora is not None:
+            input_dim = int(first_lora.A_T.shape[-2])
+            if in_proj.split_qkv:
+                part_specs = (
+                    (in_proj.q_lora, in_proj.qk_dim_per_partition),
+                    (in_proj.k_lora, in_proj.qk_dim_per_partition),
+                    (in_proj.v_lora, in_proj.v_dim_per_partition),
+                )
+                present_parts = [
+                    (mod, width) for mod, width in part_specs if mod is not None
+                ]
+                if not present_parts:
+                    qkv_weight = _zero_adapter_weight(
+                        base_prefix=base_prefix,
+                        adapter_key="adapter_qkv",
+                        input_dim=input_dim,
+                        output_dim=in_proj.qkv_out_features,
+                        like=first_lora.B_T,
+                    )
+                elif len(present_parts) == 3:
+                    qkv_weight = _fused_adapter_weight(
+                        base_prefix,
+                        (present_parts[0][0], None),
+                        (present_parts[1][0], None),
+                        (present_parts[2][0], None),
+                        adapter_key="adapter_qkv",
+                    )
+                else:
+                    scale = float(present_parts[0][0].scale)
+                    assert all(
+                        math.isclose(float(mod.scale), scale)
+                        for mod, _ in present_parts
+                    )
+                    pairs = [_adapter_tensors(mod) for mod, _ in present_parts]
+                    total_dim = sum(int(a.shape[0]) for a, _ in pairs)
+                    linear_in = torch.cat([a for a, _ in pairs], dim=0)
+                    linear_out = pairs[0][1].new_zeros(
+                        (in_proj.qkv_out_features, total_dim)
+                    )
+                    row_off = 0
+                    col_off = 0
+                    pair_idx = 0
+                    for mod, width in part_specs:
+                        if mod is not None:
+                            _, b = pairs[pair_idx]
+                            r = int(b.shape[1])
+                            linear_out[
+                                row_off : row_off + width, col_off : col_off + r
+                            ] = b
+                            col_off += r
+                            pair_idx += 1
+                        row_off += width
+                    qkv_weight = _adapter_weight(
+                        base_prefix=base_prefix,
+                        adapter_key="adapter_qkv",
+                        alpha=round(scale * total_dim),
+                        dim=total_dim,
+                        linear_in=linear_in,
+                        linear_out=linear_out,
+                    )
+            elif in_proj.qkv_lora is not None:
+                qkv_weight = _simple_adapter_weight(
+                    base_prefix, in_proj.qkv_lora, adapter_key="adapter_qkv"
+                )
+            else:
+                qkv_weight = _zero_adapter_weight(
+                    base_prefix=base_prefix,
+                    adapter_key="adapter_qkv",
+                    input_dim=input_dim,
+                    output_dim=in_proj.qkv_out_features,
+                    like=first_lora.B_T,
+                )
+
+            z_weight = (
+                _simple_adapter_weight(
+                    base_prefix, in_proj.z_lora, adapter_key="adapter_z"
+                )
+                if in_proj.z_lora is not None
+                else _zero_adapter_weight(
+                    base_prefix=base_prefix,
+                    adapter_key="adapter_z",
+                    input_dim=input_dim,
+                    output_dim=in_proj.z_out_features,
+                    like=first_lora.B_T,
+                )
+            )
+            ba_dim = int(in_proj.num_value_heads_per_partition)
+            _set_adapter_weights(
+                adapter_weights_by_base,
+                base_prefix,
+                qkv_weight,
+                z_weight,
+                *(
+                    _zero_adapter_weight(
+                        base_prefix=base_prefix,
+                        adapter_key=adapter_key,
+                        input_dim=input_dim,
+                        output_dim=ba_dim,
+                        like=first_lora.B_T,
+                    )
+                    for adapter_key in ("adapter_b", "adapter_a")
+                ),
+            )
+
+    if isinstance(attention, Qwen4QSAAttention):
+        for attr, base_name in (
+            ("q_lora", "q_proj"),
+            ("k_lora", "k_proj"),
+            ("v_lora", "v_proj"),
+        ):
+            lora = getattr(attention, attr, None)
+            if lora is not None:
+                base_prefix = f"{prefix}.{base_name}"
+                adapter_weights_by_base[f"{base_prefix}.weight"] = [
+                    _simple_adapter_weight(base_prefix, lora)
+                ]
+        o_proj = getattr(attention, "o_proj", None)
+        if isinstance(o_proj, SelfAttentionLinearProjLoRA):
+            _set_lora_weights(
+                adapter_weights_by_base,
+                f"{prefix}.o_proj",
+                (o_proj.lora, None),
+            )
+
+
+def add_qwen4_lm_head_adapter_weights(
+    adapter_weights_by_base: dict[str, list[Any]],
+    *,
+    model_chunks: Sequence[Any],
+) -> None:
+    from art.megatron.weights.adapter_export import add_lm_head_adapter_weights
+
+    add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
 
 
 def apply_qwen4_lora_adapters(
@@ -390,6 +559,8 @@ def apply_qwen4_lora_adapters(
 
 __all__ = [
     "Qwen4GatedDeltaNetInProjLoRA",
+    "add_qwen4_attention_adapter_weights",
+    "add_qwen4_lm_head_adapter_weights",
     "apply_qwen4_gdn_lora",
     "apply_qwen4_lm_head_lora",
     "apply_qwen4_lora_adapters",

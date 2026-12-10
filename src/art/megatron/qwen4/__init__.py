@@ -8,7 +8,11 @@ from art.megatron.qwen4.hc import (
     apply_hc_inject,
     expand_hc_streams,
 )
-from art.megatron.qwen4.ple import Qwen4PLELayer
+from art.megatron.qwen4.ple import (
+    HostPleTable,
+    Qwen4PLELayer,
+    load_qwen4_ple_tables_from_hf,
+)
 from art.megatron.qwen4.qsa_indexer import (
     Qwen4PrefixTreeState,
     Qwen4QSAIndexer,
@@ -17,6 +21,7 @@ from art.megatron.qwen4.qsa_indexer import (
 )
 
 __all__ = [
+    "HostPleTable",
     "Qwen4FinalMixer",
     "Qwen4GatedResidual",
     "Qwen4PLELayer",
@@ -28,4 +33,5 @@ __all__ = [
     "build_qwen4_context_parallel_state",
     "build_qwen4_prefix_tree_state",
     "expand_hc_streams",
+    "load_qwen4_ple_tables_from_hf",
 ]

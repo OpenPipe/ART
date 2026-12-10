@@ -418,9 +418,9 @@ class Qwen4QSAAttention(MegatronModule):
         rotary_pos_emb: Tensor | None = None,
         attention_bias: Any = None,
         packed_seq_params: Any = None,
-        **_: Any,
+        **_kwargs: Any,
     ) -> tuple[Tensor, Tensor | None]:
-        del attention_mask, packed_seq_params
+        del attention_mask, packed_seq_params, _kwargs
 
         # Project Q+gate, K, V in [S, B, *]
         q_and_gate = self._apply_col_proj(self.q_proj, self.q_lora, hidden_states)

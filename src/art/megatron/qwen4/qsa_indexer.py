@@ -250,6 +250,9 @@ def build_qwen4_prefix_tree_state(
     parent_ids: Tensor,
     device: torch.device,
     compress_ratio: int = 4,
+    ngram_size: int = 3,
+    conv_kernel_size: int = 4,
+    conv_dilation: int | None = None,
 ) -> Qwen4PrefixTreeState:
     """Precompute exact QSA block/tail and PLE ancestor tables for CP=1 packed batches."""
     if group_ids.ndim != 2 or parent_ids.shape != group_ids.shape:
@@ -257,6 +260,9 @@ def build_qwen4_prefix_tree_state(
             f"Qwen4 prefix-tree expects matching 2D group_ids/parent_ids, got {tuple(group_ids.shape)}."
         )
     kp = int(compress_ratio)
+    ng = int(ngram_size)
+    ck = int(conv_kernel_size)
+    cd = ng if conv_dilation is None else int(conv_dilation)
     group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
     parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
     rows: list[Qwen4QsaRowPlan] = []
@@ -273,7 +279,14 @@ def build_qwen4_prefix_tree_state(
             tails_by_token,
             ngram_anc,
             conv_anc,
-        ) = _build_logical_pools_and_ancestors_for_row(g_row, p_row, compress_ratio=kp)
+        ) = _build_logical_pools_and_ancestors_for_row(
+            g_row,
+            p_row,
+            compress_ratio=kp,
+            ngram_size=ng,
+            conv_kernel_size=ck,
+            conv_dilation=cd,
+        )
         pool_routes = (
             torch.tensor(pool_tokens, dtype=torch.int64, device=device)
             if pool_tokens
@@ -348,9 +361,15 @@ def build_qwen4_context_parallel_state(
     context_parallel_state: ArtContextParallelState,
     device: torch.device,
     compress_ratio: int = 4,
+    ngram_size: int = 3,
+    conv_kernel_size: int = 4,
+    conv_dilation: int | None = None,
 ) -> Qwen4PrefixTreeState:
     """Precompute CP-exact QSA block/tail and PLE ancestor tables for ART CP KV stages."""
     kp = int(compress_ratio)
+    ng = int(ngram_size)
+    ck = int(conv_kernel_size)
+    cd = ng if conv_dilation is None else int(conv_dilation)
     rank_plan = context_parallel_state.rank_plan
     orig_seq_len = int(rank_plan.original_seq_len)
     route_by_global_id = torch.full((orig_seq_len,), -1, dtype=torch.int32)
@@ -395,7 +414,12 @@ def build_qwen4_context_parallel_state(
         ngram_anc_global,
         conv_anc_global,
     ) = _build_logical_pools_and_ancestors_for_row(
-        group_ids_cpu[0], parent_ids_cpu[0], compress_ratio=kp
+        group_ids_cpu[0],
+        parent_ids_cpu[0],
+        compress_ratio=kp,
+        ngram_size=ng,
+        conv_kernel_size=ck,
+        conv_dilation=cd,
     )
 
     route_list = route_by_global_id.tolist()
@@ -410,8 +434,8 @@ def build_qwen4_context_parallel_state(
     local_q_total = int(sum(rank_plan.local_valid_lengths))
     tail_slots = max(0, kp - 1)
     local_tails = [[-1] * tail_slots for _ in range(local_q_total)]
-    local_ngram_anc = [[-1] * 3 for _ in range(local_q_total)]
-    local_conv_anc = [[-1] * 4 for _ in range(local_q_total)]
+    local_ngram_anc = [[-1] * ng for _ in range(local_q_total)]
+    local_conv_anc = [[-1] * ck for _ in range(local_q_total)]
     local_to_global = [-1] * local_q_total
     for global_q, local_row in owner_q_by_global_id.items():
         if 0 <= local_row < local_q_total:
@@ -470,12 +494,12 @@ def build_qwen4_context_parallel_state(
     ngram_anc_t = (
         torch.tensor(local_ngram_anc, dtype=torch.int64, device="cpu")
         if local_ngram_anc
-        else torch.empty((0, 3), dtype=torch.int64, device="cpu")
+        else torch.empty((0, ng), dtype=torch.int64, device="cpu")
     )
     conv_anc_t = (
         torch.tensor(local_conv_anc, dtype=torch.int64, device=device)
         if local_conv_anc
-        else torch.empty((0, 4), dtype=torch.int64, device=device)
+        else torch.empty((0, ck), dtype=torch.int64, device=device)
     )
     row_plan = Qwen4QsaRowPlan(
         row_index=0,

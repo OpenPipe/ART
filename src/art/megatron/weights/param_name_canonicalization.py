@@ -59,7 +59,7 @@ def canonical_art_param_name(name: str) -> str:
                 canonical.append(current)
                 i += 2
                 continue
-            if current in {"out_proj", "wo_ud"} and nxt == "linear_proj":
+            if current in {"out_proj", "wo_ud", "o_proj"} and nxt == "linear_proj":
                 canonical.append(current)
                 i += 2
                 continue

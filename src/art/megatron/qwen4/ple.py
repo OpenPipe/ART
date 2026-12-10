@@ -4,9 +4,9 @@ Matches HuggingFace `transformers==5.26.0` `Qwen4MoeTextPLELayer` and
 `Qwen4MoeTextNGramEmbedding` bit-for-bit:
   - Runs ONLY on layer 1 (`ple_layer_ids = [2]` 1-indexed).
   - Frozen 38.15 GiB n-gram table (`[160_003_584, 128]` BF16 across 128 HF shards)
-    lives strictly in host CPU RAM (`self._ngram_table_cpu`, NOT an `nn.Parameter`
-    or `nn.Buffer`, so `.to("cuda")`, `Float16Module`, DDP, and optimizer never
-    touch it -> 0.00 GiB GPU VRAM overhead!).
+    lives strictly in host CPU RAM (node-shared POSIX `SharedMemory` across local
+    GPU ranks — 1× `38.15 GiB` per node, 0.00 GiB GPU VRAM, NOT an `nn.Parameter`
+    or `nn.Buffer`, with crash-safe unlink after attach + `atexit` cleanup).
   - Exact n-gram hashing (`ngram_size=3`, `heads_per_ngram=8` -> `16` heads × `128`
     = `2048`) honoring EOS (`248044`), packed document boundaries, prefix-tree
     ancestors, and CP global token histories.
@@ -18,11 +18,16 @@ Matches HuggingFace `transformers==5.26.0` `Qwen4MoeTextPLELayer` and
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
+from multiprocessing import shared_memory
+import os
 from pathlib import Path
 from typing import Any
+import uuid
 
+import numpy as np
 from safetensors import safe_open
 import torch
 from torch import Tensor, nn
@@ -36,6 +41,7 @@ _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
 _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
 _SPLITMIX_M2 = 0x94D049BB133111EB
 _PRIME_1 = 10007
+_OWNED_SHM_NAMES: set[str] = set()
 
 
 def _splitmix64(value: int) -> int:
@@ -98,6 +104,166 @@ def _resolve_hf_file(model_name_or_path: str, filename: str) -> Path | None:
         return None
 
 
+def _dtype_to_name(dtype: torch.dtype) -> str:
+    return str(dtype).removeprefix("torch.")
+
+
+def _dtype_from_name(name: str) -> torch.dtype:
+    resolved = getattr(torch, name, None)
+    if not isinstance(resolved, torch.dtype):
+        raise ValueError(f"Unsupported PLE torch dtype name: {name!r}")
+    return resolved
+
+
+class HostPleTable:
+    """Host-resident frozen Qwen4 PLE n-gram table (0 GiB GPU VRAM).
+
+    Supports two backends:
+      - In-memory CPU tensor (`from_tensor`) for unit tests and single-process runs.
+      - Node-shared POSIX `SharedMemory` (`create_shm` / `attach_shm`), storing ONE
+        single `38.15 GiB` copy per node shared read-only across all local GPU ranks
+        with crash-safe unlink after attach and `atexit` cleanup.
+    """
+
+    def __init__(
+        self,
+        table: Tensor,
+        *,
+        shm: shared_memory.SharedMemory | None = None,
+        owns_shm: bool = False,
+    ) -> None:
+        if table.device.type != "cpu" or table.ndim != 2:
+            raise ValueError(
+                f"HostPleTable must be a 2D CPU tensor, got {table.device}/{tuple(table.shape)}"
+            )
+        self.table = table
+        self.num_rows = int(table.shape[0])
+        self.head_dim = int(table.shape[1])
+        self.dtype = table.dtype
+        self._shm = shm
+        self._owns_shm = owns_shm
+        self._closed = False
+        self._unlinked = False
+        if shm is not None:
+            atexit.register(self.close)
+
+    @property
+    def shm_name(self) -> str | None:
+        return None if self._shm is None else self._shm.name
+
+    @classmethod
+    def from_tensor(cls, table: Tensor) -> HostPleTable:
+        return cls(table.detach().to(device="cpu").contiguous())
+
+    @staticmethod
+    def _tensor_view_from_shm(
+        shm: shared_memory.SharedMemory,
+        num_rows: int,
+        head_dim: int,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        raw_np = np.ndarray(
+            (num_rows, head_dim * elem_size),
+            dtype=np.uint8,
+            buffer=shm.buf,
+        )
+        return torch.from_numpy(raw_np).view(dtype).view(num_rows, head_dim)
+
+    @classmethod
+    def create_shm(
+        cls,
+        num_rows: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        *,
+        name_prefix: str | None = None,
+    ) -> HostPleTable:
+        """Allocate a new node-shared POSIX shm table (called by node leader)."""
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        nbytes = max(1, int(num_rows) * int(head_dim) * elem_size)
+        name = name_prefix or f"art_qwen4_ple_{uuid.uuid4().hex[:12]}"
+        shm = shared_memory.SharedMemory(name=name, create=True, size=nbytes)
+        tracked_name = getattr(shm, "_name", None)
+        if tracked_name is not None:
+            _OWNED_SHM_NAMES.add(tracked_name)
+        try:
+            tensor = cls._tensor_view_from_shm(shm, num_rows, head_dim, dtype)
+        except Exception:
+            if tracked_name is not None:
+                _OWNED_SHM_NAMES.discard(tracked_name)
+            shm.close()
+            shm.unlink()
+            raise
+        return cls(tensor, shm=shm, owns_shm=True)
+
+    @classmethod
+    def attach_shm(
+        cls,
+        shm_name: str,
+        num_rows: int,
+        head_dim: int,
+        dtype: torch.dtype,
+    ) -> HostPleTable:
+        """Attach read-only to an existing node-shared POSIX shm table (local peers)."""
+        shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        try:
+            tensor = cls._tensor_view_from_shm(shm, num_rows, head_dim, dtype)
+        except Exception:
+            shm.close()
+            raise
+        # Attaching ranks do not own the POSIX shm segment; unregister from Python's
+        # resource_tracker so it does not warn after the leader unlinks the segment
+        # (skip when the same process created the segment, e.g. in threaded unit tests).
+        try:
+            from multiprocessing import resource_tracker
+
+            tracked_name = getattr(shm, "_name", None)
+            if tracked_name is not None and tracked_name not in _OWNED_SHM_NAMES:
+                resource_tracker.unregister(tracked_name, "shared_memory")
+        except Exception:
+            pass
+        return cls(tensor, shm=shm, owns_shm=False)
+
+    def unlink_shm(self) -> None:
+        """Unlink shm name immediately after all local ranks have attached.
+
+        On POSIX (Linux/macOS), unlinking after open keeps all existing mappings valid
+        while guaranteeing the OS kernel reclaims the full 38.15 GiB even on SIGKILL.
+        """
+        if not self._owns_shm or self._unlinked:
+            return
+        self._unlinked = True
+        if self._shm is not None:
+            tracked_name = getattr(self._shm, "_name", None)
+            if tracked_name is not None:
+                _OWNED_SHM_NAMES.discard(tracked_name)
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        atexit.unregister(self.close)
+        # Release tensor view (and underlying numpy buffer export) before closing shm.
+        self.table = torch.empty((0, 0), dtype=self.dtype)
+        self.unlink_shm()
+        if self._shm is not None:
+            try:
+                self._shm.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> HostPleTable:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
 class Qwen4PLELayer(nn.Module):
     """Per-Layer Embedding with CPU-hosted frozen n-gram table and GPU projections."""
 
@@ -142,7 +308,9 @@ class Qwen4PLELayer(nn.Module):
         self._init_hash_metadata()
 
         # Frozen CPU n-gram table `[padded_vocab_size, head_dim_per_ngram]` BF16.
-        # Stored as a plain Python attribute (NOT parameter/buffer) so it stays in CPU RAM!
+        # Stored as a plain Python attribute (NOT parameter/buffer) so it stays in CPU RAM
+        # (backed by node-shared POSIX SharedMemory across local GPU ranks)!
+        self._host_table: HostPleTable | None = None
         self._ngram_table_cpu: Tensor | None = None
         self._ngram_table_source: str | None = None
 
@@ -190,31 +358,40 @@ class Qwen4PLELayer(nn.Module):
         self._head_vocab_sizes_cpu = torch.tensor(head_vocab_sizes, dtype=torch.long)
         self._head_offsets_cpu = torch.tensor(head_offsets, dtype=torch.long)
 
+    def _set_host_table(self, host_table: HostPleTable, *, source: str) -> None:
+        prev = self._host_table
+        self._host_table = host_table
+        self._ngram_table_cpu = host_table.table
+        self._ngram_table_source = source
+        if prev is not None and prev is not host_table:
+            prev.close()
+
     def set_ngram_table_cpu(self, table: Tensor, *, source: str = "manual") -> None:
         """Attach an explicit CPU n-gram embedding table (e.g., for unit tests)."""
         if table.ndim != 2 or int(table.shape[1]) != self.head_dim_per_ngram:
             raise ValueError(
                 f"Expected n-gram table [V, {self.head_dim_per_ngram}], got {tuple(table.shape)}."
             )
-        self._ngram_table_cpu = table.detach().to(device="cpu").contiguous()
-        self._ngram_table_source = source
+        self._set_host_table(HostPleTable.from_tensor(table), source=source)
 
-    def load_ngram_table_from_hf(
+    def _load_hf_ple_table(
         self,
         model_name_or_path: str,
         *,
-        hf_prefix: str = "model.language_model",
-    ) -> None:
-        """Load 128-sharded (or unsharded) PLE n-gram table directly into one CPU BF16 tensor."""
-        if (
-            self._ngram_table_cpu is not None
-            and self._ngram_table_source == model_name_or_path
-        ):
-            return
-
+        hf_prefix: str,
+        create_shm: bool,
+    ) -> HostPleTable:
+        """Inspect headers (zero copy) and stream-load PLE table into CPU RAM or POSIX shm."""
         ple_prefix = f"{hf_prefix}.layers.{self.layer_idx}.ple.ple_embedding"
         shard_prefix = f"{ple_prefix}.ngram_embedding.shard_"
         unsharded_key = f"{ple_prefix}.ngram_embedding.weight"
+
+        def _allocate(num_rows: int, dim: int, dtype: torch.dtype) -> HostPleTable:
+            if create_shm:
+                return HostPleTable.create_shm(num_rows, dim, dtype)
+            return HostPleTable.from_tensor(
+                torch.empty((num_rows, dim), dtype=dtype, device="cpu")
+            )
 
         index_path = _resolve_hf_file(
             model_name_or_path, "model.safetensors.index.json"
@@ -234,14 +411,13 @@ class Qwen4PLELayer(nn.Module):
                         k.removeprefix(shard_prefix).removesuffix(".weight")
                     )
                 )
-                # Group shard keys by safetensors file to open each file once
                 files_to_keys: dict[str, list[tuple[int, str]]] = {}
                 for order_idx, key in enumerate(shard_keys):
                     files_to_keys.setdefault(weight_map[key], []).append(
                         (order_idx, key)
                     )
 
-                # Determine shard row counts from safetensors headers first (zero copy)
+                # Determine shard row counts & dtype from safetensors slices (no full shard copy)
                 shard_shapes: list[tuple[int, int]] = [(0, 0)] * len(shard_keys)
                 shard_dtype: torch.dtype | None = None
                 for fname, entries in files_to_keys.items():
@@ -256,72 +432,114 @@ class Qwen4PLELayer(nn.Module):
                             shape = tuple(int(d) for d in sl.get_shape())
                             shard_shapes[order_idx] = (shape[0], shape[1])
                             if shard_dtype is None:
-                                shard_dtype = handle.get_tensor(key)[:1].dtype
+                                shard_dtype = sl[:1].dtype
 
                 total_rows = sum(r for r, _ in shard_shapes)
                 dim = shard_shapes[0][1]
                 assert shard_dtype is not None
-                table = torch.empty((total_rows, dim), dtype=shard_dtype, device="cpu")
+                host_table = _allocate(total_rows, dim, shard_dtype)
+                try:
+                    offsets = [0] * len(shard_keys)
+                    cur = 0
+                    for idx, (rows, _) in enumerate(shard_shapes):
+                        offsets[idx] = cur
+                        cur += rows
 
-                offsets = [0] * len(shard_keys)
-                cur = 0
-                for idx, (rows, _) in enumerate(shard_shapes):
-                    offsets[idx] = cur
-                    cur += rows
+                    for fname, entries in files_to_keys.items():
+                        fpath = _resolve_hf_file(model_name_or_path, fname)
+                        assert fpath is not None
+                        with safe_open(fpath, framework="pt", device="cpu") as handle:
+                            for order_idx, key in entries:
+                                rows = shard_shapes[order_idx][0]
+                                off = offsets[order_idx]
+                                host_table.table[off : off + rows].copy_(
+                                    handle.get_tensor(key)
+                                )
 
-                for fname, entries in files_to_keys.items():
-                    fpath = _resolve_hf_file(model_name_or_path, fname)
-                    assert fpath is not None
-                    with safe_open(fpath, framework="pt", device="cpu") as handle:
-                        for order_idx, key in entries:
-                            rows = shard_shapes[order_idx][0]
-                            off = offsets[order_idx]
-                            table[off : off + rows].copy_(handle.get_tensor(key))
-
-                # Also verify/load hash metadata buffers if present
-                for buf_name, attr in (
-                    ("layer_multipliers", "_layer_multipliers_cpu"),
-                    ("ngram_heads_vocab_sizes", "_head_vocab_sizes_cpu"),
-                    ("ngram_heads_offsets", "_head_offsets_cpu"),
-                ):
-                    full_key = f"{ple_prefix}.{buf_name}"
-                    if full_key in weight_map:
-                        fpath = _resolve_hf_file(
-                            model_name_or_path, weight_map[full_key]
-                        )
-                        if fpath is not None:
-                            with safe_open(
-                                fpath, framework="pt", device="cpu"
-                            ) as handle:
-                                setattr(self, attr, handle.get_tensor(full_key).long())
-
-                self._ngram_table_cpu = table
-                self._ngram_table_source = model_name_or_path
-                return
+                    for buf_name, attr in (
+                        ("layer_multipliers", "_layer_multipliers_cpu"),
+                        ("ngram_heads_vocab_sizes", "_head_vocab_sizes_cpu"),
+                        ("ngram_heads_offsets", "_head_offsets_cpu"),
+                    ):
+                        full_key = f"{ple_prefix}.{buf_name}"
+                        if full_key in weight_map:
+                            fpath = _resolve_hf_file(
+                                model_name_or_path, weight_map[full_key]
+                            )
+                            if fpath is not None:
+                                with safe_open(
+                                    fpath, framework="pt", device="cpu"
+                                ) as handle:
+                                    setattr(
+                                        self, attr, handle.get_tensor(full_key).long()
+                                    )
+                except Exception:
+                    host_table.close()
+                    raise
+                return host_table
 
             if unsharded_key in weight_map:
                 fpath = _resolve_hf_file(model_name_or_path, weight_map[unsharded_key])
                 if fpath is not None:
                     with safe_open(fpath, framework="pt", device="cpu") as handle:
-                        self._ngram_table_cpu = handle.get_tensor(
-                            unsharded_key
-                        ).contiguous()
-                        self._ngram_table_source = model_name_or_path
-                    return
+                        sl = handle.get_slice(unsharded_key)
+                        rows, dim = (int(d) for d in sl.get_shape())
+                        dtype = sl[:1].dtype
+                        host_table = _allocate(rows, dim, dtype)
+                        try:
+                            host_table.table.copy_(handle.get_tensor(unsharded_key))
+                        except Exception:
+                            host_table.close()
+                            raise
+                    return host_table
 
         single_path = _resolve_hf_file(model_name_or_path, "model.safetensors")
         if single_path is not None:
             with safe_open(single_path, framework="pt", device="cpu") as handle:
                 if unsharded_key in handle.keys():
-                    self._ngram_table_cpu = handle.get_tensor(
-                        unsharded_key
-                    ).contiguous()
-                    self._ngram_table_source = model_name_or_path
-                    return
+                    sl = handle.get_slice(unsharded_key)
+                    rows, dim = (int(d) for d in sl.get_shape())
+                    dtype = sl[:1].dtype
+                    host_table = _allocate(rows, dim, dtype)
+                    try:
+                        host_table.table.copy_(handle.get_tensor(unsharded_key))
+                    except Exception:
+                        host_table.close()
+                        raise
+                    return host_table
 
         raise FileNotFoundError(
             f"Could not find PLE n-gram table ({shard_prefix}* or {unsharded_key}) "
             f"in {model_name_or_path!r}."
+        )
+
+    def load_ngram_table_from_hf(
+        self,
+        model_name_or_path: str,
+        *,
+        hf_prefix: str = "model.language_model",
+        use_shm: bool = True,
+        process_group: Any = None,
+    ) -> None:
+        """Load 128-sharded (or unsharded) PLE table once per node into POSIX shm.
+
+        On multi-rank nodes (`torch.distributed` initialized with >1 rank on the same
+        host), only the lowest rank on each node opens the HF safetensors shards and
+        populates a single node-shared POSIX `SharedMemory` segment (`1× 38.15 GiB`
+        per node). Local peer ranks attach zero-copy, synchronize at a barrier, and the
+        node leader unlinks the shm path immediately so the kernel reclaims all 38.15 GiB
+        even on SIGKILL.
+
+        For pipeline-parallel (`PP > 1`) models where only a subset of ranks instantiate
+        `Qwen4PLELayer`, call `load_qwen4_ple_tables_from_hf(model_chunks, ...)` from
+        every rank instead so non-PLE stages participate cleanly without deadlocking.
+        """
+        load_qwen4_ple_tables_from_hf(
+            [self],
+            model_name_or_path,
+            hf_prefix=hf_prefix,
+            use_shm=use_shm,
+            process_group=process_group,
         )
 
     def _ensure_table_ready(self, dtype: torch.dtype) -> Tensor:
@@ -384,6 +602,8 @@ class Qwen4PLELayer(nn.Module):
         state: Qwen4PrefixTreeState,
         local_seq_len: int,
         device: torch.device,
+        *,
+        input_ids_is_global: bool = False,
     ) -> Tensor:
         """Exact prefix-tree & EOS-respecting n-gram hashing for packed/CP batches."""
         bsz = int(global_input_ids_cpu.shape[0])
@@ -402,17 +622,20 @@ class Qwen4PLELayer(nn.Module):
             row_plan = state.rows[0]
             assert row_plan.ple_local_to_global is not None
             global_seq_len = row_plan.ple_global_seq_len
-            cp_group = cp_state.cp_group
-            valid_n = int(row_plan.ple_local_to_global.shape[0])
-            meta_t = torch.tensor(
-                [valid_n, int(global_input_ids_cpu.shape[1])],
-                dtype=torch.int64,
-                device=device,
-            )
-            all_meta = [torch.empty_like(meta_t) for _ in range(cp_size)]
-            torch.distributed.all_gather(all_meta, meta_t, group=cp_group)
-            if any(int(m[1].item()) != global_seq_len for m in all_meta):
-                max_n = int(max(int(m[0].item()) for m in all_meta))
+            if input_ids_is_global:
+                if int(global_input_ids_cpu.shape[1]) < global_seq_len:
+                    raise ValueError(
+                        "Qwen4PLELayer received input_ids_is_global=True with "
+                        f"seq_len={int(global_input_ids_cpu.shape[1])} < "
+                        f"ple_global_seq_len={global_seq_len}."
+                    )
+            else:
+                cp_group = cp_state.cp_group
+                valid_n = int(row_plan.ple_local_to_global.shape[0])
+                valid_t = torch.tensor([valid_n], dtype=torch.int64, device=device)
+                all_valid = [torch.empty_like(valid_t) for _ in range(cp_size)]
+                torch.distributed.all_gather(all_valid, valid_t, group=cp_group)
+                max_n = int(max(int(m[0].item()) for m in all_valid))
                 local_ids_gpu = global_input_ids_cpu[0, :valid_n].to(
                     device=device, dtype=torch.int64
                 )
@@ -591,6 +814,7 @@ class Qwen4PLELayer(nn.Module):
         input_ids: Tensor | None,  # [B, S_global] (or [B, S])
         *,
         qwen4_state: Qwen4PrefixTreeState | None = None,
+        input_ids_is_global: bool = False,
     ) -> Tensor:
         """Compute `[S, B, hc_count, H]` PLE delta to add to `hidden_streams`."""
         if input_ids is None:
@@ -610,7 +834,11 @@ class Qwen4PLELayer(nn.Module):
                 ids_cpu = ids_cpu.unsqueeze(0)
             if qwen4_state is not None:
                 ngram_ids = self._compute_ngram_ids_prefix_tree(
-                    ids_cpu, qwen4_state, local_seq_len=seq_len, device=device
+                    ids_cpu,
+                    qwen4_state,
+                    local_seq_len=seq_len,
+                    device=device,
+                    input_ids_is_global=input_ids_is_global,
                 )
             else:
                 ngram_ids = self._compute_ngram_ids_contiguous(ids_cpu)
@@ -645,4 +873,175 @@ class Qwen4PLELayer(nn.Module):
         )
 
 
-__all__ = ["Qwen4PLELayer"]
+def load_qwen4_ple_tables_from_hf(
+    model_chunks: Any,
+    model_name_or_path: str,
+    *,
+    hf_prefix: str = "model.language_model",
+    use_shm: bool = True,
+    process_group: Any = None,
+) -> None:
+    """Load all local `Qwen4PLELayer` CPU tables once per node (PP-safe).
+
+    Every rank in `process_group` (default WORLD) participates in the lightweight
+    metadata gather even on pipeline stages without a PLE layer so `PP > 1` never
+    deadlocks while sharing one POSIX `SharedMemory` segment per node per PLE layer.
+    """
+    chunks = (
+        list(model_chunks)
+        if isinstance(model_chunks, (list, tuple))
+        else [model_chunks]
+    )
+    local_ples: dict[int, Qwen4PLELayer] = {}
+    for chunk in chunks:
+        if isinstance(chunk, Qwen4PLELayer):
+            local_ples[chunk.layer_idx] = chunk
+        elif isinstance(chunk, nn.Module):
+            for mod in chunk.modules():
+                if isinstance(mod, Qwen4PLELayer):
+                    local_ples[mod.layer_idx] = mod
+
+    needed_local: dict[int, Qwen4PLELayer] = {
+        lid: ple
+        for lid, ple in local_ples.items()
+        if ple._ngram_table_cpu is None or ple._ngram_table_source != model_name_or_path
+    }
+
+    dist = torch.distributed
+    is_dist = (
+        use_shm
+        and dist.is_available()
+        and dist.is_initialized()
+        and dist.get_world_size(group=process_group) > 1
+    )
+    if not is_dist:
+        for ple in needed_local.values():
+            host_table = ple._load_hf_ple_table(
+                model_name_or_path,
+                hf_prefix=hf_prefix,
+                create_shm=False,
+            )
+            ple._set_host_table(host_table, source=model_name_or_path)
+        return
+
+    node_id = os.uname().nodename
+    group_rank = dist.get_rank(group=process_group)
+    group_size = dist.get_world_size(group=process_group)
+    gathered_nodes: list[Any] = [None] * group_size
+    dist.all_gather_object(
+        gathered_nodes,
+        (node_id, group_rank, sorted(needed_local.keys())),
+        group=process_group,
+    )
+    all_layer_ids = sorted({lid for _, _, lids in gathered_nodes for lid in lids})
+
+    for layer_idx in all_layer_ids:
+        need_ranks = sorted(
+            r for n, r, lids in gathered_nodes if n == node_id and layer_idx in lids
+        )
+        ple = needed_local.get(layer_idx)
+        use_node_shm = len(need_ranks) > 1
+        is_node_leader = bool(need_ranks) and group_rank == need_ranks[0]
+        is_node_peer = use_node_shm and group_rank in need_ranks[1:]
+
+        host_table: HostPleTable | None = None
+        payload: dict[str, Any] = {
+            "node_id": node_id,
+            "is_leader": is_node_leader,
+            "error": None,
+        }
+        if is_node_leader:
+            assert ple is not None
+            try:
+                host_table = ple._load_hf_ple_table(
+                    model_name_or_path,
+                    hf_prefix=hf_prefix,
+                    create_shm=use_node_shm,
+                )
+                if use_node_shm:
+                    payload.update(
+                        {
+                            "shm_name": host_table.shm_name,
+                            "num_rows": host_table.num_rows,
+                            "head_dim": host_table.head_dim,
+                            "dtype_name": _dtype_to_name(host_table.dtype),
+                            "layer_multipliers": ple._layer_multipliers_cpu.tolist(),
+                            "head_vocab_sizes": ple._head_vocab_sizes_cpu.tolist(),
+                            "head_offsets": ple._head_offsets_cpu.tolist(),
+                        }
+                    )
+            except Exception as exc:
+                if host_table is not None:
+                    host_table.close()
+                    host_table = None
+                payload["error"] = f"{type(exc).__name__}: {exc}"
+
+        gathered_payloads: list[Any] = [None] * group_size
+        dist.all_gather_object(gathered_payloads, payload, group=process_group)
+
+        any_error = next(
+            (
+                item["error"]
+                for item in gathered_payloads
+                if isinstance(item, dict) and item.get("error") is not None
+            ),
+            None,
+        )
+        if any_error is not None:
+            if host_table is not None:
+                host_table.close()
+            dist.barrier(group=process_group)
+            raise RuntimeError(
+                f"Failed to load node-shared Qwen4 PLE table (layer {layer_idx}) "
+                f"on {node_id!r}: {any_error}"
+            )
+
+        attach_err: Exception | None = None
+        if is_node_peer:
+            assert ple is not None
+            leader_payload = next(
+                (
+                    item
+                    for item in gathered_payloads
+                    if isinstance(item, dict)
+                    and item.get("node_id") == node_id
+                    and item.get("is_leader")
+                ),
+                None,
+            )
+            if leader_payload is None:
+                attach_err = RuntimeError(
+                    f"Missing node leader payload for Qwen4 PLE layer {layer_idx} "
+                    f"on {node_id!r}"
+                )
+            else:
+                try:
+                    host_table = HostPleTable.attach_shm(
+                        str(leader_payload["shm_name"]),
+                        int(leader_payload["num_rows"]),
+                        int(leader_payload["head_dim"]),
+                        _dtype_from_name(str(leader_payload["dtype_name"])),
+                    )
+                    ple._layer_multipliers_cpu = torch.tensor(
+                        leader_payload["layer_multipliers"], dtype=torch.long
+                    )
+                    ple._head_vocab_sizes_cpu = torch.tensor(
+                        leader_payload["head_vocab_sizes"], dtype=torch.long
+                    )
+                    ple._head_offsets_cpu = torch.tensor(
+                        leader_payload["head_offsets"], dtype=torch.long
+                    )
+                except Exception as exc:
+                    attach_err = exc
+
+        dist.barrier(group=process_group)
+        if is_node_leader and host_table is not None:
+            host_table.unlink_shm()
+        if attach_err is not None:
+            raise attach_err
+        if (is_node_leader or is_node_peer) and ple is not None:
+            assert host_table is not None
+            ple._set_host_table(host_table, source=model_name_or_path)
+
+
+__all__ = ["HostPleTable", "Qwen4PLELayer", "load_qwen4_ple_tables_from_hf"]

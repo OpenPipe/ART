@@ -212,32 +212,73 @@ def _qwen4_from_vllm_lora_tensors(
         art_prefix = _from_vllm_key(prefix)
         w1_a = entries[("w1", "lora_A")]
         w1_b = entries[("w1", "lora_B")]
+        w3_a = entries.get(("w3", "lora_A"))
         w3_b = entries[("w3", "lora_B")]
         w2_a = entries[("w2", "lora_A")]
         w2_b = entries[("w2", "lora_B")]
         num_experts = max(
             int(w1_a.shape[0]),
             int(w1_b.shape[0]),
+            int(w3_a.shape[0]) if w3_a is not None else 0,
             int(w3_b.shape[0]),
             int(w2_a.shape[0]),
             int(w2_b.shape[0]),
         )
-        gate_up_b_3d = torch.cat((w1_b, w3_b), dim=1).contiguous()
-        for expert in range(num_experts):
-            a_idx = 0 if w1_a.shape[0] == 1 else expert
-            b2_idx = 0 if w2_b.shape[0] == 1 else expert
-            transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_A.weight"] = (
-                w1_a[a_idx].clone().contiguous()
+        same_gate_up_a = w3_a is None or bool(
+            w1_a.dtype == w3_a.dtype
+            and w1_a.shape[1:] == w3_a.shape[1:]
+            and torch.equal(
+                w1_a.expand(num_experts, -1, -1) if w1_a.shape[0] == 1 else w1_a,
+                w3_a.expand(num_experts, -1, -1) if w3_a.shape[0] == 1 else w3_a,
             )
-            transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_B.weight"] = (
-                gate_up_b_3d[expert].clone().contiguous()
-            )
-            transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
-                w2_a[expert].clone().contiguous()
-            )
-            transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                w2_b[b2_idx].clone().contiguous()
-            )
+        )
+        if same_gate_up_a:
+            w1_b_exp = w1_b.expand(num_experts, -1, -1) if w1_b.shape[0] == 1 else w1_b
+            w3_b_exp = w3_b.expand(num_experts, -1, -1) if w3_b.shape[0] == 1 else w3_b
+            gate_up_b_3d = torch.cat((w1_b_exp, w3_b_exp), dim=1).contiguous()
+            for expert in range(num_experts):
+                a_idx = 0 if w1_a.shape[0] == 1 else expert
+                a2_idx = 0 if w2_a.shape[0] == 1 else expert
+                b2_idx = 0 if w2_b.shape[0] == 1 else expert
+                transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_A.weight"] = (
+                    w1_a[a_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_B.weight"] = (
+                    gate_up_b_3d[expert].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
+                    w2_a[a2_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
+                    w2_b[b2_idx].clone().contiguous()
+                )
+        else:
+            assert w3_a is not None
+            for expert in range(num_experts):
+                a1_idx = 0 if w1_a.shape[0] == 1 else expert
+                b1_idx = 0 if w1_b.shape[0] == 1 else expert
+                a3_idx = 0 if w3_a.shape[0] == 1 else expert
+                b3_idx = 0 if w3_b.shape[0] == 1 else expert
+                a2_idx = 0 if w2_a.shape[0] == 1 else expert
+                b2_idx = 0 if w2_b.shape[0] == 1 else expert
+                transformed[f"{art_prefix}.{expert}.gate_proj.lora_A.weight"] = (
+                    w1_a[a1_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.gate_proj.lora_B.weight"] = (
+                    w1_b[b1_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.up_proj.lora_A.weight"] = (
+                    w3_a[a3_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.up_proj.lora_B.weight"] = (
+                    w3_b[b3_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
+                    w2_a[a2_idx].clone().contiguous()
+                )
+                transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
+                    w2_b[b2_idx].clone().contiguous()
+                )
 
     for key, tensor in tensors.items():
         if key in used_keys:
@@ -251,18 +292,74 @@ def _qwen4_from_vllm_lora_tensors(
     return transformed
 
 
-def _qwen4_input_activator(root: Any) -> Callable[[torch.Tensor | None], None]:
+def _qwen4_ple_layers(root: Any) -> tuple[Any, ...]:
     from art.megatron.qwen4.layer import Qwen4TransformerLayer
 
-    ple_layers = tuple(
+    return tuple(
         module
         for module in root.modules()
         if isinstance(module, Qwen4TransformerLayer) and module.ple is not None
     )
 
-    def activate(input_ids: torch.Tensor | None) -> None:
+
+def _chunk_cp_size(chunk: Any) -> int:
+    module: Any = chunk
+    while hasattr(module, "module"):
+        module = module.module
+    cfg = getattr(module, "config", None)
+    if cfg is None:
+        cfg = getattr(getattr(module, "language_model", None), "config", None)
+    return int(getattr(cfg, "context_parallel_size", 1) or 1)
+
+
+def _prepared_is_cp(prepared: Any, *, chunk_cp_size: int) -> bool:
+    if chunk_cp_size > 1:
+        return True
+    attn_state = getattr(prepared, "attention_state", None)
+    if attn_state is None:
+        return False
+    model_state = getattr(attn_state, "model_state", None)
+    if isinstance(model_state, dict):
+        qwen4_state = model_state.get("qwen4")
+        if getattr(qwen4_state, "context_parallel_state", None) is not None:
+            return True
+    rank_plan = getattr(attn_state, "rank_plan", None)
+    if rank_plan is not None:
+        counts = getattr(
+            getattr(rank_plan, "token_layout_index", None),
+            "token_counts_by_rank",
+            None,
+        )
+        if counts is not None and len(counts) > 1:
+            return True
+    return False
+
+
+def _qwen4_input_activator(root: Any) -> Callable[..., None]:
+    ple_layers = _qwen4_ple_layers(root)
+
+    def activate(
+        input_ids: torch.Tensor | None,
+        *,
+        is_global: bool = False,
+        expected_preprocess_ids: torch.Tensor | None = None,
+        from_preprocess: bool = False,
+    ) -> None:
         for layer in ple_layers:
-            layer.set_input_ids(input_ids)
+            if (
+                from_preprocess
+                and input_ids is not None
+                and getattr(layer, "_qwen4_input_ids_is_global", False)
+                and getattr(layer, "_qwen4_expected_preprocess_ids", None) is input_ids
+            ):
+                # Preserve global `input_ids` already armed by the pipeline activator
+                # for this exact microbatch so Layer-1 PLE skips CP `all_gather`.
+                continue
+            layer.set_input_ids(
+                input_ids,
+                is_global=is_global,
+                expected_preprocess_ids=expected_preprocess_ids,
+            )
 
     return activate
 
@@ -364,11 +461,19 @@ class Qwen4MoeHandler(DefaultMoeHandler):
                 _gpt=gpt,
                 **kwargs: Any,
             ):
+                cp_size = int(
+                    getattr(getattr(_gpt, "config", None), "context_parallel_size", 1)
+                    or 1
+                )
                 input_ids = kwargs.get("input_ids")
                 if input_ids is None and len(args) > 0:
                     input_ids = args[0]
                 if isinstance(input_ids, torch.Tensor):
-                    _activate(input_ids)
+                    _activate(
+                        input_ids,
+                        is_global=(cp_size <= 1),
+                        from_preprocess=True,
+                    )
 
                 position_ids = kwargs.get("position_ids")
                 if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 2:
@@ -382,10 +487,6 @@ class Qwen4MoeHandler(DefaultMoeHandler):
 
                 rotary_pos_emb = getattr(_gpt, "rotary_pos_emb", None)
                 rotary_cp_group = getattr(rotary_pos_emb, "cp_group", None)
-                cp_size = int(
-                    getattr(getattr(_gpt, "config", None), "context_parallel_size", 1)
-                    or 1
-                )
                 dispatched_local_cp_positions = (
                     isinstance(position_ids, torch.Tensor)
                     and position_ids.ndim in (2, 3)
@@ -430,14 +531,45 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         model_chunks: Sequence[Any],
     ) -> Callable[[Any, int], None]:
         activators = tuple(_qwen4_input_activator(chunk) for chunk in model_chunks)
+        chunk_cp_sizes = tuple(_chunk_cp_size(chunk) for chunk in model_chunks)
 
         def activate(prepared: Any, chunk_index: int) -> None:
-            # Prefer full global `input_ids` so Layer-1 PLE n-gram hashing has exact
-            # history across CP boundaries (falls back to `model_tokens` if unavailable).
-            input_ids = getattr(prepared, "input_ids", None)
-            if input_ids is None:
-                input_ids = getattr(prepared, "model_tokens", None)
-            activators[chunk_index](input_ids)
+            # Prefer explicit global tokens (`global_input_ids`, or dual-field
+            # `input_ids` + `model_tokens`) so Layer-1 PLE skips CP `all_gather`;
+            # otherwise pass the dispatched local tokens with explicit `is_global`.
+            global_ids = getattr(prepared, "global_input_ids", None)
+            model_tokens = getattr(prepared, "model_tokens", None)
+            prepared_input_ids = getattr(prepared, "input_ids", None)
+            is_cp = _prepared_is_cp(prepared, chunk_cp_size=chunk_cp_sizes[chunk_index])
+
+            if global_ids is not None:
+                expected_local = (
+                    model_tokens if model_tokens is not None else prepared_input_ids
+                )
+                activators[chunk_index](
+                    global_ids,
+                    is_global=True,
+                    expected_preprocess_ids=expected_local,
+                )
+                return
+
+            if prepared_input_ids is not None and model_tokens is not None:
+                is_global = (prepared_input_ids is not model_tokens) or (not is_cp)
+                activators[chunk_index](
+                    prepared_input_ids,
+                    is_global=is_global,
+                    expected_preprocess_ids=model_tokens,
+                )
+                return
+
+            local_tokens = (
+                model_tokens if model_tokens is not None else prepared_input_ids
+            )
+            activators[chunk_index](
+                local_tokens,
+                is_global=not is_cp,
+                expected_preprocess_ids=local_tokens,
+            )
 
         return activate
 
@@ -446,17 +578,23 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         self,
         model_chunks: Sequence[Any],
     ) -> Iterator[None]:
+        attr_names = (
+            "_qwen4_input_ids",
+            "_qwen4_input_ids_is_global",
+            "_qwen4_expected_preprocess_ids",
+        )
         states = [
-            (module, getattr(module, "_qwen4_input_ids"))
+            (module, name, getattr(module, name))
             for chunk in model_chunks
             for module in chunk.modules()
-            if hasattr(module, "_qwen4_input_ids")
+            for name in attr_names
+            if hasattr(module, name)
         ]
         try:
             yield
         finally:
-            for module, value in states:
-                setattr(module, "_qwen4_input_ids", value)
+            for module, name, value in states:
+                setattr(module, name, value)
 
     def build_prefix_tree_model_state(
         self,
@@ -527,6 +665,53 @@ class Qwen4MoeHandler(DefaultMoeHandler):
             alpha=alpha,
             lora_layout=lora_layout,
         )
+
+    def build_adapter_weights_by_base(
+        self,
+        model_chunks: Sequence[Any],
+    ) -> dict[str, list[Any]]:
+        from art.megatron.model_support.handlers.qwen3_5 import (
+            _ensure_bridge_qwen35_adapter_name_map,
+        )
+        from art.megatron.qwen4.layer import Qwen4TransformerLayer
+        from art.megatron.qwen4.lora import (
+            add_qwen4_attention_adapter_weights,
+            add_qwen4_lm_head_adapter_weights,
+        )
+        from art.megatron.weights.adapter_export import (
+            add_grouped_moe_adapter_weights,
+            add_shared_experts_adapter_weights,
+            layer_base_prefix,
+        )
+
+        _ensure_bridge_qwen35_adapter_name_map()
+        result: dict[str, list[Any]] = {}
+        for chunk in model_chunks:
+            for module_name, layer in chunk.named_modules():
+                if not isinstance(layer, Qwen4TransformerLayer):
+                    continue
+                prefix = layer_base_prefix(layer, module_name=module_name)
+                add_qwen4_attention_adapter_weights(
+                    result,
+                    layer_prefix=prefix,
+                    attention=layer.self_attention,
+                )
+                experts = getattr(layer.mlp, "experts", None)
+                if experts is not None:
+                    add_grouped_moe_adapter_weights(
+                        result,
+                        layer_prefix=prefix,
+                        experts=experts,
+                    )
+                shared_experts = getattr(layer.mlp, "shared_experts", None)
+                if shared_experts is not None:
+                    add_shared_experts_adapter_weights(
+                        result,
+                        layer_prefix=prefix,
+                        shared_experts=shared_experts,
+                    )
+        add_qwen4_lm_head_adapter_weights(result, model_chunks=model_chunks)
+        return result
 
     def to_vllm_lora_tensors(
         self,

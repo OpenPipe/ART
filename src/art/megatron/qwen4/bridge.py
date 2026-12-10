@@ -423,16 +423,9 @@ class ArtQwen4MoeTextOnlyBridge(MegatronModelBridge):
         if raw_path is None:
             raw_path = getattr(self, "_qwen4_model_name_or_path", None)
         if raw_path is not None:
-            model_path = str(raw_path)
-            chunks = (
-                megatron_model
-                if isinstance(megatron_model, (list, tuple))
-                else [megatron_model]
-            )
-            for chunk in chunks:
-                for mod in chunk.modules():
-                    if hasattr(mod, "load_ngram_table_from_hf"):
-                        mod.load_ngram_table_from_hf(model_path)
+            from art.megatron.qwen4.ple import load_qwen4_ple_tables_from_hf
+
+            load_qwen4_ple_tables_from_hf(megatron_model, str(raw_path))
         return loaded
 
 
