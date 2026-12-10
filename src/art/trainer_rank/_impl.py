@@ -5035,10 +5035,14 @@ class TrainerRank:
             validate_kwargs = (
                 {"reference_prefix": ref_prefix} if ref_prefix is not None else {}
             )
+            num_route_layers = int(
+                getattr(self.runtime.provider, "art_num_route_layers", None)
+                or self.runtime.provider.num_layers
+            )
             routes = validate_routes(
                 routes,
                 int(input_ids.numel()),
-                self.runtime.provider.num_layers,
+                num_route_layers,
                 self._routing_bindings,
                 **validate_kwargs,
             )

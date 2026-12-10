@@ -117,6 +117,9 @@ class ModelSupportHandler(Protocol):
     cp_supported: bool
     native_vllm_lora_status: NativeVllmLoraStatus
     trust_remote_code: bool
+    supports_lora_layout: bool
+
+    def default_lora_layout(self) -> Any: ...
 
     def identity_lora_model_config(self, base_config: Any) -> Any: ...
 

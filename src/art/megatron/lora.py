@@ -1761,7 +1761,9 @@ class SelfAttentionLinearProjLoRA(torch.nn.Module):
 
         lora_output = self.lora(x)
         if self.reduce_output and self.provider.tensor_model_parallel_size > 1:
-            if self.provider.sequence_parallel:
+            if getattr(
+                self.linear_proj, "sequence_parallel", self.provider.sequence_parallel
+            ):
                 lora_output = reduce_scatter_to_sequence_parallel_region(lora_output)
             else:
                 lora_output = reduce_from_tensor_model_parallel_region(lora_output)
@@ -2780,6 +2782,51 @@ def wrap_shared_experts_mlp(
     )
 
 
+def build_lm_head_lora(
+    output_layer: Any,
+    *,
+    adapter_model_prefix: str = "base_model.model.lm_head",
+    rank: int,
+    alpha: float,
+    lora_layout: LoraLayout | None = None,
+) -> LoRA | None:
+    """Build a TP-aware ``LoRA`` adapter for a Megatron ``output_layer`` (unembedding)."""
+    from megatron.core.utils import get_pg_size
+
+    weight = getattr(output_layer, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        return None
+    tp_group = getattr(output_layer, "tp_group", None)
+    tp_size = get_pg_size(tp_group) if tp_group is not None else 1
+    a_spec = LoRAParallelSpec(
+        shard_domain="tp",
+        sharded=False,
+        shard_dim=None,
+        grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
+        grad_sync_op=GRAD_SYNC_OP_SUM if tp_size > 1 else GRAD_SYNC_OP_NONE,
+    )
+    b_spec = LoRAParallelSpec(
+        shard_domain="tp",
+        sharded=tp_size > 1,
+        shard_dim=-1 if tp_size > 1 else None,
+        grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
+        grad_sync_op=GRAD_SYNC_OP_NONE,
+    )
+    return LoRA(
+        adapter_model_prefix=adapter_model_prefix,
+        in_features=int(weight.shape[1]),
+        out_features=int(weight.shape[0]),
+        rank=rank,
+        alpha=alpha,
+        dtype=weight.dtype,
+        device=weight.device,
+        a_parallel_spec=a_spec,
+        b_parallel_spec=b_spec,
+        allreduce=True,
+        lora_layout=lora_layout,
+    )
+
+
 def apply_lora_adapters(
     model: Sequence[torch.nn.Module],
     provider: GPTModelProvider,
@@ -2791,14 +2838,11 @@ def apply_lora_adapters(
     spec = provider._art_model_support_spec
     target_modules = _configured_lora_target_modules(provider, spec)
     rank = _configured_lora_rank(provider, handler)
-    layout = lora_layout or LoraLayout()
-    supports_lora_layout = handler.key.startswith("qwen3_5_") or handler.key in (
-        "glm53",
-        "dsv41",
-    )
-    if layout != LoraLayout() and not supports_lora_layout:
+    default_layout = handler.default_lora_layout()
+    layout = lora_layout or default_layout
+    if layout != default_layout and not handler.supports_lora_layout:
         raise ValueError(f"LoRA layout {layout} is unsupported by {handler.key}")
-    layout_kwargs = {"lora_layout": layout} if supports_lora_layout else {}
+    layout_kwargs = {"lora_layout": layout} if handler.supports_lora_layout else {}
     handler.apply_lora_adapters(
         model,
         provider,

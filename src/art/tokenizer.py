@@ -59,16 +59,24 @@ def get_tokenizer(
             ),
         )
     if model.startswith("thinkingmachines/Inkling"):
-        if revision is not None or kwargs:
-            raise ValueError("Inkling tokenizers do not accept Hugging Face options")
-        from tinker_cookbook.tokenizer_utils import get_tokenizer as get_tml_tokenizer
-
-        return cast(
-            "PreTrainedTokenizerBase",
-            configure_preserved_thinking_chat_template(
-                copy(get_tml_tokenizer(base_model))
-            ),
-        )
+        try:
+            from tinker_cookbook.tokenizer_utils import (
+                get_tokenizer as get_tml_tokenizer,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tinker_cookbook", "tinker_cookbook.tokenizer_utils"}:
+                raise
+        else:
+            if revision is not None or kwargs:
+                raise ValueError(
+                    "Inkling tokenizers do not accept Hugging Face options"
+                )
+            return cast(
+                "PreTrainedTokenizerBase",
+                configure_preserved_thinking_chat_template(
+                    copy(get_tml_tokenizer(base_model))
+                ),
+            )
 
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 

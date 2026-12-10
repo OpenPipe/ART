@@ -471,6 +471,92 @@ def _patch_cpp_extensions_export(original: Any, guarded: Any) -> None:
         setattr(module, "general_grouped_gemm", guarded)
 
 
+def release_transient_moe_dispatcher_state(mlp: Any) -> None:
+    """Release MCore ``_HybridEPManager`` transient tensor refs after combine."""
+    dispatcher = getattr(mlp, "token_dispatcher", None)
+    comm_manager = getattr(dispatcher, "_comm_manager", None)
+    if comm_manager is None:
+        return
+    for attr in ("token_probs", "dispatched_probs", "routing_map", "tokens_per_expert"):
+        if hasattr(comm_manager, attr):
+            setattr(comm_manager, attr, None)
+
+
+def expert_tp_group(tp_group: Any | None, pg_collection: Any | None) -> Any | None:
+    if tp_group is not None or pg_collection is None:
+        return tp_group
+    return pg_collection.expt_tp
+
+
+def normalize_m_splits(
+    tokens_per_expert: list[int] | Any,
+    num_gemms: int,
+    *,
+    owner: str = "FrozenGroupedLinear",
+) -> list[int]:
+    torch = _torch()
+    if isinstance(tokens_per_expert, torch.Tensor):
+        splits = [int(v) for v in tokens_per_expert.detach().cpu().tolist()]
+    else:
+        splits = [int(v) for v in tokens_per_expert]
+    if len(splits) != num_gemms:
+        raise ValueError(
+            f"{owner} expected {num_gemms} expert splits, got {len(splits)}."
+        )
+    return splits
+
+
+def grouped_gemm_bf16(
+    x: Any,
+    w_bf16: Any,
+    m_splits: list[int],
+    *,
+    trans_w: bool,
+    grad: bool,
+) -> Any:
+    """Execute BF16 grouped GEMM via TE CUTLASS on CUDA (or PyTorch loop on CPU)."""
+    torch = _torch()
+    import torch.nn.functional as F
+
+    num_gemms = int(w_bf16.shape[0])
+    out_dim = int(w_bf16.shape[1] if trans_w else w_bf16.shape[2])
+    total_rows = int(x.shape[0])
+    if total_rows == 0 or not any(m_splits):
+        return x.new_zeros((total_rows, out_dim))
+
+    if not x.is_cuda:
+        chunks = torch.split(x, m_splits, dim=0)
+        parts = []
+        for idx, chunk in enumerate(chunks):
+            if chunk.shape[0] == 0:
+                parts.append(chunk.new_empty((0, out_dim)))
+            elif trans_w:
+                parts.append(F.linear(chunk, w_bf16[idx]))
+            else:
+                parts.append(chunk @ w_bf16[idx])
+        return torch.cat(parts, dim=0)
+
+    from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
+
+    x_contig = x.contiguous()
+    out = torch.empty((total_rows, out_dim), device=x.device, dtype=x.dtype)
+    w_list = list(w_bf16.unbind(0))
+    x_list = list(torch.split(x_contig, m_splits, dim=0))
+    out_list = list(torch.split(out, m_splits, dim=0))
+    general_grouped_gemm(
+        w_list,
+        x_list,
+        out_list,
+        [None] * num_gemms,
+        x.dtype,
+        layout="TN" if trans_w else "NN",
+        m_splits=m_splits,
+        grad=grad,
+        single_output=False,
+    )
+    return out
+
+
 def _torch() -> Any:
     import torch
 

@@ -502,3 +502,25 @@ def add_split_mlp_adapter_weights(
             fc2_prefix,
             _simple_adapter_weight(fc2_prefix, linear_fc2.row_parallel_lora.lora),
         )
+
+
+def add_lm_head_adapter_weights(
+    adapter_weights_by_base: dict[str, list[Any]],
+    *,
+    model_chunks: Sequence[Any],
+) -> None:
+    """Export ``output_layer.lm_head_lora`` (or legacy ``_stark_unembed``) weights."""
+    from art.megatron.training.model_chunks import unwrap_language_model
+
+    for chunk in model_chunks:
+        lang_model = unwrap_language_model(chunk)
+        output_layer = getattr(lang_model, "output_layer", None)
+        if output_layer is None:
+            continue
+        lora = getattr(output_layer, "lm_head_lora", None) or getattr(
+            output_layer, "_stark_unembed", None
+        )
+        if lora is not None:
+            adapter_weights_by_base["output_layer.weight"] = [
+                _simple_adapter_weight("output_layer", lora)
+            ]

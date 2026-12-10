@@ -20,6 +20,7 @@ _DSV41_HANDLER_KEY = "dsv41"
 _GLM52_HANDLER_KEY = "glm52"
 _GLM53_HANDLER_KEY = "glm53"
 _GPT_OSS_MOE_HANDLER_KEY = "gpt_oss_moe"
+_INKLING2_HANDLER_KEY = "inkling2"
 _NEMOTRON_H_HANDLER_KEY = "nemotron_h_moe"
 _VALIDATED_NATIVE_VLLM_LORA_STATUS: NativeVllmLoraStatus = "validated"
 _WIP_NATIVE_VLLM_LORA_STATUS: NativeVllmLoraStatus = "wip"
@@ -116,6 +117,8 @@ _GLM53_TARGET_MODULES = (
     "down_proj",
     "experts",
 )
+from art.megatron.inkling2.spec import INKLING2_DEFAULT_TARGET_MODULES
+
 _NEMOTRON_H_TARGET_MODULES = (
     "q_proj",
     "k_proj",
@@ -348,6 +351,22 @@ NEMOTRON_H_SPEC = ModelSupportSpec(
     ),
 )
 
+INKLING2_SPEC = ModelSupportSpec(
+    key="inkling2",
+    handler_key=_INKLING2_HANDLER_KEY,
+    is_moe=True,
+    model_names=(
+        "thinkingmachines/Inkling-2-Mini",
+        "thinkingmachines/Inkling-2-Small",
+        "thinkingmachines/Inkling-2-Small-MXFP8",
+    ),
+    default_target_modules=INKLING2_DEFAULT_TARGET_MODULES,
+    native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(
+        transformers="5.24.0",
+    ),
+)
+
 VALIDATED_MODEL_SUPPORT_SPECS = (
     LLAMA3_DENSE_SPEC,
     QWEN3_MOE_SPEC,
@@ -361,6 +380,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     GLM52_SPEC,
     GLM53_SPEC,
     GPT_OSS_MOE_SPEC,
+    INKLING2_SPEC,
     NEMOTRON_H_SPEC,
 )
 PROBE_ONLY_MODEL_SUPPORT_SPECS: tuple[ModelSupportSpec, ...] = ()
@@ -433,6 +453,10 @@ _HANDLER_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.gpt_oss",
         "GPT_OSS_MOE_HANDLER",
     ),
+    _INKLING2_HANDLER_KEY: (
+        "art.megatron.model_support.handlers.inkling2",
+        "INKLING2_HANDLER",
+    ),
     _NEMOTRON_H_HANDLER_KEY: (
         "art.megatron.model_support.handlers.nemotron_h",
         "NEMOTRON_H_HANDLER",
@@ -467,6 +491,10 @@ _BRIDGE_REGISTRATION_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.glm53",
         "ensure_glm53_bridge_registered",
     ),
+    "inkling2": (
+        "art.megatron.model_support.handlers.inkling2",
+        "ensure_inkling2_bridge_registered",
+    ),
 }
 _HANDLERS_BY_KEY: dict[str, ModelSupportHandler] = {}
 _REGISTERED_BRIDGE_KEYS: set[str] = set()
@@ -484,6 +512,7 @@ DEEPSEEK_V41_MOE_MODELS = frozenset(DEEPSEEK_V41_MOE_SPEC.model_names)
 GLM52_MODELS = frozenset(GLM52_SPEC.model_names)
 GLM53_MODELS = frozenset(GLM53_SPEC.model_names)
 GPT_OSS_MOE_MODELS = frozenset(GPT_OSS_MOE_SPEC.model_names)
+INKLING2_MODELS = frozenset(INKLING2_SPEC.model_names)
 NEMOTRON_H_MODELS = frozenset(NEMOTRON_H_SPEC.model_names)
 
 

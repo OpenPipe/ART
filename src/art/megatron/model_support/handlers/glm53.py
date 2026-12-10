@@ -244,6 +244,7 @@ class Glm53Handler(DefaultMoeHandler):
     build_gdn_execution_spec = True
     cp_supported = True
     native_vllm_lora_status = "validated"
+    supports_lora_layout = True
 
     def identity_lora_model_config(self, base_config: Any) -> Any:
         return getattr(base_config, "text_config", base_config)
@@ -380,29 +381,12 @@ class Glm53Handler(DefaultMoeHandler):
                         )
 
     def install_preprocess_patch(self, model_chunks: Sequence[Any]) -> None:
-        from megatron.core.models.gpt.gpt_model import GPTModel
-
         from art.megatron.glm53.offload import install_glm53_mhc_offload
+        from art.megatron.model_support.handlers.default_dense import (
+            install_leaf_decoder_input_preprocess_patch,
+        )
 
-        for chunk in model_chunks:
-            module = chunk
-            while hasattr(module, "module"):
-                module = module.module
-            gpt = module if isinstance(module, GPTModel) else module.language_model
-            preprocess = gpt._preprocess
-
-            def preprocess_hook(*args: Any, _preprocess=preprocess, **kwargs: Any):
-                output = list(_preprocess(*args, **kwargs))
-                decoder_input = cast(torch.Tensor | None, output[0])
-                if (
-                    decoder_input is not None
-                    and decoder_input.is_leaf
-                    and not decoder_input.requires_grad
-                ):
-                    decoder_input.requires_grad_(True)
-                return tuple(output)
-
-            gpt._preprocess = preprocess_hook
+        install_leaf_decoder_input_preprocess_patch(model_chunks)
         install_glm53_mhc_offload(model_chunks)
 
     def build_prefix_tree_model_state(

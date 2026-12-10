@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import torch
 
@@ -636,6 +636,38 @@ def _validate_processor_image_grid_thw(
             )
 
 
+def _load_and_freeze_vision_model(
+    vision_cls: Any,
+    vision_config: Any,
+    model_name_or_path: str,
+    *,
+    key_prefixes: tuple[str, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+    remap_state_dict: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]
+    | None = None,
+) -> torch.nn.Module:
+    """Instantiate, load, move non-persistent buffers, and freeze an HF sidecar ViT."""
+    if getattr(vision_config, "_attn_implementation", None) in (None, ""):
+        vision_config._attn_implementation = "sdpa"
+    vision_model = cast(torch.nn.Module, vision_cls(vision_config))
+    state_dict = _load_visual_state_dict(
+        model_name_or_path,
+        key_prefixes=key_prefixes,
+        device=device,
+        dtype=dtype,
+    )
+    if remap_state_dict is not None:
+        state_dict = remap_state_dict(state_dict)
+    vision_model.load_state_dict(state_dict, strict=True, assign=True)
+    # Move non-persistent buffers (e.g. float32 rotary_pos_emb.inv_freq) to
+    # target device without downcasting them to bf16.
+    vision_model.to(device=device)
+    vision_model.eval()
+    vision_model.requires_grad_(False)
+    return vision_model
+
+
 def _encode_grid_vision_images(
     *,
     vision_model: torch.nn.Module,
@@ -646,6 +678,9 @@ def _encode_grid_vision_images(
     dtype: torch.dtype = torch.bfloat16,
     max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
     max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+    decode_image: Callable[[bytes], Any] = _decode_rgb_image,
+    grid_thw_kwarg: Literal["grid_thw", "image_grid_thw"] = "grid_thw",
+    grid_thw_is_post_merge: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Deduplicate, validate grids, and encode unique images with a grid-based ViT."""
     if not images:
@@ -658,7 +693,7 @@ def _encode_grid_vision_images(
     model_dtype = model_param.dtype if model_param is not None else dtype
 
     embeddings_by_sha: dict[str, torch.Tensor] = {}
-    merge_sq = spatial_merge_size * spatial_merge_size
+    merge_sq = 1 if grid_thw_is_post_merge else spatial_merge_size * spatial_merge_size
 
     with torch.no_grad():
         for chunk in _chunk_unique_images(
@@ -666,7 +701,7 @@ def _encode_grid_vision_images(
             max_chunk_images=max_chunk_images,
             max_chunk_patches=max_chunk_patches,
         ):
-            pil_images = [_decode_rgb_image(img.image_bytes) for img in chunk]
+            pil_images = [decode_image(img.image_bytes) for img in chunk]
             processed = image_processor(
                 images=pil_images,
                 return_tensors="pt",
@@ -684,11 +719,18 @@ def _encode_grid_vision_images(
                 non_blocking=True,
             )
 
-            vision_out = vision_model(
-                pixel_values,
-                grid_thw=image_grid_thw,
-                return_dict=True,
-            )
+            if grid_thw_kwarg == "image_grid_thw":
+                vision_out = vision_model(
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    return_dict=True,
+                )
+            else:
+                vision_out = vision_model(
+                    pixel_values,
+                    grid_thw=image_grid_thw,
+                    return_dict=True,
+                )
             merged = getattr(vision_out, "pooler_output", vision_out)
             split_sizes = [
                 int(img.grid_thw[0] * img.grid_thw[1] * img.grid_thw[2]) // merge_sq
@@ -710,10 +752,12 @@ def _encode_grid_vision_images(
     return embeddings_by_sha
 
 
-class Qwen35VisionSidecar(VisionSidecar):
-    """Frozen BF16 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``."""
+class _FrozenGridVisionSidecar(VisionSidecar):
+    """Shared base for frozen BF16 grid-ViT sidecars."""
 
-    uses_mrope = True
+    _decode_image: Callable[[bytes], Any] = staticmethod(_decode_rgb_image)
+    _grid_thw_kwarg: Literal["grid_thw", "image_grid_thw"] = "grid_thw"
+    _grid_thw_is_post_merge: bool = False
 
     def __init__(
         self,
@@ -735,6 +779,35 @@ class Qwen35VisionSidecar(VisionSidecar):
         self.vision_end_token_id = vision_end_token_id
         self.vision_model.eval()
         self.vision_model.requires_grad_(False)
+
+    def encode_images(
+        self,
+        images: Sequence[ImageInput],
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
+        max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+    ) -> dict[str, torch.Tensor]:
+        return _encode_grid_vision_images(
+            vision_model=self.vision_model,
+            image_processor=self.image_processor,
+            spatial_merge_size=self.spatial_merge_size,
+            images=images,
+            device=device,
+            dtype=dtype,
+            max_chunk_images=max_chunk_images,
+            max_chunk_patches=max_chunk_patches,
+            decode_image=self._decode_image,
+            grid_thw_kwarg=self._grid_thw_kwarg,
+            grid_thw_is_post_merge=self._grid_thw_is_post_merge,
+        )
+
+
+class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
+    """Frozen BF16 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``."""
+
+    uses_mrope = True
 
     @classmethod
     def from_hf_pretrained(
@@ -761,24 +834,14 @@ class Qwen35VisionSidecar(VisionSidecar):
                 Qwen3_5VisionModel as vision_cls,
             )
 
-        if getattr(vision_config, "_attn_implementation", None) in (None, ""):
-            vision_config._attn_implementation = "sdpa"
-
-        target_device = torch.device(device)
-        vision_model = cast(torch.nn.Module, vision_cls(vision_config))
-        state_dict = _load_visual_state_dict(
+        vision_model = _load_and_freeze_vision_model(
+            vision_cls,
+            vision_config,
             model_name_or_path,
             key_prefixes=("model.visual.", "visual."),
-            device=target_device,
+            device=torch.device(device),
             dtype=dtype,
         )
-        vision_model.load_state_dict(state_dict, strict=True, assign=True)
-        # Move non-persistent buffers (e.g. float32 rotary_pos_emb.inv_freq) to
-        # target_device without downcasting them to bf16.
-        vision_model.to(device=target_device)
-        vision_model.eval()
-        vision_model.requires_grad_(False)
-
         image_processor = _load_qwen2vl_image_processor(model_name_or_path)
         return cls(
             model_type=model_type,
@@ -790,28 +853,8 @@ class Qwen35VisionSidecar(VisionSidecar):
             vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
         )
 
-    def encode_images(
-        self,
-        images: Sequence[ImageInput],
-        *,
-        device: torch.device,
-        dtype: torch.dtype = torch.bfloat16,
-        max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
-        max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
-    ) -> dict[str, torch.Tensor]:
-        return _encode_grid_vision_images(
-            vision_model=self.vision_model,
-            image_processor=self.image_processor,
-            spatial_merge_size=self.spatial_merge_size,
-            images=images,
-            device=device,
-            dtype=dtype,
-            max_chunk_images=max_chunk_images,
-            max_chunk_patches=max_chunk_patches,
-        )
 
-
-class Glm5NextVisionSidecar(VisionSidecar):
+class Glm5NextVisionSidecar(_FrozenGridVisionSidecar):
     """Frozen IEEE-FP32 HF ``Glm5NextVisionModel`` sidecar for GLM-5.3-Flash (NoPE).
 
     GLM-5.3-Flash uses NoPE (2D ``position_ids``, ``uses_mrope = False``) with
@@ -840,14 +883,15 @@ class Glm5NextVisionSidecar(VisionSidecar):
         vision_start_token_id: int | None = None,
         vision_end_token_id: int | None = None,
     ) -> None:
-        self.vision_model = vision_model
-        self.image_processor = image_processor
-        self.spatial_merge_size = int(spatial_merge_size)
-        self.image_token_id = image_token_id
-        self.vision_start_token_id = vision_start_token_id
-        self.vision_end_token_id = vision_end_token_id
-        self.vision_model.eval()
-        self.vision_model.requires_grad_(False)
+        super().__init__(
+            model_type=self.model_type,
+            vision_model=vision_model,
+            image_processor=image_processor,
+            spatial_merge_size=spatial_merge_size,
+            image_token_id=image_token_id,
+            vision_start_token_id=vision_start_token_id,
+            vision_end_token_id=vision_end_token_id,
+        )
 
     @classmethod
     def from_hf_pretrained(
@@ -874,25 +918,17 @@ class Glm5NextVisionSidecar(VisionSidecar):
             raise ValueError(
                 f"HF config for {model_name_or_path!r} does not define vision_config"
             )
-        if getattr(vision_config, "_attn_implementation", None) in (None, ""):
-            vision_config._attn_implementation = "sdpa"
-
-        target_device = torch.device(device)
-        vision_model = cast(torch.nn.Module, vision_cls(vision_config))
-        state_dict = _load_visual_state_dict(
+        vision_model = _load_and_freeze_vision_model(
+            vision_cls,
+            vision_config,
             model_name_or_path,
             key_prefixes=("model.visual.", "visual."),
-            device=target_device,
+            device=torch.device(device),
             dtype=torch.float32,
         )
-        vision_model.load_state_dict(state_dict, strict=True, assign=True)
         _align_glm5next_vision_block_norm_eps(
             vision_model, _GLM5_NEXT_BLOCK_RMS_NORM_EPS
         )
-        vision_model.to(device=target_device)
-        vision_model.eval()
-        vision_model.requires_grad_(False)
-
         image_processor = _load_glm5next_image_processor(model_name_or_path)
         return cls(
             vision_model=vision_model,
@@ -917,11 +953,8 @@ class Glm5NextVisionSidecar(VisionSidecar):
         max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
     ) -> dict[str, torch.Tensor]:
         with _ieee_fp32_compute():
-            return _encode_grid_vision_images(
-                vision_model=self.vision_model,
-                image_processor=self.image_processor,
-                spatial_merge_size=self.spatial_merge_size,
-                images=images,
+            return super().encode_images(
+                images,
                 device=device,
                 dtype=dtype,
                 max_chunk_images=max_chunk_images,
@@ -929,9 +962,28 @@ class Glm5NextVisionSidecar(VisionSidecar):
             )
 
 
+def _load_inkling2_vision_sidecar(
+    model_name_or_path: str,
+    *,
+    hf_config: Any,
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> VisionSidecar:
+    from art.megatron.inkling2.vision import Inkling2VisionSidecar
+
+    return Inkling2VisionSidecar.from_hf_pretrained(
+        model_name_or_path,
+        hf_config=hf_config,
+        device=device,
+        dtype=dtype,
+    )
+
+
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("glm5_next", Glm5NextVisionSidecar.from_hf_pretrained)
+register_vision_sidecar("inkling2", _load_inkling2_vision_sidecar)
+register_vision_sidecar("inkling2_loop", _load_inkling2_vision_sidecar)
 
 
 def load_vision_sidecar(

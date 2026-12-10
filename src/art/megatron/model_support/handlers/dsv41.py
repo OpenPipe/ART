@@ -45,6 +45,7 @@ class Dsv41Handler(DefaultMoeHandler):
     is_moe = True
     cp_supported = True
     native_vllm_lora_status = "validated"
+    supports_lora_layout = True
 
     def ensure_hf_reference_registered(self) -> None:
         ensure_dsv41_hf_config_registered()

@@ -245,11 +245,11 @@ def apply_glm53_lm_head_lora(
     lora_layout: LoraLayout | None = None,
 ) -> None:
     """Attach `base_model.model.lm_head` LoRA on `output_layer` when explicitly targeted."""
+    from art.megatron.lora import build_lm_head_lora
+    from art.megatron.training.model_chunks import unwrap_language_model
+
     for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        lang_model = getattr(root, "language_model", root)
+        lang_model = unwrap_language_model(chunk)
         output_layer = getattr(lang_model, "output_layer", None)
         if output_layer is None:
             continue
@@ -257,38 +257,16 @@ def apply_glm53_lm_head_lora(
             output_layer, "lm_head_lora"
         ):
             continue
-        weight = getattr(output_layer, "weight", None)
-        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        lm_head_lora = build_lm_head_lora(
+            output_layer,
+            rank=rank,
+            alpha=alpha,
+            lora_layout=lora_layout,
+        )
+        if lm_head_lora is None:
             continue
         tp_group = getattr(output_layer, "tp_group", None)
         tp_size = get_pg_size(tp_group) if tp_group is not None else 1
-        a_spec = LoRAParallelSpec(
-            shard_domain="tp",
-            sharded=False,
-            shard_dim=None,
-            grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-            grad_sync_op=GRAD_SYNC_OP_SUM if tp_size > 1 else GRAD_SYNC_OP_NONE,
-        )
-        b_spec = LoRAParallelSpec(
-            shard_domain="tp",
-            sharded=tp_size > 1,
-            shard_dim=-1 if tp_size > 1 else None,
-            grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-            grad_sync_op=GRAD_SYNC_OP_NONE,
-        )
-        lm_head_lora = LoRA(
-            adapter_model_prefix="base_model.model.lm_head",
-            in_features=int(weight.shape[1]),
-            out_features=int(weight.shape[0]),
-            rank=rank,
-            alpha=alpha,
-            dtype=weight.dtype,
-            device=weight.device,
-            a_parallel_spec=a_spec,
-            b_parallel_spec=b_spec,
-            allreduce=True,
-            lora_layout=lora_layout,
-        )
         output_layer.lm_head_lora = lm_head_lora
 
         def _hook(
@@ -366,23 +344,9 @@ def add_glm53_lm_head_adapter_weights(
     *,
     model_chunks: Sequence[Any],
 ) -> None:
-    from art.megatron.weights.adapter_export import _simple_adapter_weight
+    from art.megatron.weights.adapter_export import add_lm_head_adapter_weights
 
-    for chunk in model_chunks:
-        root = chunk
-        while hasattr(root, "module"):
-            root = root.module
-        lang_model = getattr(root, "language_model", root)
-        output_layer = getattr(lang_model, "output_layer", None)
-        if output_layer is None:
-            continue
-        lora = getattr(output_layer, "lm_head_lora", None) or getattr(
-            output_layer, "_stark_unembed", None
-        )
-        if lora is not None:
-            adapter_weights_by_base["output_layer.weight"] = [
-                _simple_adapter_weight("output_layer", lora)
-            ]
+    add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
 
 
 __all__ = [

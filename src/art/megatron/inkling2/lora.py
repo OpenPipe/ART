@@ -1,0 +1,198 @@
+"""LoRA adapter wrappers and export helpers for Inkling 2 (`inkling2` / `inkling2_loop`).
+
+Locked to the cross-repo Tinker / Stark Sampler contract (`coreweave/serverless-training#1467`):
+  - Layer prefix: `base_model.model.model.llm.layers.{i}.*`
+  - Attention (6 targets/layer, permanently freezing `attn_sink_proj`):
+    `base_model.model.model.llm.layers.{i}.attn.{wq_du,wr_du,gate_attn,wk_dv,wv_dv,wo_ud}`
+  - Routed experts (`shared_outer` default, exact `3*H + 3*E*I` params/rank/layer):
+    TWO INDEPENDENT shared `[1, H, r]` `A` factors (`gate_proj` / `w1` and `up_proj` / `w3`)
+    plus `[E, I, r]` `B` factors and `[E, r, I]` `down_proj` (`w2`) `A` + `[1, H, r]` `B`.
+  - Unembed (`lm_head`): `base_model.model.lm_head.lora_{A,B}.weight` attached directly
+    on `output_layer.lm_head_lora` (consumed BEFORE FP32 softcap and `-1e30` vocab mask).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelGroupedLinear,
+    TERowParallelGroupedLinear,
+    TERowParallelLinear,
+)
+
+from art.megatron.inkling2.attention import Inkling2SelfAttention
+from art.megatron.inkling2.quant_experts import FrozenQuantGroupedLinear
+from art.megatron.inkling2.spec import (
+    INKLING2_LAYER_PREFIX,
+    INKLING2_UNEMBED_KEY_PREFIX,
+)
+from art.megatron.lora import (
+    LORA_ALPHA,
+    LoraLayout,
+    MLPExpertsLinearFC1LoRA,
+    MLPExpertsLinearFC2LoRA,
+    SelfAttentionLinearProjLoRA,
+    _bind_expert_lora_layout,
+    _parallel_lora,
+    _targets_include,
+    _unwrap_attr,
+    build_lm_head_lora,
+)
+from art.megatron.training.model_chunks import unwrap_language_model
+
+INKLING2_ATTN_COLUMN_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("wq_du", "wq_du_lora", "wq_du"),
+    ("wr_du", "wr_du_lora", "wr_du"),
+    ("gate_attn", "gate_attn_lora", "gate_attn"),
+    ("wk_dv", "wk_dv_lora", "wk_dv"),
+    ("wv_dv", "wv_dv_lora", "wv_dv"),
+)
+
+
+def inkling2_adapter_layer_prefix(layer: Any) -> str:
+    return f"{INKLING2_LAYER_PREFIX}{int(layer.layer_number) - 1}"
+
+
+def apply_inkling2_attention_lora(
+    attention: Inkling2SelfAttention,
+    *,
+    adapter_model_prefix: str,
+    provider: Any,
+    target_modules: set[str],
+    rank: int,
+    alpha: int = LORA_ALPHA,
+    lora_layout: LoraLayout | None = None,
+) -> None:
+    del provider
+    prefix = f"{adapter_model_prefix}.attn"
+    for target, attr, linear_attr in INKLING2_ATTN_COLUMN_TARGETS:
+        if _targets_include(target_modules, target):
+            linear = getattr(attention, linear_attr)
+            setattr(
+                attention,
+                attr,
+                _parallel_lora(
+                    adapter_model_prefix=f"{prefix}.{target}",
+                    linear=linear,
+                    out_features=int(linear.weight.shape[0]),
+                    rank=rank,
+                    alpha=alpha,
+                    layout="column",
+                    lora_layout=lora_layout,
+                ),
+            )
+    if _targets_include(target_modules, "wo_ud"):
+        base_wo = _unwrap_attr(attention.wo_ud, "linear_proj", TERowParallelLinear)
+        attention.wo_ud = SelfAttentionLinearProjLoRA(
+            adapter_model_prefix=f"{prefix}.wo_ud",
+            linear_proj=base_wo,
+            rank=rank,
+            alpha=alpha,
+            provider=attention.linear_config,
+        )
+
+
+def wrap_inkling2_grouped_moe_experts(
+    experts: Any,
+    *,
+    adapter_model_prefix: str,
+    target_modules: set[str],
+    rank: int,
+    alpha: int = LORA_ALPHA,
+    lora_layout: LoraLayout | None = None,
+) -> None:
+    if not _targets_include(target_modules, "experts"):
+        return
+
+    fc1_types: tuple[type[Any], ...] = (FrozenQuantGroupedLinear,)
+    fc2_types: tuple[type[Any], ...] = (FrozenQuantGroupedLinear,)
+    if TEColumnParallelGroupedLinear is not None:
+        fc1_types = (TEColumnParallelGroupedLinear, FrozenQuantGroupedLinear)
+    if TERowParallelGroupedLinear is not None:
+        fc2_types = (TERowParallelGroupedLinear, FrozenQuantGroupedLinear)
+
+    expert_prefix = f"{adapter_model_prefix}.mlp.experts"
+    linear_fc1 = _unwrap_attr(experts.linear_fc1, "linear_fc1", fc1_types)
+    linear_fc2 = _unwrap_attr(experts.linear_fc2, "linear_fc2", fc2_types)
+
+    fc1_lora = MLPExpertsLinearFC1LoRA(
+        adapter_model_prefix=expert_prefix,
+        linear_fc1=linear_fc1,
+        rank=rank,
+        alpha=alpha,
+        num_local_experts=experts.num_local_experts,
+        fused_gate_up=False,
+        lora_layout=lora_layout,
+    )
+    fc2_lora = MLPExpertsLinearFC2LoRA(
+        adapter_model_prefix=expert_prefix,
+        linear_fc2=linear_fc2,
+        rank=rank,
+        alpha=alpha,
+        num_local_experts=experts.num_local_experts,
+        lora_layout=lora_layout,
+    )
+    experts.linear_fc1 = fc1_lora
+    experts.linear_fc2 = fc2_lora
+    _bind_expert_lora_layout(
+        experts, fc1_lora.gate_lora, fc1_lora.up_lora, fc2_lora.lora
+    )
+
+
+def apply_inkling2_lm_head_lora(
+    model_chunks: Sequence[Any],
+    *,
+    rank: int,
+    alpha: int = LORA_ALPHA,
+    lora_layout: LoraLayout | None = None,
+) -> None:
+    for chunk in model_chunks:
+        lang_model = unwrap_language_model(chunk)
+        output_layer = getattr(lang_model, "output_layer", None)
+        if output_layer is None or hasattr(output_layer, "lm_head_lora"):
+            continue
+        lm_head_lora = build_lm_head_lora(
+            output_layer,
+            adapter_model_prefix=INKLING2_UNEMBED_KEY_PREFIX,
+            rank=rank,
+            alpha=alpha,
+            lora_layout=lora_layout,
+        )
+        if lm_head_lora is not None:
+            output_layer.lm_head_lora = lm_head_lora
+
+
+def add_inkling2_attention_adapter_weights(
+    adapter_weights_by_base: dict[str, list[Any]],
+    *,
+    layer_prefix: str,
+    attention: Any,
+) -> None:
+    from art.megatron.weights.adapter_export import _simple_adapter_weight
+
+    prefix = f"{layer_prefix}.self_attention"
+    for _target, attr, base_name in INKLING2_ATTN_COLUMN_TARGETS:
+        lora = getattr(attention, attr, None)
+        if lora is not None:
+            base_prefix = f"{prefix}.{base_name}"
+            adapter_weights_by_base[f"{base_prefix}.weight"] = [
+                _simple_adapter_weight(base_prefix, lora)
+            ]
+    wo_ud = getattr(attention, "wo_ud", None)
+    if isinstance(wo_ud, SelfAttentionLinearProjLoRA):
+        base_prefix = f"{prefix}.wo_ud"
+        adapter_weights_by_base[f"{base_prefix}.weight"] = [
+            _simple_adapter_weight(base_prefix, wo_ud.lora)
+        ]
+
+
+__all__ = [
+    "INKLING2_ATTN_COLUMN_TARGETS",
+    "add_inkling2_attention_adapter_weights",
+    "apply_inkling2_attention_lora",
+    "apply_inkling2_lm_head_lora",
+    "inkling2_adapter_layer_prefix",
+    "wrap_inkling2_grouped_moe_experts",
+]

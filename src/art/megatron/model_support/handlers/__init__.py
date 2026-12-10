@@ -88,6 +88,14 @@ _LAZY_EXPORTS = {
         "art.megatron.model_support.handlers.gpt_oss",
         "GptOssMoeHandler",
     ),
+    "INKLING2_HANDLER": (
+        "art.megatron.model_support.handlers.inkling2",
+        "INKLING2_HANDLER",
+    ),
+    "Inkling2Handler": (
+        "art.megatron.model_support.handlers.inkling2",
+        "Inkling2Handler",
+    ),
 }
 
 

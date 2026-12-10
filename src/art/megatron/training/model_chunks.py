@@ -37,6 +37,14 @@ def validate_model_chunks(model_chunks: Sequence[torch.nn.Module]) -> None:
             raise ValueError(str(exc)) from exc
 
 
+def unwrap_language_model(chunk: Any) -> Any:
+    """Unwrap DDP / Float16Module wrappers and return the inner language model."""
+    root = chunk
+    while hasattr(root, "module"):
+        root = root.module
+    return getattr(root, "language_model", root)
+
+
 def as_megatron_api_chunks(model_chunks: Sequence[ModelChunk]) -> list[MegatronModule]:
     validate_model_chunks(model_chunks)
     return list(model_chunks)

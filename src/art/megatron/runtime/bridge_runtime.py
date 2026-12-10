@@ -133,6 +133,12 @@ def _needs_local_hf_prefetch(task: Any) -> bool:
 
 def _needs_expert_slice_prefetch(task: Any) -> bool:
     mapping = task.mapping
+    if (
+        int(getattr(mapping, "tp_size", 1)) > 1
+        and int(getattr(mapping, "tp_rank", 0)) != 0
+        and bool(getattr(mapping, "tp_rank0_only_hf_read", False))
+    ):
+        return False
     return (
         int(getattr(mapping, "ep_size", 1)) > 1
         and bool(getattr(mapping, "is_expert", False))
@@ -335,6 +341,42 @@ def _materialize_hf_weight_source(
     )
 
 
+def scatter_raw_tensor_to_tp(
+    mapping: Any,
+    splits: list[torch.Tensor] | None,
+    target_param: torch.Tensor,
+) -> torch.Tensor:
+    """Scatter raw (including FP8/uint8) TP splits into ``target_param``."""
+    if mapping.tp_size == 1:
+        assert splits is not None
+        return splits[0].to(
+            device=target_param.device,
+            dtype=target_param.dtype,
+            non_blocking=True,
+        )
+    if target_param.dtype is torch.float8_e4m3fn:
+        u8_splits = (
+            [s.contiguous().view(torch.uint8) for s in splits]
+            if splits is not None
+            else None
+        )
+        recv_u8 = mapping.scatter_to_tp_ranks(
+            u8_splits,
+            target_param.shape,
+            torch.uint8,
+            target_param.device,
+            output_tensor=target_param.data.view(torch.uint8),
+        )
+        return recv_u8.view(torch.float8_e4m3fn)
+    return mapping.scatter_to_tp_ranks(
+        splits,
+        target_param.shape,
+        target_param.dtype,
+        target_param.device,
+        output_tensor=target_param.data,
+    )
+
+
 def load_unique_hf_keys_once(
     tasks: Iterable[Any],
     hf_state_dict: Mapping[str, torch.Tensor],
@@ -343,6 +385,11 @@ def load_unique_hf_keys_once(
     extra_keys: Callable[[Iterable[str], Mapping[str, torch.Tensor]], Iterable[str]]
     | None = None,
 ) -> dict[str, torch.Tensor | ExpertTensorSlice]:
+    from art.megatron.runtime._fast_weight_loader import (
+        expand_hf_companion_prefetch,
+        resolve_hf_companion_map,
+    )
+
     task_list = list(tasks)
     prefetch_task_by_key: dict[str, Any] = {}
     for task in task_list:
@@ -350,12 +397,7 @@ def load_unique_hf_keys_once(
             continue
         for key in _iter_hf_param_names(task.mapping.hf_param):
             prefetch_task_by_key.setdefault(key, task)
-    if extra_keys is not None:
-        for key in extra_keys(tuple(sorted(prefetch_task_by_key)), hf_state_dict):
-            prefetch_task_by_key.setdefault(key, None)
-    keys = sorted(prefetch_task_by_key)
-    expert_slice_ranges: dict[str, tuple[int, int]] = {}
-    expert_slice_task_by_key: dict[str, Any] = {}
+    expert_slices: dict[str, tuple[int, int, Any]] = {}
     for task in task_list:
         if task is None or task.megatron_module is None:
             continue
@@ -363,13 +405,25 @@ def load_unique_hf_keys_once(
             continue
         start, stop = _expert_slice_range(task)
         for key in _iter_hf_param_names(task.mapping.hf_param):
-            previous = expert_slice_ranges.get(key)
-            expert_slice_ranges[key] = (
-                (start, stop)
-                if previous is None
-                else (min(previous[0], start), max(previous[1], stop))
+            prev = expert_slices.get(key)
+            expert_slices[key] = (
+                (start, stop, task)
+                if prev is None
+                else (min(prev[0], start), max(prev[1], stop), prev[2])
             )
-            expert_slice_task_by_key.setdefault(key, task)
+    seed_keys = tuple(sorted(set(prefetch_task_by_key) | set(expert_slices)))
+    companion_map, fallback_extra = resolve_hf_companion_map(
+        bridge, seed_keys, hf_state_dict, extra_keys=extra_keys
+    )
+    expand_hf_companion_prefetch(
+        companion_map,
+        fallback_extra,
+        prefetch_task_by_key=prefetch_task_by_key,
+        expert_slices_needed=expert_slices,
+    )
+    expert_slice_ranges = {k: (s, e) for k, (s, e, _) in expert_slices.items()}
+    expert_slice_task_by_key = {k: t for k, (_, _, t) in expert_slices.items()}
+    keys = sorted(prefetch_task_by_key)
     cache: dict[str, torch.Tensor | ExpertTensorSlice] = {}
     direct_physical_by_logical: dict[str, str] = {}
     materialized_source_by_key: dict[str, tuple[HfWeightSource, tuple[str, ...]]] = {}
@@ -481,6 +535,9 @@ class _CachedStateLookup(Mapping[str, torch.Tensor | ExpertTensorSlice]):
         self._cache = cache
         self._source = source
         self._device = device
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._cache or key in self._source
 
     def __getitem__(self, key: str) -> torch.Tensor | ExpertTensorSlice:
         if key in self._cache:
@@ -941,6 +998,8 @@ def _sequential_load_weights_hf_to_megatron(
     tasks: list[Any],
     allowed_mismatched_params: list[str] | None = None,
 ) -> list[Any]:
+    from art.megatron.runtime._fast_weight_loader import _tp_non_zero_skips_hf_read
+
     hf_state_dict = hf_pretrained.state
     raw_cache = load_unique_hf_keys_once(
         tasks,
@@ -955,7 +1014,9 @@ def _sequential_load_weights_hf_to_megatron(
         if task is None or task.megatron_module is None:
             continue
         hf_param = task.mapping.hf_param
-        if (
+        if _tp_non_zero_skips_hf_read(task):
+            hf_weights = None
+        elif (
             isinstance(hf_param, str)
             and hf_param in raw_cache
             and hf_param not in hf_state_dict

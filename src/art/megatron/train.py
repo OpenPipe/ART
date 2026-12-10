@@ -480,12 +480,13 @@ def build_training_runtime(
     )
     if replay_requested:
         _enable_native_moe_routing_replay(provider)
-    provider._art_lora_layout = lora_layout or LoraLayout()
+    resolved_lora_layout = lora_layout or provider_bundle.handler.default_lora_layout()
+    provider._art_lora_layout = resolved_lora_layout
     finalize_provider_bundle(provider_bundle)
     _register_trainable_parameter_mode(
         provider,
         trainable_parameter_mode=trainable_parameter_mode,
-        lora_layout=lora_layout,
+        lora_layout=resolved_lora_layout,
     )
 
     model = cast(
@@ -550,7 +551,7 @@ def build_training_runtime(
     )
 
     runtime = TrainingRuntime(
-        lora_layout=lora_layout or LoraLayout(),
+        lora_layout=resolved_lora_layout,
         provider_bundle=provider_bundle,
         provider=provider,
         model=model,
