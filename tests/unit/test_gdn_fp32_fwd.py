@@ -7,7 +7,9 @@ import math
 import pytest
 import torch
 
-from art.megatron.gdn.fp32_fwd import (
+pytest.importorskip("triton")
+
+from art.megatron.gdn.fp32_fwd import (  # noqa: E402
     FLA_CHUNK_SIZE,
     _chunk_local_cumsum_cpu,
     fp32_chunk_fwd_h,
@@ -15,7 +17,7 @@ from art.megatron.gdn.fp32_fwd import (
     fp32_chunk_fwd_o,
     fp32_chunk_gated_delta_rule_fwd,
 )
-from art.megatron.gdn.l2norm import dynamic_l2norm_fp32
+from art.megatron.gdn.l2norm import dynamic_l2norm_fp32  # noqa: E402
 
 
 def _seq_gdn_fp64(

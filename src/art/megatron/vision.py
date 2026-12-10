@@ -902,6 +902,7 @@ class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
                 max_chunk_patches=max_chunk_patches,
             )
 
+
 class Glm5NextVisionSidecar(_FrozenGridVisionSidecar):
     """Frozen IEEE-FP32 HF ``Glm5NextVisionModel`` sidecar for GLM-5.3-Flash (NoPE).
 
