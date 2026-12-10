@@ -37,14 +37,16 @@ dependencies = [
     "setproctitle>=1.3.6",
     "setuptools>=78.1.0",
     "tblib>=3.0.0",
+    "tiktoken>=0.14.0",
     "tilelang==0.1.10",
     "torchmonarch==0.6.0",
-    "transformers==5.15.0",
+    "transformers==5.26.0",
     "typer>=0.15.2",
     "typing-extensions>=4.13",
     "uv>=0.11.7",
     "wandb==0.29.0",
     "weave>=0.52.41",
+    "xgrammar>=0.2.9",
 ]
 
 [project.optional-dependencies]
@@ -87,6 +89,7 @@ override-dependencies = [
     "nvidia-resiliency-ext<0.5",
     "quack-kernels==0.6.4",
     "tilelang==0.1.10",
+    "transformers==5.26.0",
 ]
 exclude-dependencies = ["pynvml", "emerging-optimizers"]
 no-build-isolation-package = [
