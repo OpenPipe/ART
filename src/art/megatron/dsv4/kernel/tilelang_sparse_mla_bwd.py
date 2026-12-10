@@ -477,12 +477,73 @@ def sparse_mqa_bwd_interface(q, kv, attn_sink, do, topk_idxs, lse, sm_scale=None
     return dq, dkv, d_attn_sink
 
 
+_LOG2_E = 1.4426950408889634
+_DKV_SPLITS = 4
+
+
+def _cuda_version_tuple():
+    raw = torch.version.cuda or "0.0"
+    parts = raw.split(".")
+    return (int(parts[0]), int(parts[1])) if len(parts) >= 2 else (0, 0)
+
+
+def _needs_sm100_compat(device=None):
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return major == 10 and minor >= 3 and _cuda_version_tuple() < (12, 9)
+
+
+def _ensure_sm103_compat():
+    """Patch tilelang nvcc wrapper for B300 (SM103) under CUDA 12.8 if needed."""
+    import importlib
+
+    with preserve_tilelang_env():
+        tl_nvcc = importlib.import_module("tilelang.contrib.nvcc")
+    original = getattr(tl_nvcc, "compile_cuda", None)
+    if original is None or getattr(original, "_art_sm103_compat", False):
+        return
+
+    def _compile_cuda(
+        code,
+        target_format="ptx",
+        arch=None,
+        options=None,
+        path_target=None,
+        verbose=False,
+    ):
+        if _needs_sm100_compat():
+            if isinstance(arch, str) and arch in ("sm_103a", "sm_100a"):
+                arch = "sm_100"
+            elif isinstance(arch, list):
+                arch = [
+                    a.replace("sm_103a", "sm_100")
+                    .replace("compute_103a", "compute_100")
+                    .replace("sm_100a", "sm_100")
+                    .replace("compute_100a", "compute_100")
+                    if isinstance(a, str)
+                    else a
+                    for a in arch
+                ]
+        return original(
+            code,
+            target_format=target_format,
+            arch=arch,
+            options=options,
+            path_target=path_target,
+            verbose=verbose,
+        )
+
+    setattr(_compile_cuda, "_art_sm103_compat", True)
+    setattr(tl_nvcc, "compile_cuda", _compile_cuda)
+
+
 @tilelang.jit(out_idx=[-1])
 def preprocess_o_do(
     H,
     D,
     block_ND=32,
-    num_stages=3,
+    num_stages=5,
     dtype=T.bfloat16,
     accum_dtype=T.float32,
 ):
@@ -526,14 +587,50 @@ def preprocess_o_do(
                 )
                 for i, j in T.Parallel(block_ND, block_ND):
                     acc[i, j] += o_frag[i, j] * do_frag[i, j]
-            T.reduce_sum(acc, delta, 1)
+            T.reduce_sum(acc, delta, dim=1)
             T.copy(delta, Delta[bz, by * block_ND : (by + 1) * block_ND, bx])
 
     return preprocess_o_do_kernel
 
 
+@tilelang.jit(out_idx=[-1])
+def postprocess_split(
+    D,
+    dkv_splits=_DKV_SPLITS,
+    block_N=16,
+    threads=256,
+    dtype=T.bfloat16,
+    accum_dtype=T.float32,
+):
+    """Fuse split-dKV FP32 reduction across `dkv_splits` with FP32 -> BF16 cast."""
+    assert dtype == T.bfloat16
+    assert accum_dtype == T.float32
+    B = T.dynamic("batch")
+    S_kv = T.dynamic("seq_len_kv")
+
+    @T.prim_func
+    def postprocess_split_kernel(
+        dKV: T.Tensor([B, dkv_splits, S_kv, D], accum_dtype),  # type: ignore
+        dKV_out: T.Tensor([B, S_kv, D], dtype),  # type: ignore
+    ):
+        with T.Kernel(T.ceildiv(S_kv, block_N), B, threads=threads) as (bx, by):
+            acc = T.alloc_fragment([block_N, D], accum_dtype)
+            tmp = T.alloc_fragment([block_N, D], accum_dtype)
+            T.clear(acc)
+            for sp in T.serial(dkv_splits):
+                T.copy(
+                    dKV[by, sp, bx * block_N : (bx + 1) * block_N, :],
+                    tmp,
+                )
+                for n_i, d_i in T.Parallel(block_N, D):
+                    acc[n_i, d_i] += tmp[n_i, d_i]
+            T.copy(acc, dKV_out[by, bx * block_N : (bx + 1) * block_N, :])
+
+    return postprocess_split_kernel
+
+
 @tilelang.jit(
-    out_idx=[-3],
+    out_idx=[-2],
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -545,6 +642,7 @@ def bwd_64h(
     D,
     topk,
     sm_scale=None,
+    dkv_splits=_DKV_SPLITS,
     block_size=32,
     num_stages=0,
     threads=None,
@@ -554,14 +652,19 @@ def bwd_64h(
 ):
     """Single-pass 64-head TileLang sparse MQA backward across all `topk` keys.
 
-    Key optimizations over legacy `bwd`:
+    Key optimizations over legacy `bwd` (validated against TileLang 0.1.10 idioms):
       - Single kernel pass over all `NS = topk // 32` blocks (eliminates the
         Python chunk loop, FP32 `dq_accum` buffer, and `d_attn_sink.div_(chunks)`).
       - Uses 256 threads (8 warps) when `block_H >= 64` for 2x cp.async
         concurrency and half the per-thread register pressure.
       - Accumulates `dQ += dP @ KV` directly into `acc_dq` (removes `acc_dq_i`).
-      - Uses `int32` `ValidMask` (SM90 + SM100 safe), skips all-invalid blocks,
-        and guards `dKV` `atomic_addx4` to eliminate contention on index 0.
+      - Keeps `acc_p` and `acc_dp` in FP32 through scaling and softmax derivative
+        (eliminates 4 redundant shared-memory BF16 round-trips per block).
+      - Reads raw `int32` `Indices` directly (zero extra `valid_mask`/`safe_idxs`
+        HBM tensors) and guards `dKV` `atomic_addx4` to valid indices only.
+      - Shards `dKV` FP32 atomic accumulation across `dkv_splits` (4x lower
+        atomic contention on shared prefix-tree and SWA-128 keys) and computes
+        `d_attn_sink` analytically from `(delta, lse)` with zero global atomics.
     """
     assert topk % block_size == 0, (
         f"topk ({topk}) must be divisible by block_size ({block_size})"
@@ -574,15 +677,15 @@ def bwd_64h(
 
     if sm_scale is None:
         sm_scale = D ** (-0.5)
-    sm_scale_mul_reciprocal_log2 = sm_scale * 1.44269504
+    sm_scale_mul_reciprocal_log2 = sm_scale * _LOG2_E
 
     q_shape = [B, S, H, D]
     kv_shape = [B, S_kv, D]
+    dkv_shape = [B, dkv_splits, S_kv, D]
     o_shape = [B, S, H, D]
     indices_shape = [B, S, topk]
     delta_shape = [B, S, H]
     lse_shape = [B, S, H]
-    attn_sink_shape = [H]
 
     padded_H = max(tilelang.math.next_power_of_2(H), 16)
     block_H = min(64, padded_H)
@@ -600,14 +703,11 @@ def bwd_64h(
         Q: T.Tensor(q_shape, dtype),  # type: ignore
         KV: T.Tensor(kv_shape, dtype),  # type: ignore
         dO: T.Tensor(o_shape, dtype),  # type: ignore
-        AttnSink: T.Tensor(attn_sink_shape, accum_dtype),  # type: ignore
         Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
-        ValidMask: T.Tensor(indices_shape, indices_dtype),  # type: ignore
         Lse: T.Tensor(lse_shape, accum_dtype),  # type: ignore
         Delta: T.Tensor(delta_shape, accum_dtype),  # type: ignore
         dQ: T.Tensor(q_shape, dtype),  # type: ignore
-        dKV: T.Tensor(kv_shape, accum_dtype),  # type: ignore
-        dAttnSink: T.Tensor(attn_sink_shape, accum_dtype),  # type: ignore
+        dKV: T.Tensor(dkv_shape, accum_dtype),  # type: ignore
     ):
         with T.Kernel(S, B, NH, threads=threads) as (s_i, by, bz):
             Q_shared = T.alloc_shared([block_H, D], dtype)
@@ -618,9 +718,8 @@ def bwd_64h(
             dP_shared_cast = T.alloc_shared([block_H, BS], dtype)
             dQ_shared = T.alloc_shared([block_H, D], dtype)
 
-            valid_shared = T.alloc_shared([BS], indices_dtype)
-            idx_shared = T.alloc_shared([BS], indices_dtype)
-            valid_flag = T.alloc_shared([1], indices_dtype)
+            valid = T.alloc_fragment([BS], "bool")
+            safe_indices = T.alloc_fragment([BS], indices_dtype)
 
             acc_p = T.alloc_fragment([block_H, BS], accum_dtype)
             acc_dp = T.alloc_fragment([block_H, BS], accum_dtype)
@@ -633,104 +732,91 @@ def bwd_64h(
             T.clear(acc_dq)
 
             for i_i in T.Pipelined(NS, num_stages=num_stages):
-                T.clear(valid_flag)
                 for bi_i in T.Parallel(BS):
-                    v = ValidMask[by, s_i, i_i * BS + bi_i]
-                    valid_shared[bi_i] = v
-                    idx_shared[bi_i] = Indices[by, s_i, i_i * BS + bi_i]
-                    if v != 0:
-                        valid_flag[0] = 1
+                    idx = Indices[by, s_i, i_i * BS + bi_i]
+                    valid[bi_i] = (idx >= 0) & (idx < S_kv)
+                    safe_indices[bi_i] = T.if_then_else(valid[bi_i], idx, 0)
 
-                if valid_flag[0] != 0:
+                for bi_i, d_i in T.Parallel(BS, D):
+                    KV_shared[bi_i, d_i] = KV[by, safe_indices[bi_i], d_i]
+
+                T.gemm(
+                    Q_shared,
+                    KV_shared,
+                    acc_p,
+                    transpose_B=True,
+                    policy=T.GemmWarpPolicy.FullCol,
+                    clear_accum=True,
+                )
+                for h_i, bi_i in T.Parallel(block_H, BS):
+                    acc_p[h_i, bi_i] = T.if_then_else(
+                        valid[bi_i],
+                        T.exp2(
+                            acc_p[h_i, bi_i] * sm_scale_mul_reciprocal_log2
+                            - Lse[by, s_i, bz * block_H + h_i]
+                        ),
+                        0.0,
+                    )
+                T.copy(acc_p, P_shared_cast)
+
+                T.gemm(
+                    dO_shared,
+                    KV_shared,
+                    acc_dp,
+                    transpose_B=True,
+                    policy=T.GemmWarpPolicy.FullCol,
+                    clear_accum=True,
+                )
+                for h_i, bi_i in T.Parallel(block_H, BS):
+                    acc_dp[h_i, bi_i] = (
+                        acc_p[h_i, bi_i]
+                        * (acc_dp[h_i, bi_i] - Delta[by, s_i, bz * block_H + h_i])
+                        * sm_scale
+                    )
+                T.copy(acc_dp, dP_shared_cast)
+
+                # dQ += dP @ KV directly into acc_dq
+                T.gemm(
+                    dP_shared_cast,
+                    KV_shared,
+                    acc_dq,
+                    policy=T.GemmWarpPolicy.FullCol,
+                )
+
+                # dKV += dP^T @ Q + P^T @ dO
+                T.gemm(
+                    dP_shared_cast,
+                    Q_shared,
+                    acc_dkv,
+                    transpose_A=True,
+                    policy=T.GemmWarpPolicy.FullCol,
+                    clear_accum=True,
+                )
+                T.gemm(
+                    P_shared_cast,
+                    dO_shared,
+                    acc_dkv,
+                    transpose_A=True,
+                    policy=T.GemmWarpPolicy.FullCol,
+                )
+
+                for s in range(split_store):
                     for bi_i, d_i in T.Parallel(BS, D):
-                        KV_shared[bi_i, d_i] = KV[by, idx_shared[bi_i], d_i]
-
-                    T.gemm(
-                        Q_shared,
-                        KV_shared,
-                        acc_p,
-                        transpose_B=True,
-                        policy=T.GemmWarpPolicy.FullCol,
-                        clear_accum=True,
-                    )
-                    for h_i, bi_i in T.Parallel(block_H, BS):
-                        acc_p[h_i, bi_i] = T.if_then_else(
-                            valid_shared[bi_i] != 0,
-                            T.exp2(
-                                acc_p[h_i, bi_i] * sm_scale_mul_reciprocal_log2
-                                - Lse[by, s_i, bz * block_H + h_i]
-                            ),
-                            0.0,
-                        )
-                    T.copy(acc_p, P_shared_cast)
-
-                    T.gemm(
-                        dO_shared,
-                        KV_shared,
-                        acc_dp,
-                        transpose_B=True,
-                        policy=T.GemmWarpPolicy.FullCol,
-                        clear_accum=True,
-                    )
-                    for h_i, bi_i in T.Parallel(block_H, BS):
-                        acc_dp[h_i, bi_i] = (
-                            acc_p[h_i, bi_i]
-                            * (acc_dp[h_i, bi_i] - Delta[by, s_i, bz * block_H + h_i])
-                            * sm_scale
-                        )
-                    T.copy(acc_dp, dP_shared_cast)
-
-                    # dQ += dP @ KV directly into acc_dq
-                    T.gemm(
-                        dP_shared_cast,
-                        KV_shared,
-                        acc_dq,
-                        policy=T.GemmWarpPolicy.FullCol,
-                    )
-
-                    # dKV += dP^T @ Q + P^T @ dO
-                    T.gemm(
-                        dP_shared_cast,
-                        Q_shared,
-                        acc_dkv,
-                        transpose_A=True,
-                        policy=T.GemmWarpPolicy.FullCol,
-                        clear_accum=True,
-                    )
-                    T.gemm(
-                        P_shared_cast,
-                        dO_shared,
-                        acc_dkv,
-                        transpose_A=True,
-                        policy=T.GemmWarpPolicy.FullCol,
-                    )
-
-                    for s in range(split_store):
-                        for bi_i, d_i in T.Parallel(BS, D):
-                            if bi_i < BS // split_store:
-                                src_i = bi_i + s * (BS // split_store)
-                                acc_dkv_shared[bi_i, d_i] = acc_dkv[src_i, d_i]
-
-                        for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
+                        if bi_i < BS // split_store:
                             src_i = bi_i + s * (BS // split_store)
-                            if valid_shared[src_i] != 0:
-                                T.atomic_addx4(
-                                    dKV[by, idx_shared[src_i], d_i * 4],
-                                    acc_dkv_shared[bi_i, d_i * 4],
-                                )
+                            acc_dkv_shared[bi_i, d_i] = acc_dkv[src_i, d_i]
+
+                    for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
+                        src_i = bi_i + s * (BS // split_store)
+                        idx = Indices[by, s_i, i_i * BS + src_i]
+                        if (idx >= 0) & (idx < S_kv):
+                            T.atomic_addx4(
+                                dKV[by, s_i % dkv_splits, idx, d_i * 4],
+                                acc_dkv_shared[bi_i, d_i * 4],
+                            )
 
             T.copy(acc_dq, dQ_shared)
             T.copy(dQ_shared, dQ[by, s_i, bz * block_H : (bz + 1) * block_H, :D])
-
-            for h_i in T.Parallel(block_H):
-                T.atomic_add(
-                    dAttnSink[bz * block_H + h_i],
-                    -Delta[by, s_i, bz * block_H + h_i]
-                    * T.exp2(
-                        AttnSink[bz * block_H + h_i] * 1.44269504
-                        - Lse[by, s_i, bz * block_H + h_i]
-                    ),
-                )
 
     return sparse_mqa_bwd_64h_kernel
 
@@ -761,41 +847,51 @@ def sparse_mqa_bwd_fast_64h_interface(
         )
         topk_idxs = torch.cat([topk_idxs, pad], dim=-1).contiguous()
         topk = padded_topk
-
-    valid_mask = ((topk_idxs >= 0) & (topk_idxs < S_kv)).to(torch.int32).contiguous()
-    safe_idxs = topk_idxs.clamp(min=0, max=S_kv - 1).to(torch.int32).contiguous()
+    elif topk_idxs.dtype != torch.int32:
+        topk_idxs = topk_idxs.to(torch.int32).contiguous()
 
     padded_H = max(tilelang.math.next_power_of_2(H), 16)
     block_H = min(64, padded_H)
     threads = _bwd_threads_for_heads(block_H)
+    dkv_splits = _DKV_SPLITS
 
-    dkv = torch.zeros_like(kv, dtype=torch.float32)
-    d_attn_sink = torch.zeros_like(attn_sink)
+    do_c = do.contiguous()
+    dkv_split = torch.zeros(
+        (B, dkv_splits, S_kv, D), device=kv.device, dtype=torch.float32
+    )
+    if _needs_sm100_compat(q.device):
+        _ensure_sm103_compat()
+
     with preserve_tilelang_env():
         preprocess_kernel = preprocess_o_do(H, D, dtype=dtype)
-        postprocess_kernel = postprocess(D, dtype=dtype)
+        postprocess_kernel = postprocess_split(D, dkv_splits=dkv_splits, dtype=dtype)
         bwd_kernel = bwd_64h(
             H,
             D,
             topk,
             sm_scale,
+            dkv_splits=dkv_splits,
             block_size=block_size,
             threads=threads,
             dtype=dtype,
         )
-        delta = preprocess_kernel(o, do.contiguous())
+        delta = preprocess_kernel(o, do_c)
         dq = bwd_kernel(
             q,
             kv,
-            do.contiguous(),
-            attn_sink,
-            safe_idxs,
-            valid_mask,
+            do_c,
+            topk_idxs,
             lse,
             delta,
-            dkv,
-            d_attn_sink,
+            dkv_split,
         )
-        dkv = postprocess_kernel(dkv)
+        dkv = postprocess_kernel(dkv_split)
+
+    # dAttnSink[h] = -sum_{b,s}(Delta[b,s,h] * p_sink[b,s,h]) with zero global atomics.
+    p_sink = torch.exp2(
+        attn_sink.to(dtype=torch.float32, device=lse.device).view(1, 1, H) * _LOG2_E
+        - lse
+    )
+    d_attn_sink = (-(delta * p_sink).sum(dim=(0, 1))).to(attn_sink.dtype)
 
     return dq, dkv, d_attn_sink

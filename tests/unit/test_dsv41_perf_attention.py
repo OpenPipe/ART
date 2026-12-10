@@ -770,8 +770,31 @@ def test_cudnn_dsa_wrapper_parity_with_sink_padding_and_fallback(
     assert mock_dsa.fwd_calls == 1
     _assert_parity(out_tl_pref, out_ref_bf16)
 
-    # When cuDNN is absent, `auto` AND `cudnn` must fall back cleanly without raising!
+    # When cuDNN < 1.29 (e.g., cudnn 1.27.0 with pygraph.sdpa but no cudnn.DSA),
+    # probe must return None and both `auto` and `cudnn` must fall back cleanly!
+    class _FakeCudnn127:
+        __version__ = "1.27.0"
+
+        class pygraph:
+            def sdpa(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def sdpa_backward(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+    orig_import = dsv41_attn_mod.importlib.import_module
+
+    def _import_cudnn_127(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "cudnn":
+            return _FakeCudnn127()
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA_PROBED", False)
     monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA", None)
+    monkeypatch.setattr(dsv41_attn_mod.importlib, "import_module", _import_cudnn_127)
+    assert not is_cudnn_sparse_attention_available(
+        q_ref.device, head_dim=D, num_heads=H
+    )
     for mode in ("auto", "cudnn"):
         monkeypatch.setenv(DSV41_ATTN_BACKEND_ENV, mode)
         out_fb = sparse_mqa_attention(

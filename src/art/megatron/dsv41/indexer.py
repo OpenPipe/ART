@@ -314,8 +314,9 @@ def _ensure_triton_dual_rope() -> bool:
         if INVERSE:
             sn = -sn
 
-        even_idx = (NOPE_DIM + 2 * p_offs).to(_tl.int64)
-        odd_idx = (NOPE_DIM + 2 * p_offs + 1).to(_tl.int64)
+        rope_offs = _tl.arange(0, 2 * BLOCK_HALF)
+        rope_mask = rope_offs < (2 * HALF_ROPE)
+        rope_idx = (NOPE_DIM + rope_offs).to(_tl.int64)
 
         for dh in _tl.static_range(0, BLOCK_H):
             h = pid_h_blk * BLOCK_H + dh
@@ -329,16 +330,14 @@ def _ensure_triton_dual_rope() -> bool:
                         n_i64 = n_offs.to(_tl.int64)
                         vals = _tl.load(x_ptr + x_row + n_i64 * sx_d, mask=n_mask)
                         _tl.store(y_ptr + y_row + n_i64, vals, mask=n_mask)
-                x_even = _tl.load(
-                    x_ptr + x_row + even_idx * sx_d, mask=p_mask, other=0.0
+                x_pair = _tl.load(
+                    x_ptr + x_row + rope_idx * sx_d, mask=rope_mask, other=0.0
                 ).to(_tl.float32)
-                x_odd = _tl.load(
-                    x_ptr + x_row + odd_idx * sx_d, mask=p_mask, other=0.0
-                ).to(_tl.float32)
+                x_even, x_odd = _tl.split(_tl.reshape(x_pair, (BLOCK_HALF, 2)))
                 out_even = (x_even * c - x_odd * sn).to(y_ptr.dtype.element_ty)
                 out_odd = (x_even * sn + x_odd * c).to(y_ptr.dtype.element_ty)
-                _tl.store(y_ptr + y_row + even_idx, out_even, mask=p_mask)
-                _tl.store(y_ptr + y_row + odd_idx, out_odd, mask=p_mask)
+                out_pair = _tl.reshape(_tl.join(out_even, out_odd), (2 * BLOCK_HALF,))
+                _tl.store(y_ptr + y_row + rope_idx, out_pair, mask=rope_mask)
 
     _TRITON_DUAL_ROPE_KERNEL = _dsv41_dual_rope_kernel
     _TRITON_NEXT_POW2 = _triton.next_power_of_2
@@ -389,7 +388,7 @@ def _launch_dsv41_dual_rope_triton(
 
     block_half = max(16, int(_TRITON_NEXT_POW2(half_rope)))
     block_nope = (
-        min(256, max(16, int(_TRITON_NEXT_POW2(nope_dim)))) if nope_dim > 0 else 16
+        min(512, max(16, int(_TRITON_NEXT_POW2(nope_dim)))) if nope_dim > 0 else 16
     )
     block_h = 4 if H >= 4 else 1
     grid = (B * S, int(_TRITON_CDIV(H, block_h)))
