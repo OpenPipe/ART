@@ -2227,7 +2227,9 @@ class Glm53KdaSelfAttention(MegatronModule):
             .contiguous()
             .view(batch, seq_len, self.local_num_heads, self.head_dim)
         )
-        beta = torch.sigmoid(b_logits.transpose(0, 1).float()).to(dtype).contiguous()
+        # FP32 like vLLM's FlashKDA / fused recurrent kernels, which sigmoid the BF16
+        # logits in FP32 and never round beta to BF16; FLA's KDA kernels take FP32 beta.
+        beta = torch.sigmoid(b_logits.transpose(0, 1).float()).contiguous()
         gate = (
             g_b.transpose(0, 1)
             .contiguous()
@@ -2269,7 +2271,10 @@ class Glm53KdaSelfAttention(MegatronModule):
         g_raw = (
             hidden_states.new_zeros((1, 0, self.local_num_heads, self.head_dim)) + zero
         )
-        beta = hidden_states.new_zeros((1, 0, self.local_num_heads)) + zero
+        beta = (
+            hidden_states.new_zeros((1, 0, self.local_num_heads), dtype=torch.float32)
+            + zero
+        )
         gate = (
             hidden_states.new_zeros((1, 0, self.local_num_heads, self.head_dim)) + zero
         )

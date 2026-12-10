@@ -1518,3 +1518,49 @@ def test_glm53_kda_and_mla_refuse_missing_attention_bias_under_cp_or_prefix_tree
             hidden,
             attention_bias=SimpleNamespace(group_ids=torch.zeros(1, 4)),
         )
+
+
+def test_glm53_kda_beta_stays_fp32_like_vllm_flashkda() -> None:
+    """vLLM sigmoids the BF16 beta logits in FP32 and never rounds beta to BF16."""
+    pytest.importorskip("megatron.core")
+    from art.megatron.glm53 import kda_cp
+
+    heads, head_dim, seq, hidden = 2, 4, 3, 8
+    torch.manual_seed(0)
+    b_logits = torch.randn(seq, 1, heads).to(torch.bfloat16)
+
+    def proj(width: int) -> Any:
+        return lambda x: (
+            torch.zeros(x.shape[0], x.shape[1], width, dtype=x.dtype),
+            None,
+        )
+
+    fake = SimpleNamespace(
+        q_proj=proj(heads * head_dim),
+        k_proj=proj(heads * head_dim),
+        v_proj=proj(heads * head_dim),
+        b_proj=lambda x: (b_logits, None),
+        f_a_proj=proj(head_dim),
+        f_b_proj=proj(heads * head_dim),
+        g_a_proj=proj(head_dim),
+        g_b_proj=proj(heads * head_dim),
+        q_lora=None,
+        k_lora=None,
+        v_lora=None,
+        b_lora=None,
+        f_a_lora=None,
+        f_b_lora=None,
+        g_a_lora=None,
+        g_b_lora=None,
+        local_num_heads=heads,
+        head_dim=head_dim,
+    )
+    hidden_states = torch.zeros(seq, 1, hidden, dtype=torch.bfloat16)
+    qkv, _, beta, _ = kda_cp.Glm53KdaSelfAttention._project_inputs(
+        cast(Any, fake), hidden_states
+    )
+    assert qkv.dtype == torch.bfloat16
+    assert beta.dtype == torch.float32
+    torch.testing.assert_close(
+        beta, torch.sigmoid(b_logits.float()).transpose(0, 1), rtol=0, atol=0
+    )
