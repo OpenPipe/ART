@@ -634,7 +634,6 @@ def postprocess_split(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: True,
     },
 )
 def bwd_64h(
@@ -716,10 +715,9 @@ def bwd_64h(
 
             P_shared_cast = T.alloc_shared([block_H, BS], dtype)
             dP_shared_cast = T.alloc_shared([block_H, BS], dtype)
-            dQ_shared = T.alloc_shared([block_H, D], dtype)
 
-            valid = T.alloc_fragment([BS], "bool")
-            safe_indices = T.alloc_fragment([BS], indices_dtype)
+            valid_shared = T.alloc_shared([BS], indices_dtype)
+            safe_indices = T.alloc_shared([BS], indices_dtype)
 
             acc_p = T.alloc_fragment([block_H, BS], accum_dtype)
             acc_dp = T.alloc_fragment([block_H, BS], accum_dtype)
@@ -734,8 +732,9 @@ def bwd_64h(
             for i_i in T.Pipelined(NS, num_stages=num_stages):
                 for bi_i in T.Parallel(BS):
                     idx = Indices[by, s_i, i_i * BS + bi_i]
-                    valid[bi_i] = (idx >= 0) & (idx < S_kv)
-                    safe_indices[bi_i] = T.if_then_else(valid[bi_i], idx, 0)
+                    is_valid = (idx >= 0) & (idx < S_kv)
+                    valid_shared[bi_i] = T.if_then_else(is_valid, 1, 0)
+                    safe_indices[bi_i] = T.if_then_else(is_valid, idx, 0)
 
                 for bi_i, d_i in T.Parallel(BS, D):
                     KV_shared[bi_i, d_i] = KV[by, safe_indices[bi_i], d_i]
@@ -750,7 +749,7 @@ def bwd_64h(
                 )
                 for h_i, bi_i in T.Parallel(block_H, BS):
                     acc_p[h_i, bi_i] = T.if_then_else(
-                        valid[bi_i],
+                        valid_shared[bi_i] != 0,
                         T.exp2(
                             acc_p[h_i, bi_i] * sm_scale_mul_reciprocal_log2
                             - Lse[by, s_i, bz * block_H + h_i]
@@ -808,15 +807,13 @@ def bwd_64h(
 
                     for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
                         src_i = bi_i + s * (BS // split_store)
-                        idx = Indices[by, s_i, i_i * BS + src_i]
-                        if (idx >= 0) & (idx < S_kv):
+                        if valid_shared[src_i] != 0:
                             T.atomic_addx4(
-                                dKV[by, s_i % dkv_splits, idx, d_i * 4],
+                                dKV[by, s_i % dkv_splits, safe_indices[src_i], d_i * 4],
                                 acc_dkv_shared[bi_i, d_i * 4],
                             )
 
-            T.copy(acc_dq, dQ_shared)
-            T.copy(dQ_shared, dQ[by, s_i, bz * block_H : (bz + 1) * block_H, :D])
+            T.copy(acc_dq, dQ[by, s_i, bz * block_H : (bz + 1) * block_H, :D])
 
     return sparse_mqa_bwd_64h_kernel
 
