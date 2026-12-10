@@ -101,6 +101,68 @@ def test_bf16_silu_matches_materialized_activation(
             assert torch.count_nonzero(candidate[name]) == 0
 
 
+def test_silu_fp32_rounds_once_like_vllm_conv() -> None:
+    """`silu_fp32` applies SiLU to the FP32 conv sum and rounds to BF16 once."""
+    inputs = _packed_inputs(
+        lengths=(1, 2, 5, 127, 128, 129),
+        channels=33,
+        kernel_width=4,
+        has_bias=True,
+        seed=3,
+    )
+    conv_in, cu, initial, weight, _bias, out_grad, final_grad = (
+        value.to(torch.bfloat16) if value.is_floating_point() else value
+        for value in inputs
+        if value is not None
+    )
+    reference = _run_packed_reference(
+        conv_in.float(),
+        cu,
+        initial.float(),
+        weight.float(),
+        None,
+        out_grad.float(),
+        final_grad.float(),
+        activation="silu",
+    )
+    candidate = _run_packed_fused(
+        conv_in, cu, initial, weight, None, out_grad, final_grad, activation="silu_fp32"
+    )
+    expected = reference["out"]
+    assert expected is not None
+    actual = candidate["out"]
+    assert actual is not None and actual.dtype == torch.bfloat16
+    # One rounding of the FP32 result; FMA contraction order may move a rare tie.
+    mismatch = (actual.float() != expected.to(torch.bfloat16).float()).float().mean()
+    assert float(mismatch) <= 1e-3
+    for name in ("conv_in_grad", "conv_initial_grad", "weight_grad"):
+        exp_grad, got_grad = reference[name], candidate[name]
+        assert exp_grad is not None and got_grad is not None
+        torch.testing.assert_close(got_grad.float(), exp_grad, rtol=2e-2, atol=2e-2)
+
+    # Exact BF16 operands summing to 1 + 1/256 (a BF16 rounding tie): `silu` rounds the
+    # sum to 1.0 first, `silu_fp32` does not.
+    tie = [torch.ones_like(conv_in), cu, torch.ones_like(initial)]
+    tie_weight = weight.new_tensor([1, 1 / 256, -1, 1]).expand_as(weight).contiguous()
+    boundary, _ = packed_varlen_causal_conv(
+        tie[0], cu, tie[2], tie_weight, None, activation="silu", output_final_state=True
+    )
+    fp32, _ = packed_varlen_causal_conv(
+        tie[0],
+        cu,
+        tie[2],
+        tie_weight,
+        None,
+        activation="silu_fp32",
+        output_final_state=True,
+    )
+    one_rounding = F.silu(torch.tensor(1 + 1 / 256, device="cuda")).to(torch.bfloat16)
+    two_roundings = F.silu(torch.tensor(1.0, device="cuda")).to(torch.bfloat16)
+    assert one_rounding != two_roundings
+    assert bool((fp32 == one_rounding).all())
+    assert bool((boundary == two_roundings).all())
+
+
 def test_packed_varlen_causal_conv_supports_unit_kernel() -> None:
     _run_packed_case(
         lengths=(1, 5),

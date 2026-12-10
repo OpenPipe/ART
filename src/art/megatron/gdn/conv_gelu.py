@@ -11,9 +11,14 @@ import triton.language as tl
 
 class PackedConvActivation(IntEnum):
     NONE = 0
+    # BF16 inputs: rounds the FP32 conv sum to BF16 before SiLU, like an unfused
+    # BF16 conv followed by `F.silu`.
     SILU = 1
     SWISH = 1
     GELU = 2
+    # SiLU of the FP32 conv sum, rounded to the output dtype once, like vLLM's
+    # `causal_conv1d_fn` / KDA planar conv kernels.
+    SILU_FP32 = 3
 
 
 @triton.jit
@@ -32,7 +37,7 @@ def _gelu_grad(x):
 def _apply_activation(x, ACTIVATION: tl.constexpr):
     if ACTIVATION == 0:
         return x
-    if ACTIVATION == 1:
+    if ACTIVATION == 1 or ACTIVATION == 3:
         sigmoid = tl.sigmoid(x)
         return x * sigmoid
     return _gelu(x)
@@ -42,7 +47,7 @@ def _apply_activation(x, ACTIVATION: tl.constexpr):
 def _activation_grad(x, ACTIVATION: tl.constexpr):
     if ACTIVATION == 0:
         return x * 0.0 + 1.0
-    if ACTIVATION == 1:
+    if ACTIVATION == 1 or ACTIVATION == 3:
         sigmoid = tl.sigmoid(x)
         return sigmoid + x * sigmoid * (1.0 - sigmoid)
     return _gelu_grad(x)
@@ -778,11 +783,13 @@ def _activation_code(activation: str | PackedConvActivation) -> int:
         return int(PackedConvActivation.NONE)
     if activation_key in ("silu", "swish"):
         return int(PackedConvActivation.SILU)
+    if activation_key == "silu_fp32":
+        return int(PackedConvActivation.SILU_FP32)
     if activation_key == "gelu":
         return int(PackedConvActivation.GELU)
     raise ValueError(
         "packed varlen causal conv activation must be one of "
-        "'none', 'silu', 'swish', or 'gelu'; got "
+        "'none', 'silu', 'swish', 'silu_fp32', or 'gelu'; got "
         f"{activation!r}"
     )
 

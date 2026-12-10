@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+import re
 from typing import Any, cast
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
@@ -15,7 +16,10 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.conversion.utils import get_module_and_param_from_name
+from megatron.bridge.models.conversion.utils import (
+    get_module_and_param_from_name,
+    unwrap_model,
+)
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -40,6 +44,12 @@ from art.megatron.runtime.bridge_runtime import scatter_raw_tensor_to_tp
 
 _LLM = "model.llm"
 _EXPERT_SUFFIXES = (".mlp.experts.w13_weight", ".mlp.experts.w2_weight")
+_EXPERT_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.mlp\.experts\.")
+
+
+def _layer_idx_from_hf_expert_key(hf_key: str) -> int | None:
+    match = _EXPERT_LAYER_IDX_RE.search(hf_key)
+    return int(match.group(1)) if match is not None else None
 
 
 def _detect_expert_format(
@@ -168,6 +178,8 @@ def _load_frozen_quant_expert(
     )
     global_expert = int(extract_expert_number_from_param(mapping.megatron_param))
     local_expert = global_expert % int(linear_mod.num_gemms)
+    weight_buf = getattr(linear_mod, "_weight_q", None)
+    weight_target = weight_buf[local_expert] if weight_buf is not None else target_param
 
     payload: _QuantExpertPayload | None = None
     if hf_weights is not None:
@@ -223,7 +235,7 @@ def _load_frozen_quant_expert(
             denom_val = mapping.broadcast_tensor_to_tp_ranks(denom_val, src_rank=0)
         denom_buf.copy_(denom_val, non_blocking=True)
 
-    return scatter_raw_tensor_to_tp(mapping, w_splits, target_param)
+    return scatter_raw_tensor_to_tp(mapping, w_splits, weight_target)
 
 
 class _FrozenQuantExpertMappingMixin:
@@ -623,17 +635,81 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         provider.art_num_route_layers = spec.num_layer_visits
         return provider
 
-    def mapping_registry(self) -> MegatronMappingRegistry:
-        spec = getattr(self, "_inkling2_spec", None)
-        if spec is None:
-            if getattr(self, "hf_config", None) is None:
-                raise ValueError(
-                    "Inkling 2 mapping_registry requires provider_bridge or hf_config"
+    def _resolve_spec_and_quant(
+        self,
+        *,
+        hf_pretrained: Any = None,
+        megatron_model: Any = None,
+    ) -> tuple[Inkling2TextSpec, bool]:
+        if megatron_model is not None:
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
+            )
+            unwrapped = unwrap_model(chunks)
+            first = unwrapped[0] if isinstance(unwrapped, list) else unwrapped
+            model_cfg = getattr(first, "config", None)
+            model_spec = getattr(model_cfg, "inkling2_spec", None)
+            if isinstance(model_spec, Inkling2TextSpec):
+                quant_experts = bool(
+                    getattr(
+                        model_cfg,
+                        "inkling2_quant_experts",
+                        inkling2_quant_experts_enabled(),
+                    )
                 )
-            spec = parse_inkling2_text_spec(self.hf_config)
+                return model_spec, quant_experts
+
+        spec = getattr(self, "_inkling2_spec", None)
         quant_experts = bool(
             getattr(self, "_inkling2_quant_experts", inkling2_quant_experts_enabled())
         )
+        if spec is not None:
+            return spec, quant_experts
+
+        hp = (
+            hf_pretrained
+            if hf_pretrained is not None
+            else getattr(self, "hf_pretrained", None)
+        )
+        hf_config = (
+            getattr(hp, "config", None)
+            if hp is not None
+            else getattr(self, "hf_config", None)
+        )
+        if hf_config is None:
+            raise ValueError(
+                "Inkling 2 mapping_registry requires provider_bridge, hf_pretrained, or hf_config"
+            )
+        spec = parse_inkling2_text_spec(hf_config)
+        if hp is not None:
+            layer_formats = _extract_hf_quant_formats(hp, spec)
+            spec = replace(spec, expert_quant_by_layer=layer_formats)
+        return spec, quant_experts
+
+    def build_conversion_tasks(
+        self,
+        hf_pretrained: Any,
+        megatron_model: Any,
+        weight_dtype: torch.dtype | None = None,
+    ) -> Any:
+        # `AutoBridge._model_bridge` instantiates a fresh bridge per access, so
+        # `provider_bridge()` state is not preserved onto the loader instance.
+        # Sync the spec and quant toggle from `megatron_model` / `hf_pretrained`
+        # before `mapping_registry()` and `maybe_modify_loaded_hf_weight()` run.
+        spec, quant_experts = self._resolve_spec_and_quant(
+            hf_pretrained=hf_pretrained,
+            megatron_model=megatron_model,
+        )
+        self._inkling2_spec = spec
+        self._inkling2_quant_experts = quant_experts
+        return super().build_conversion_tasks(
+            hf_pretrained,
+            megatron_model,
+            weight_dtype=weight_dtype,
+        )
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        spec, quant_experts = self._resolve_spec_and_quant()
         return _inkling2_mapping_registry(spec, quant_experts=quant_experts)
 
     def _all_hf_keys(self, hf_state_dict: Mapping[str, Any]) -> frozenset[str]:
@@ -680,6 +756,13 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         quant_experts = bool(
             getattr(self, "_inkling2_quant_experts", inkling2_quant_experts_enabled())
         )
+        cached_spec = getattr(self, "_inkling2_spec", None)
+        if quant_experts and isinstance(cached_spec, Inkling2TextSpec):
+            layer_idx = _layer_idx_from_hf_expert_key(hf_param)
+            if layer_idx is not None and cached_spec.quant_format_for_layer(
+                layer_idx
+            ) not in ("nvfp4", "mxfp8"):
+                quant_experts = False
         all_keys = self._all_hf_keys(hf_state_dict)
         fmt = _detect_expert_format(hf_param, all_keys)
         weight = hf_state_dict[hf_param]

@@ -2227,7 +2227,9 @@ class Glm53KdaSelfAttention(MegatronModule):
             .contiguous()
             .view(batch, seq_len, self.local_num_heads, self.head_dim)
         )
-        beta = torch.sigmoid(b_logits.transpose(0, 1).float()).to(dtype).contiguous()
+        # FP32 like vLLM's FlashKDA / fused recurrent kernels, which sigmoid the BF16
+        # logits in FP32 and never round beta to BF16; FLA's KDA kernels take FP32 beta.
+        beta = torch.sigmoid(b_logits.transpose(0, 1).float()).contiguous()
         gate = (
             g_b.transpose(0, 1)
             .contiguous()
@@ -2269,7 +2271,10 @@ class Glm53KdaSelfAttention(MegatronModule):
         g_raw = (
             hidden_states.new_zeros((1, 0, self.local_num_heads, self.head_dim)) + zero
         )
-        beta = hidden_states.new_zeros((1, 0, self.local_num_heads)) + zero
+        beta = (
+            hidden_states.new_zeros((1, 0, self.local_num_heads), dtype=torch.float32)
+            + zero
+        )
         gate = (
             hidden_states.new_zeros((1, 0, self.local_num_heads, self.head_dim)) + zero
         )
@@ -2318,7 +2323,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                 conv_initial,
                 conv_w,
                 None,
-                activation=PackedConvActivation.SILU,
+                activation=PackedConvActivation.SILU_FP32,
                 output_final_state=conv_output_final_state,
             )
         else:
@@ -2467,7 +2472,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                 conv_initial,
                 conv_w,
                 None,
-                activation=PackedConvActivation.SILU,
+                activation=PackedConvActivation.SILU_FP32,
                 output_final_state=conv_output_final_state,
             )
         else:
@@ -2837,11 +2842,12 @@ class Glm53KdaSelfAttention(MegatronModule):
         conv_w = torch.cat(
             (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight), dim=0
         )
+        # SiLU of the FP32 conv sum, rounded once, like vLLM's KDA conv kernels.
         mixed = (
             F.silu(
                 F.conv1d(
-                    qkv.transpose(1, 2).to(conv_w.dtype),
-                    conv_w,
+                    qkv.transpose(1, 2).float(),
+                    conv_w.float(),
                     padding=self.conv_kernel_size - 1,
                     groups=3 * self.local_qkv_dim,
                 )[:, :, :seq_len]
