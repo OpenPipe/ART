@@ -29,6 +29,10 @@ from torch import Tensor, nn
 
 from art.megatron.dsv41.mxfp4_experts import _scale_to_fp32
 from art.megatron.dsv41.spec import Dsv41Config
+from art.megatron.prefix_tree import (
+    parse_prefix_tree_row,
+    prefix_tree_row_predecessors,
+)
 
 _DEAD_TOKEN = -1
 _SENTINEL = "\ue000"
@@ -78,7 +82,7 @@ def build_compressed_token_map(tokenizer: Any) -> tuple[np.ndarray, int]:
     HuggingFace fast tokenizer (`tokenizer.backend_tokenizer`) or a raw
     `tokenizers.Tokenizer` instance.
     """
-    from tokenizers import Regex, normalizers
+    from tokenizers import Regex, Tokenizer, normalizers
 
     normalizer = normalizers.Sequence(
         [
@@ -93,6 +97,8 @@ def build_compressed_token_map(tokenizer: Any) -> tuple[np.ndarray, int]:
         ]
     )
 
+    if isinstance(tokenizer, (str, Path)):
+        tokenizer = Tokenizer.from_file(str(tokenizer))
     backend = getattr(tokenizer, "backend_tokenizer", tokenizer)
     vocab_size = (
         int(backend.get_vocab_size(with_added_tokens=True))
@@ -211,10 +217,10 @@ def _build_prefix_tree_prev_indices(
 ) -> np.ndarray:
     """Compute `[seq_len, max_ngram_size]` ancestor physical positions (or -1).
 
-    For packed sequences (`group_ids`, `parent_ids`), walking back `shift` tokens
-    follows the parent segment's tail when crossing a segment boundary, and stops
-    at `-1` at any root segment (`parent_id < 0`), guaranteeing strict zero
-    cross-sequence n-gram leakage!
+    For packed sequences (`group_ids`, `parent_ids`), delegates parsing to ART's
+    canonical `parse_prefix_tree_row` and walks back `shift` tokens across
+    segment boundaries via `prefix_tree_row_predecessors`, stopping at `-1` at
+    any root segment or padding token.
     """
     prev = np.full((seq_len, max_ngram_size), -1, dtype=np.int64)
     if seq_len == 0:
@@ -226,33 +232,17 @@ def _build_prefix_tree_prev_indices(
             prev[:, shift] = np.where(shifted >= 0, shifted, -1)
         return prev
 
-    # Identify each segment's start and end physical indices.
-    g = np.asarray(group_ids, dtype=np.int64).reshape(-1)
-    p = (
-        np.asarray(parent_ids, dtype=np.int64).reshape(-1)
+    g_t = torch.as_tensor(np.asarray(group_ids, dtype=np.int64).reshape(-1))
+    p_t = (
+        torch.as_tensor(np.asarray(parent_ids, dtype=np.int64).reshape(-1))
         if parent_ids is not None
-        else np.full_like(g, -1)
+        else g_t
     )
-    seg_end: dict[int, int] = {}
-    seg_parent: dict[int, int] = {}
-    for idx in range(seq_len):
-        gid = int(g[idx])
-        seg_end[gid] = idx
-        if gid not in seg_parent:
-            seg_parent[gid] = int(p[idx])
+    row = parse_prefix_tree_row(group_ids=g_t, parent_ids=p_t)
+    step1 = prefix_tree_row_predecessors(row, seq_len=seq_len).numpy()
 
-    # Build 1-step predecessor table, then iterate for shift = 1..max_ngram_size-1.
-    step1 = np.full(seq_len, -1, dtype=np.int64)
-    for idx in range(seq_len):
-        if idx > 0 and g[idx] == g[idx - 1]:
-            step1[idx] = idx - 1
-        else:
-            parent_gid = seg_parent[int(g[idx])]
-            step1[idx] = (
-                seg_end[parent_gid] if parent_gid >= 0 and parent_gid in seg_end else -1
-            )
-
-    prev[:, 0] = np.arange(seq_len, dtype=np.int64)
+    if row.valid_tokens > 0:
+        prev[: row.valid_tokens, 0] = np.arange(row.valid_tokens, dtype=np.int64)
     for shift in range(1, max_ngram_size):
         cur = prev[:, shift - 1]
         valid = cur >= 0

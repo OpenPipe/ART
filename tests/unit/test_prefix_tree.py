@@ -4,7 +4,10 @@ import pytest
 import torch
 
 from art.megatron.context_parallel.layout_index import TokenLayoutIndex
-from art.megatron.prefix_tree import parse_prefix_tree_row
+from art.megatron.prefix_tree import (
+    parse_prefix_tree_row,
+    prefix_tree_row_predecessors,
+)
 from art.megatron.prefix_tree_packing import prefix_tree_pack
 
 
@@ -51,6 +54,35 @@ def test_parse_prefix_tree_row_rejects_non_contiguous_group() -> None:
             group_ids=torch.tensor([1, 2, 1]),
             parent_ids=torch.tensor([1, 1, 1]),
         )
+
+
+def test_prefix_tree_row_predecessors_handles_roots_branches_and_padding() -> None:
+    # seg 0 (root, phys 0..2), seg 1 (child of 0, phys 3..4),
+    # seg 2 (child of 0, phys 5..6), seg 3 (independent root, phys 7..8),
+    # padding (-1, phys 9..10).
+    group_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 3, 3, -1, -1])
+    parent_ids = torch.tensor([0, 0, 0, 0, 0, 0, 0, 3, 3, -1, -1])
+    row = parse_prefix_tree_row(group_ids=group_ids, parent_ids=parent_ids)
+
+    step1 = prefix_tree_row_predecessors(row, seq_len=int(group_ids.numel()))
+    assert step1.tolist() == [-1, 0, 1, 2, 3, 2, 5, -1, 7, -1, -1]
+
+    # Also verify directly against prefix_tree_pack output.
+    pack = prefix_tree_pack(
+        (
+            torch.tensor([1, 2, 3, 8]),
+            torch.tensor([1, 2, 3, 9]),
+            torch.tensor([5, 6]),
+        ),
+        max_depth=2,
+    )
+    packed_row = parse_prefix_tree_row(
+        group_ids=pack.group_ids[0],
+        parent_ids=pack.parent_ids[0],
+    )
+    packed_step1 = prefix_tree_row_predecessors(packed_row)
+    # Root prefix [0..2]: [-1, 0, 1]; leaf 1 [3]: 2; leaf 2 [4]: 2; independent [5..6]: [-1, 5].
+    assert packed_step1.tolist() == [-1, 0, 1, 2, 2, -1, 5]
 
 
 def test_gdn_tree_parser_accepts_nested_tree() -> None:

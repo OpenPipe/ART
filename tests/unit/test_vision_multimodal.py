@@ -874,7 +874,7 @@ def test_glm5next_vision_sidecar_from_hf_pretrained_sets_sdpa_and_resolves_token
     assert fast_loaded_paths == [str(tmp_path)]
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
-    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
     assert cast(torch.Tensor, sidecar.vision_model.inv_freq).dtype == torch.float32
 
     # 2) Explicit _attn_implementation is preserved; image_*_token_id wins over vision_*_token_id.
@@ -1182,7 +1182,7 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
         assert type(sidecar.image_processor).__name__ == "Glm5NextImageProcessor"
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
-    assert all(p.dtype == torch.bfloat16 for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
     # transformers >= 5.26 renamed `rotary_pos_emb` -> `rotary_emb` on Glm5NextVisionModel.
     vision_rotary = getattr(
         cast(Any, sidecar.vision_model),
@@ -1191,6 +1191,15 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
     )
     assert vision_rotary is not None
     assert vision_rotary.inv_freq.dtype == torch.float32
+    # Block norm1/norm2 eps aligned to 1e-6 (matching vLLM); q/k/post norms remain 1e-5.
+    for block in cast(Any, sidecar.vision_model).blocks:
+        assert block.norm1.variance_epsilon == pytest.approx(1e-6)
+        assert block.norm2.variance_epsilon == pytest.approx(1e-6)
+        assert block.attn.q_norm.variance_epsilon == pytest.approx(1e-5)
+        assert block.attn.k_norm.variance_epsilon == pytest.approx(1e-5)
+    assert cast(
+        Any, sidecar.vision_model
+    ).post_layernorm.variance_epsilon == pytest.approx(1e-5)
 
     red_bytes, red_sha = _make_solid_png((255, 0, 0), size=(64, 64))
     blue_bytes, blue_sha = _make_solid_png((0, 0, 255), size=(64, 64))
@@ -1209,21 +1218,44 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
         grid_thw=(1, 8, 8),
     )
     encoded_image_counts: list[int] = []
+    seen_pixel_dtypes: list[torch.dtype] = []
+    seen_tf32_states: list[tuple[bool | None, bool | None]] = []
     orig_forward = sidecar.vision_model.forward
 
     def _counting_forward(pixel_values, *, grid_thw, **kwargs):
         encoded_image_counts.append(int(grid_thw.shape[0]))
+        seen_pixel_dtypes.append(pixel_values.dtype)
+        seen_tf32_states.append(
+            (
+                getattr(torch.backends.cuda.matmul, "allow_tf32", None),
+                getattr(torch.backends.cudnn, "allow_tf32", None),
+            )
+        )
         return orig_forward(pixel_values, grid_thw=grid_thw, **kwargs)
 
     sidecar.vision_model.forward = _counting_forward  # type: ignore[method-assign]
-    embeds = sidecar.encode_images(
-        [red_img] * 4 + [blue_img] * 4,
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-    )
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        embeds = sidecar.encode_images(
+            [red_img] * 4 + [blue_img] * 4,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
     assert sum(encoded_image_counts) == 2
+    assert seen_pixel_dtypes and all(dt == torch.float32 for dt in seen_pixel_dtypes)
+    assert seen_tf32_states and all(st == (False, False) for st in seen_tf32_states)
     assert embeds[red_sha].shape == (16, 32)
     assert embeds[blue_sha].shape == (16, 32)
+    assert embeds[red_sha].dtype == torch.bfloat16
+    assert embeds[blue_sha].dtype == torch.bfloat16
     assert not torch.equal(embeds[red_sha], embeds[blue_sha])
 
     wrong_grid_img = ImageInput(
@@ -1239,6 +1271,64 @@ def test_glm5next_vision_sidecar_real_hf_end_to_end(tmp_path: Path) -> None:
             device=torch.device("cpu"),
             dtype=torch.bfloat16,
         )
+
+
+def test_glm5next_block_norm_eps_alignment_and_ieee_fp32_context() -> None:
+    """Verify block norm1/norm2 alignment fails loudly on drift and TF32 restores on error."""
+    from art.megatron.vision import (
+        _align_glm5next_vision_block_norm_eps,
+        _ieee_fp32_compute,
+    )
+
+    good_blocks = [
+        SimpleNamespace(
+            norm1=SimpleNamespace(variance_epsilon=1e-5),
+            norm2=SimpleNamespace(variance_epsilon=1e-5),
+            attn=SimpleNamespace(
+                q_norm=SimpleNamespace(variance_epsilon=1e-5),
+                k_norm=SimpleNamespace(variance_epsilon=1e-5),
+            ),
+        )
+        for _ in range(2)
+    ]
+    good_model = SimpleNamespace(
+        blocks=good_blocks,
+        post_layernorm=SimpleNamespace(variance_epsilon=1e-5),
+    )
+    assert _align_glm5next_vision_block_norm_eps(cast(Any, good_model)) == 4
+    for blk in good_blocks:
+        assert blk.norm1.variance_epsilon == pytest.approx(1e-6)
+        assert blk.norm2.variance_epsilon == pytest.approx(1e-6)
+        assert blk.attn.q_norm.variance_epsilon == pytest.approx(1e-5)
+        assert blk.attn.k_norm.variance_epsilon == pytest.approx(1e-5)
+    assert good_model.post_layernorm.variance_epsilon == pytest.approx(1e-5)
+
+    drifted_model = SimpleNamespace(
+        blocks=[
+            SimpleNamespace(
+                norm1=SimpleNamespace(eps=1e-5),
+                norm2=SimpleNamespace(variance_epsilon=1e-5),
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="missing variance_epsilon"):
+        _align_glm5next_vision_block_norm_eps(cast(Any, drifted_model))
+
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            with _ieee_fp32_compute():
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+                assert torch.backends.cudnn.allow_tf32 is False
+                raise RuntimeError("boom")
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
 
 
 # ---------------------------------------------------------------------------
