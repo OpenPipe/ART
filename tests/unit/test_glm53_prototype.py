@@ -140,3 +140,67 @@ def test_cuda_fp8_dequant_and_nope_mla_parity() -> None:
     assert (out.float() - out_r).abs().mean() / out_r.abs().mean() < 0.01
     assert (q.grad.float() - q_r.grad).abs().mean() / q_r.grad.abs().mean() < 0.01
     assert (kv.grad.float() - kv_r.grad).abs().mean() / kv_r.grad.abs().mean() < 0.01
+
+
+def test_mhc_post_accumulates_fp32_and_rounds_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`post` matches vLLM `mhc_post_tilelang`: FP32 coefficients, one BF16 rounding."""
+    import art.megatron.hc_post as hc_post_mod
+
+    # Exercise the token-chunk boundaries (21 tokens over chunks of 5).
+    monkeypatch.setattr(hc_post_mod, "MHC_POST_TOKEN_CHUNK", 5)
+    torch.manual_seed(0)
+    hc = Glm5NextHyperConnection(hidden_size=256, hc_mult=4, hc_sinkhorn_iters=20)
+    streams = torch.randn(3, 7, 4, 256).to(torch.bfloat16)
+    with torch.no_grad():
+        post, comb, _ = hc.pre(streams)
+    assert post.dtype == torch.float32 and comb.dtype == torch.float32
+    sub = torch.randn(3, 7, 256).to(torch.bfloat16)
+
+    out = hc.post(sub, streams, post, comb)
+    assert out.dtype == torch.bfloat16 and out.shape == streams.shape
+
+    exact = post.double().unsqueeze(-1) * sub.double().unsqueeze(-2) + torch.matmul(
+        comb.double().transpose(-1, -2), streams.double()
+    )
+    # FP32 accumulation + one rounding equals rounding the exact value except at
+    # rare near-ties.
+    assert (out != exact.to(torch.bfloat16)).float().mean().item() < 1e-3
+
+    # The previous formula rounded post/comb, the product and the sum to BF16.
+    old = post.to(torch.bfloat16).unsqueeze(-1) * sub.unsqueeze(-2) + torch.matmul(
+        comb.to(torch.bfloat16).transpose(-1, -2), streams
+    )
+    err_new = (out.double() - exact).abs().mean()
+    err_old = (old.double() - exact).abs().mean()
+    # ~1.9x on this seed: rounding post/comb to BF16 alone is a 2^-9 relative error.
+    assert err_new < 0.7 * err_old
+
+
+def test_mhc_post_backward_matches_fp64_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import art.megatron.hc_post as hc_post_mod
+
+    monkeypatch.setattr(hc_post_mod, "MHC_POST_TOKEN_CHUNK", 4)
+    torch.manual_seed(1)
+    sub = torch.randn(2, 5, 64).to(torch.bfloat16).requires_grad_(True)
+    res = torch.randn(2, 5, 4, 64).to(torch.bfloat16).requires_grad_(True)
+    post = torch.rand(2, 5, 4, requires_grad=True)
+    comb = torch.rand(2, 5, 4, 4, requires_grad=True)
+    grad = torch.randn(2, 5, 4, 64).to(torch.bfloat16)
+
+    Glm5NextHyperConnection.post(sub, res, post, comb).backward(grad)
+
+    leaves = [t.detach().double().requires_grad_(True) for t in (sub, res, post, comb)]
+    s64, r64, p64, c64 = leaves
+    ref = p64.unsqueeze(-1) * s64.unsqueeze(-2) + torch.matmul(
+        c64.transpose(-1, -2), r64
+    )
+    ref.backward(grad.double())
+    for got, want in zip((sub, res, post, comb), leaves, strict=True):
+        assert got.grad is not None and want.grad is not None
+        assert got.grad.dtype == got.dtype
+        tol = 1e-2 if got.dtype == torch.bfloat16 else 1e-5
+        torch.testing.assert_close(got.grad.double(), want.grad, rtol=tol, atol=tol)

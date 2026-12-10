@@ -14,6 +14,8 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from art.megatron.hc_post import hc_post_fp32
+
 
 def _unweighted_rms_norm(x: Tensor, eps: float) -> Tensor:
     return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps).to(x.dtype)
@@ -81,12 +83,12 @@ class Glm5NextHyperConnection(nn.Module):
         post: Tensor,
         comb: Tensor,
     ) -> Tensor:
-        """Mix sublayer output `[..., D]` back into `[..., hc, D]` streams."""
-        dtype = residual.dtype
-        return post.to(dtype).unsqueeze(-1) * sublayer_out.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2),
-            residual,
-        )
+        """Mix sublayer output `[..., D]` back into `[..., hc, D]` streams.
+
+        Accumulates in FP32 with FP32 `post`/`comb` and rounds once, as vLLM's
+        `mhc_post_tilelang` does.
+        """
+        return hc_post_fp32(sublayer_out, residual, post, comb)
 
     @staticmethod
     def expand(hidden_states: Tensor, hc_mult: int) -> Tensor:
