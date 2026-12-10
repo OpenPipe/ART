@@ -797,7 +797,7 @@ def test_default_lora_layout_consistency_and_adapter_config_roundtrip(
         in build_text
     )
     assert "provider._art_lora_layout = resolved_lora_layout" in build_text
-    assert "lora_layout=resolved_lora_layout" in build_text
+    assert build_text.count("lora_layout=resolved_lora_layout") == 2
     assert "lora_layout or LoraLayout()" not in build_text
 
     # Save with resolved_layout.record_config and validate roundtrip on disk.
@@ -1117,6 +1117,30 @@ def test_tp2_attention_column_lora_and_lm_head_lora_collectives(
         logits_g[..., spec.unpadded_vocab_size :] == layer_mod.INKLING2_MASKED_LOGIT
     ).all()
 
+    # Case E: runtime_gather_output=True overrides gather_output=False.
+    layer_events.clear()
+    logits_rt_g, _ = layer_mod._inkling2_output_layer_forward(
+        ol_nosp,
+        torch.randn(4, 1, spec.hidden_size, dtype=torch.bfloat16),
+        runtime_gather_output=True,
+    )
+    assert logits_rt_g.shape == (4, 1, spec.vocab_size)
+    assert layer_events == ["copy_tp", "gather_tp"]
+    assert (logits_rt_g[..., : spec.unpadded_vocab_size] > 0).all()
+    assert (
+        logits_rt_g[..., spec.unpadded_vocab_size :] == layer_mod.INKLING2_MASKED_LOGIT
+    ).all()
+
+    # Case F: sharded output (gather_output=False) on TP rank 1 masks global [28..31] -> local [12..15].
+    layer_events.clear()
+    logits_r1, _ = layer_mod._inkling2_output_layer_forward(
+        ol_nosp, torch.randn(4, 1, spec.hidden_size, dtype=torch.bfloat16)
+    )
+    assert logits_r1.shape == (4, 1, spec.vocab_size // 2)
+    assert layer_events == ["copy_tp"]
+    assert (logits_r1[..., :12] > 0).all()
+    assert (logits_r1[..., 12:] == layer_mod.INKLING2_MASKED_LOGIT).all()
+
 
 def test_decoder_forward_disables_distribute_saved_activations_and_guards_pp_vp(
     stub_megatron: None,
@@ -1250,9 +1274,11 @@ def test_bridge_bf16_experts_quant_formats_and_tp_rank0_broadcast(
     del stub_megatron
     from art.megatron.inkling2.bridge import (
         ArtInkling2TextOnlyBridge,
+        _Bf16DownExpertMapping,
         _extract_hf_quant_formats,
         _Inkling2FrozenQuantDownMapping,
         _Inkling2FrozenQuantGateUpMapping,
+        _Inkling2MessageQueriesMapping,
         _InterleavedBf16GateUpMapping,
         _layer_mappings,
         _load_frozen_quant_expert,
@@ -1294,6 +1320,7 @@ def test_bridge_bf16_experts_quant_formats_and_tp_rank0_broadcast(
     assert any(isinstance(m, _Inkling2FrozenQuantGateUpMapping) for m in m1)
     assert any(isinstance(m, _Inkling2FrozenQuantDownMapping) for m in m1)
     assert any(isinstance(m, _InterleavedBf16GateUpMapping) for m in m2)
+    assert any(isinstance(m, _Bf16DownExpertMapping) for m in m2)
     assert not any(isinstance(m, _Inkling2FrozenQuantGateUpMapping) for m in m2)
     assert not any(isinstance(m, _Inkling2FrozenQuantDownMapping) for m in m2)
 
@@ -1405,8 +1432,62 @@ def test_bridge_bf16_experts_quant_formats_and_tp_rank0_broadcast(
         _Inkling2FrozenQuantGateUpMapping,
         _Inkling2FrozenQuantDownMapping,
         _InterleavedBf16GateUpMapping,
+        _Bf16DownExpertMapping,
+        _Inkling2MessageQueriesMapping,
     ):
         assert getattr(cls, "tp_rank0_only_hf_read", False) is True
+
+    # 6) _Bf16DownExpertMapping delegates tp_rank != 0 with hf_weights=None to inner mapping.
+    down_calls: list[Any] = []
+    bf16_down = _Bf16DownExpertMapping(
+        "decoder.layers.2.mlp.experts.linear_fc2.weight0",
+        "model.llm.layers.2.mlp.experts.w2_weight",
+    )
+    bf16_down.tp_size = 2
+    bf16_down.tp_rank = 1
+    bf16_down._mapping = None
+    bf16_down._detect_parallelism_type = lambda mod: "row"
+    bf16_down._get_or_create_mapping = lambda kind: SimpleNamespace(
+        hf_to_megatron=lambda w, mod: (
+            down_calls.append((kind, w)),
+            torch.full((4, 8), 3.0, dtype=torch.bfloat16),
+        )[1]
+    )
+    down_out = bf16_down.hf_to_megatron(None, torch.nn.Module())
+    assert down_calls == [("row", None)]
+    assert torch.equal(down_out, torch.full((4, 8), 3.0, dtype=torch.bfloat16))
+
+    # 7) _Inkling2MessageQueriesMapping handles tp_rank != 0 for both leaf and root modules.
+    msg_map = _Inkling2MessageQueriesMapping(
+        "decoder.message_input_query",
+        {"q_mlp": "model.llm.q_mlp", "kv": "model.llm.kv"},
+    )
+    msg_map.tp_size = 2
+    msg_map.tp_rank = 1
+    super_seen: list[torch.Size] = []
+    msg_base = _Inkling2MessageQueriesMapping.__mro__[1]
+    prev_super_fwd = getattr(msg_base, "hf_to_megatron", None)
+    setattr(
+        msg_base,
+        "hf_to_megatron",
+        lambda self, w, mod: (super_seen.append(w.shape), w)[1],
+    )
+    try:
+        leaf_decoder = torch.nn.Module()
+        leaf_decoder.register_parameter(
+            "message_input_query",
+            torch.nn.Parameter(torch.zeros((3, 4, 8), dtype=torch.float32)),
+        )
+        root_model = torch.nn.Module()
+        root_model.decoder = leaf_decoder
+        msg_map.hf_to_megatron(None, leaf_decoder)
+        msg_map.hf_to_megatron(None, root_model)
+    finally:
+        if prev_super_fwd is None:
+            delattr(msg_base, "hf_to_megatron")
+        else:
+            setattr(msg_base, "hf_to_megatron", prev_super_fwd)
+    assert super_seen == [torch.Size([3, 4, 8]), torch.Size([3, 4, 8])]
 
     ep_m_r0 = SimpleNamespace(
         ep_size=2,

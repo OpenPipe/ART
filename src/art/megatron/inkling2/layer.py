@@ -577,24 +577,23 @@ def _inkling2_output_layer_forward(
     lm_head_lora = getattr(output_layer, "lm_head_lora", None)
     if lm_head_lora is not None:
         lora_input = input_
-        if bool(getattr(output_layer, "sequence_parallel", False)):
-            lora_input = cast(
-                Tensor,
-                gather_from_sequence_parallel_region(
-                    lora_input,
-                    group=tp_group,
-                ),
-            )
-        elif tp_size > 1 and not bool(
-            getattr(output_layer, "disable_grad_reduce", False)
-        ):
-            lora_input = cast(
-                Tensor,
-                copy_to_tensor_model_parallel_region(
-                    lora_input,
-                    group=tp_group,
-                ),
-            )
+        if tp_size > 1:
+            if bool(getattr(output_layer, "sequence_parallel", False)):
+                lora_input = cast(
+                    Tensor,
+                    gather_from_sequence_parallel_region(
+                        lora_input,
+                        group=tp_group,
+                    ),
+                )
+            elif not bool(getattr(output_layer, "disable_grad_reduce", False)):
+                lora_input = cast(
+                    Tensor,
+                    copy_to_tensor_model_parallel_region(
+                        lora_input,
+                        group=tp_group,
+                    ),
+                )
         lora_out = lm_head_lora(lora_input)
         if should_gather and tp_size > 1:
             lora_out = cast(

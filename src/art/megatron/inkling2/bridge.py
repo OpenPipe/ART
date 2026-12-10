@@ -116,6 +116,26 @@ class _InterleavedBf16GateUpMapping(FusedGatedExpertMapping):
         )
 
 
+class _Bf16DownExpertMapping(FusedExpertMapping):
+    tp_rank0_only_hf_read = True
+
+    def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
+        del global_param_name
+        return ()
+
+    def hf_to_megatron(
+        self,
+        hf_weights: Any,
+        megatron_module: torch.nn.Module,
+    ) -> torch.Tensor:
+        if self.tp_rank != 0:
+            if self._mapping is None:
+                self._detected_type = self._detect_parallelism_type(megatron_module)
+                self._mapping = self._get_or_create_mapping(self._detected_type)
+            return self._mapping.hf_to_megatron(None, megatron_module)
+        return super().hf_to_megatron(hf_weights, megatron_module)
+
+
 def _split_gate_up_tp(tensor_2d: torch.Tensor, tp_size: int) -> list[torch.Tensor]:
     deint = deinterleave_w13(tensor_2d, dim=0)
     if tp_size == 1:
@@ -276,9 +296,12 @@ class _Inkling2MessageQueriesMapping(ReplicatedMapping):
                 (q_query, k_query, v_query, mlp_query), dim=1
             ).contiguous()
         else:
-            merged = torch.empty_like(
-                cast(torch.Tensor, getattr(megatron_module, "message_input_query"))
-            )
+            target = getattr(megatron_module, "message_input_query", None)
+            if target is None:
+                _, target = get_module_and_param_from_name(
+                    megatron_module, self.megatron_param
+                )
+            merged = torch.empty_like(cast(torch.Tensor, target))
         return super().hf_to_megatron(merged, megatron_module)
 
 
@@ -467,7 +490,9 @@ def _layer_mappings(
         if use_quant_layer
         else _InterleavedBf16GateUpMapping
     )
-    fc2_cls = _Inkling2FrozenQuantDownMapping if use_quant_layer else FusedExpertMapping
+    fc2_cls = (
+        _Inkling2FrozenQuantDownMapping if use_quant_layer else _Bf16DownExpertMapping
+    )
     mappings.append(
         fc1_cls(
             f"{m_layer}.mlp.experts.linear_fc1.weight*",
