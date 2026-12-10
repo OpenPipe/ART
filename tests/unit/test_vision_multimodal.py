@@ -710,21 +710,44 @@ def test_qwen35_vision_sidecar_loads_safetensors_bf16_and_deduplicates(
 
     # Count actual ViT forward calls across 32 duplicated rollouts (16 red + 16 blue).
     encoded_image_counts: list[int] = []
+    seen_pixel_dtypes: list[torch.dtype] = []
+    seen_tf32_states: list[tuple[bool | None, bool | None]] = []
     orig_forward = sidecar.vision_model.forward
 
     def _counting_forward(pixel_values, *, grid_thw, **kwargs):
         encoded_image_counts.append(int(grid_thw.shape[0]))
+        seen_pixel_dtypes.append(pixel_values.dtype)
+        seen_tf32_states.append(
+            (
+                getattr(torch.backends.cuda.matmul, "allow_tf32", None),
+                getattr(torch.backends.cudnn, "allow_tf32", None),
+            )
+        )
         return orig_forward(pixel_values, grid_thw=grid_thw, **kwargs)
 
     sidecar.vision_model.forward = _counting_forward  # type: ignore[method-assign]
-    embeds = sidecar.encode_images(
-        [red_img] * 16 + [blue_img] * 16,
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-    )
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        embeds = sidecar.encode_images(
+            [red_img] * 16 + [blue_img] * 16,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
     assert sum(encoded_image_counts) == 2
+    assert seen_pixel_dtypes and all(dt == torch.float32 for dt in seen_pixel_dtypes)
+    assert seen_tf32_states and all(st == (False, False) for st in seen_tf32_states)
     assert embeds[red_sha].shape == (4, 32)
     assert embeds[blue_sha].shape == (4, 32)
+    assert embeds[red_sha].dtype == torch.bfloat16
+    assert embeds[blue_sha].dtype == torch.bfloat16
     assert not torch.equal(embeds[red_sha], embeds[blue_sha])
 
     # Micro-chunking (max_chunk_images=1) must remain consistent and deterministic.

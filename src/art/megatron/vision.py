@@ -752,27 +752,6 @@ def _encode_grid_vision_images(
     return embeddings_by_sha
 
 
-@contextmanager
-def _ieee_fp32_compute() -> Iterator[None]:
-    """Run FP32 vision ops with true IEEE-754 rounding (no TF32 truncation)."""
-    cuda_backends = getattr(torch.backends, "cuda", None)
-    matmul = getattr(cuda_backends, "matmul", None)
-    cudnn = getattr(torch.backends, "cudnn", None)
-    prev_matmul = getattr(matmul, "allow_tf32", None)
-    prev_cudnn = getattr(cudnn, "allow_tf32", None)
-    try:
-        if matmul is not None and prev_matmul is not None:
-            matmul.allow_tf32 = False
-        if cudnn is not None and prev_cudnn is not None:
-            cudnn.allow_tf32 = False
-        yield
-    finally:
-        if matmul is not None and prev_matmul is not None:
-            matmul.allow_tf32 = prev_matmul
-        if cudnn is not None and prev_cudnn is not None:
-            cudnn.allow_tf32 = prev_cudnn
-
-
 class _FrozenGridVisionSidecar(VisionSidecar):
     """Shared base for frozen grid-ViT sidecars."""
 
