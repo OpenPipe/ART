@@ -60,10 +60,15 @@ class Inkling2LoopSpec:
     gate_rank: int = 64
 
     def __post_init__(self) -> None:
-        if not (0 <= self.core_start < self.core_end) or self.num_passes <= 1:
+        if (
+            not (0 <= self.core_start < self.core_end)
+            or self.num_passes <= 1
+            or self.gate_rank <= 0
+        ):
             raise ValueError(
                 f"Invalid Inkling2LoopSpec(core_start={self.core_start}, "
-                f"core_end={self.core_end}, num_passes={self.num_passes})"
+                f"core_end={self.core_end}, num_passes={self.num_passes}, "
+                f"gate_rank={self.gate_rank})"
             )
 
     @property
@@ -404,6 +409,28 @@ def parse_inkling2_text_spec(
     if n_shared != 0:
         raise ValueError(f"Inkling2 expects n_shared_experts=0, got {n_shared}")
 
+    n_layers_per_block = int(_cfg_get(text, "n_layers_per_attn_res_block", 6))
+    if n_layers_per_block <= 0:
+        raise ValueError(
+            f"Inkling2 n_layers_per_attn_res_block must be positive, got {n_layers_per_block}"
+        )
+    if loop is not None:
+        if loop.core_end > num_layers:
+            raise ValueError(
+                f"Inkling2 loop core_end={loop.core_end} exceeds num_hidden_layers={num_layers}"
+            )
+        if loop.core_start % n_layers_per_block != 0:
+            raise ValueError(
+                f"Inkling2 loop core_start={loop.core_start} must be divisible by "
+                f"n_layers_per_attn_res_block={n_layers_per_block}"
+            )
+
+    raw_max_length = _cfg_get(text, "model_max_length", None)
+    if raw_max_length is None:
+        raw_max_length = _cfg_get(text, "max_position_embeddings", None)
+    if raw_max_length is None:
+        raw_max_length = 1048576
+
     return Inkling2TextSpec(
         model_type=model_type,
         hidden_size=int(_cfg_get(text, "hidden_size")),
@@ -418,9 +445,7 @@ def parse_inkling2_text_spec(
         sliding_window_size=int(_cfg_get(text, "sliding_window_size", 1024)),
         local_layer_ids=local_layer_ids,
         sconv_kernel_size=int(sconv_k),
-        n_layers_per_attn_res_block=int(
-            _cfg_get(text, "n_layers_per_attn_res_block", 6)
-        ),
+        n_layers_per_attn_res_block=n_layers_per_block,
         attn_res_normalize_values=bool(
             _cfg_get(text, "attn_res_normalize_values", True)
         ),
@@ -441,7 +466,7 @@ def parse_inkling2_text_spec(
         log_scaling_alpha=float(_cfg_get(text, "log_scaling_alpha", 0.1)),
         rms_norm_eps=float(_cfg_get(text, "rms_norm_eps", 1e-6)),
         final_logit_softcapping=float(_cfg_get(text, "final_logit_softcapping", 30.0)),
-        model_max_length=int(_cfg_get(text, "model_max_length", 1048576)),
+        model_max_length=int(raw_max_length),
         loop=loop,
         expert_quant_by_layer=quant_by_layer,
     )
@@ -564,7 +589,18 @@ def _retarget_experts_builder(
     return rebuilt
 
 
+def validate_inkling2_pipeline_parallel(config: Any) -> None:
+    pp = int(getattr(config, "pipeline_model_parallel_size", 1) or 1)
+    vp = int(getattr(config, "virtual_pipeline_model_parallel_size", None) or 1)
+    if pp > 1 or vp > 1:
+        raise NotImplementedError(
+            "Inkling 2 AttnRes and looped-layer execution do not support pipeline "
+            f"parallelism (got PP={pp}, VP={vp}); use PP=1, VP=1."
+        )
+
+
 def get_inkling2_decoder_block_spec(config: Any, vp_stage: int | None = None) -> Any:
+    validate_inkling2_pipeline_parallel(config)
     from megatron.core.extensions.transformer_engine import TENorm
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_decoder_block_spec,
@@ -657,4 +693,5 @@ __all__ = [
     "parse_inkling2_hf_quant_config",
     "parse_inkling2_text_spec",
     "require_inkling2_spec",
+    "validate_inkling2_pipeline_parallel",
 ]

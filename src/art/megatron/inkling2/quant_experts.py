@@ -31,9 +31,16 @@ def _relocate_tensor(
     dtype: torch.dtype,
     target_device: torch.device,
     materialize_from_meta: bool,
+    fill_value: int | float | None = None,
 ) -> Tensor:
     if materialize_from_meta:
-        return torch.empty(tensor.shape, dtype=dtype, device=target_device)
+        if fill_value is None:
+            return torch.empty(tensor.shape, dtype=dtype, device=target_device)
+        if fill_value == 0:
+            return torch.zeros(tensor.shape, dtype=dtype, device=target_device)
+        if fill_value == 1:
+            return torch.ones(tensor.shape, dtype=dtype, device=target_device)
+        return torch.full(tensor.shape, fill_value, dtype=dtype, device=target_device)
     return tensor.to(device=target_device, dtype=dtype).contiguous()
 
 
@@ -190,7 +197,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
                 (self.num_gemms, self.out_features, self.in_features // 2),
                 dtype=torch.uint8,
             )
-            self._scale = torch.empty(
+            self._scale = torch.zeros(
                 (
                     self.num_gemms,
                     self.out_features,
@@ -291,6 +298,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
             dtype=s_dtype,
             target_device=target_device,
             materialize_from_meta=materialize_from_meta,
+            fill_value=0 if self.quant_format == "nvfp4" else 127,
         )
         if self._amax is not None:
             self._amax = _relocate_tensor(
@@ -298,6 +306,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
                 dtype=torch.float32,
                 target_device=target_device,
                 materialize_from_meta=materialize_from_meta,
+                fill_value=1,
             )
         if self._outer_denom is not None:
             self._outer_denom = _relocate_tensor(
@@ -305,6 +314,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
                 dtype=torch.float32,
                 target_device=target_device,
                 materialize_from_meta=materialize_from_meta,
+                fill_value=1,
             )
         self._bind_per_expert_buffer_views()
 

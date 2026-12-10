@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
+import pytest
 import torch
 
 from art.megatron.inkling2.flex_attention import (
     _eager_relative_sink_attention,
     _get_or_create_block_mask,
     _plan_flex_head_chunks,
+    raise_recompile_limits,
 )
 from art.megatron.inkling2.ops import (
     attn_res_mix,
@@ -153,6 +156,225 @@ def test_prefix_tree_self_parent_multi_root_and_attention_isolation() -> None:
         out_dtype=torch.float32,
     )
     assert torch.equal(out_base[4:7], out_mut[4:7])
+
+    # static_short_conv on self-parented multi-root fixture isolates root 3 (indices 10..13)
+    # from sibling branches 1 (4..6) and 2 (7..9).
+    x = torch.randn(s_len, b_sz, 8)
+    w = torch.randn(8, 4)
+    out_conv = static_short_conv(x, w, state.positions, halo=state.sconv_plan)
+    pos_root3 = torch.arange(4, dtype=torch.int64).unsqueeze(1)
+    out_root3_ref = static_short_conv(x[10:14], w, pos_root3)
+    assert torch.allclose(out_conv[10:14], out_root3_ref, atol=1e-6)
+    x_branch_mut = x.clone()
+    x_branch_mut[4:10] += 50.0
+    out_conv_mut = static_short_conv(
+        x_branch_mut, w, state.positions, halo=state.sconv_plan
+    )
+    assert torch.equal(out_conv[10:14], out_conv_mut[10:14])
+
+
+def test_prefix_tree_terminal_padding_isolation_and_invalid_trees() -> None:
+    # Terminal padding repeats root (0, -1) after child (1, 0): must NOT get dense_id=0.
+    group_ids = torch.tensor([[0, 0, 0, 1, 1, 0, 0]], dtype=torch.int64)
+    parent_ids = torch.tensor([[-1, -1, -1, 0, 0, -1, -1]], dtype=torch.int64)
+    state = build_inkling2_prefix_tree_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        device=torch.device("cpu"),
+    )
+    assert state.q_seg_ids[0].tolist() == [0, 0, 0, 1, 1, -1, -1]
+    assert state.kv_seg_ids[0].tolist() == [0, 0, 0, 1, 1, -1, -1]
+    assert state.q_depths[0].tolist() == [0, 1, 2, 3, 4, 0, 0]
+    assert (state.sconv_plan.lag_sources[:, 5:, 0] == -1).all()
+
+    torch.manual_seed(17)
+    s_len, b_sz, hq, hkv, d_head, ext = 7, 1, 4, 2, 8, 16
+    q = torch.randn(s_len, b_sz, hq, d_head)
+    k = torch.randn(s_len, b_sz, hkv, d_head)
+    v = torch.randn(s_len, b_sz, hkv, d_head)
+    rel = torch.randn(b_sz, hq, s_len, ext)
+    sink = torch.randn(b_sz, hq, s_len)
+    out_a = _eager_relative_sink_attention(
+        q,
+        k,
+        v,
+        rel,
+        sink,
+        q_depths=state.q_depths,
+        kv_depths=state.kv_depths,
+        q_seg_ids=state.q_seg_ids,
+        kv_seg_ids=state.kv_seg_ids,
+        is_ancestor=state.is_ancestor,
+        window=None,
+        out_dtype=torch.float32,
+    )
+    k_pad_mut, v_pad_mut = k.clone(), v.clone()
+    k_pad_mut[5:] += 1000.0
+    v_pad_mut[5:] -= 1000.0
+    out_b = _eager_relative_sink_attention(
+        q,
+        k_pad_mut,
+        v_pad_mut,
+        rel,
+        sink,
+        q_depths=state.q_depths,
+        kv_depths=state.kv_depths,
+        q_seg_ids=state.q_seg_ids,
+        kv_seg_ids=state.kv_seg_ids,
+        is_ancestor=state.is_ancestor,
+        window=None,
+        out_dtype=torch.float32,
+    )
+    assert torch.equal(out_a[:5], out_b[:5])
+
+    # Duplicate non-contiguous group_id run must raise ValueError.
+    with pytest.raises(ValueError, match="contiguous group runs"):
+        build_inkling2_prefix_tree_state(
+            group_ids=torch.tensor([[0, 0, 1, 1, 0, 0]], dtype=torch.int64),
+            parent_ids=torch.tensor([[0, 0, 0, 0, 0, 0]], dtype=torch.int64),
+            device=torch.device("cpu"),
+        )
+
+    # Missing parent_id must raise ValueError.
+    with pytest.raises(ValueError, match="missing parent"):
+        build_inkling2_prefix_tree_state(
+            group_ids=torch.tensor([[0, 0, 1, 1]], dtype=torch.int64),
+            parent_ids=torch.tensor([[0, 0, 99, 99]], dtype=torch.int64),
+            device=torch.device("cpu"),
+        )
+
+
+def test_sconv_plan_shift_masks_without_nan_leakage() -> None:
+    # Lagged index -1 must yield exact 0.0 even when extended[0] holds NaN.
+    for batch in (1, 2):
+        group_ids = torch.tensor(
+            [[0, 0, 0, 1, 1]] * batch,
+            dtype=torch.int64,
+        )
+        parent_ids = torch.tensor(
+            [[0, 0, 0, 1, 1]] * batch,
+            dtype=torch.int64,
+        )
+        plan, _ = build_prefix_tree_sconv_plan(
+            group_ids=group_ids,
+            parent_ids=parent_ids,
+            width=4,
+            device=torch.device("cpu"),
+        )
+        x = torch.ones(5, batch, 4, dtype=torch.float32)
+        x[0] = float("nan")
+        shifted = plan.shift(x, x, lag=1)
+        # Token 0 (root 0) and token 3 (root 1) have lag_source == -1 -> must be 0.0, not NaN.
+        assert torch.equal(shifted[0], torch.zeros(batch, 4))
+        assert torch.equal(shifted[3], torch.zeros(batch, 4))
+        assert not torch.isnan(shifted[3]).any()
+
+
+def test_cp_sconv_and_local_kv_halo_and_ownership_signature() -> None:
+    group_ids = torch.tensor(
+        [[0] * 10 + [1] * 6 + [2] * 6],
+        dtype=torch.int64,
+    )
+    parent_ids = torch.tensor(
+        [[0] * 10 + [0] * 6 + [0] * 6],
+        dtype=torch.int64,
+    )
+    # Split A: rank 0 owns [0..10), rank 1 owns [10..22) (branch 1 & 2 both need root 0 tail!).
+    layout_a = SimpleNamespace(
+        token_counts_by_rank=(10, 12),
+        ownership_ranges_by_rank=(
+            ((0, 10, 0),),
+            ((10, 22, 0),),
+        ),
+    )
+    cp_r0 = SimpleNamespace(
+        cp_group=object(),
+        rank_plan=SimpleNamespace(rank=0, token_layout_index=layout_a),
+    )
+    cp_r1 = SimpleNamespace(
+        cp_group=object(),
+        rank_plan=SimpleNamespace(rank=1, token_layout_index=layout_a),
+    )
+    st0 = build_inkling2_context_parallel_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        context_parallel_state=cp_r0,
+        device=torch.device("cpu"),
+        sconv_width=4,
+        sliding_window=6,
+    )
+    st1 = build_inkling2_context_parallel_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        context_parallel_state=cp_r1,
+        device=torch.device("cpu"),
+        sconv_width=4,
+        sliding_window=6,
+    )
+    # For sconv_width=4 (max_lag=3), rank 1 needs root 0's last 3 tokens (7, 8, 9) from rank 0.
+    assert st0.sconv_plan.send_splits == (0, 3)
+    assert st0.sconv_plan.send_indices is not None
+    assert st0.sconv_plan.send_indices.tolist() == [7, 8, 9]
+    assert st1.sconv_plan.recv_splits == (3, 0)
+    # Local KV halo with sliding_window=6 (max_lag=5) transfers tokens 5..9 from rank 0 to rank 1.
+    assert st0.local_kv_plan is not None and st1.local_kv_plan is not None
+    assert st0.local_kv_plan.send_splits == (0, 5)
+    assert st0.local_kv_plan.send_indices.tolist() == [5, 6, 7, 8, 9]
+    assert st1.local_kv_plan.recv_splits == (5, 0)
+    assert st1.local_kv_plan.kv_depths[0, 12:].tolist() == [5, 6, 7, 8, 9]
+
+    # Split B has identical token_counts_by_rank=(10, 12), local_padded=12, s_global=22,
+    # group_ids, parent_ids, rank=1, cp_size=2, but DIFFERENT ownership_ranges_by_rank!
+    layout_b = SimpleNamespace(
+        token_counts_by_rank=(10, 12),
+        ownership_ranges_by_rank=(
+            ((0, 6, 0), (16, 20, 6)),
+            ((6, 16, 0), (20, 22, 10)),
+        ),
+    )
+    cp_r1_b = SimpleNamespace(
+        cp_group=object(),
+        rank_plan=SimpleNamespace(rank=1, token_layout_index=layout_b),
+    )
+    st1_b = build_inkling2_context_parallel_state(
+        group_ids=group_ids,
+        parent_ids=parent_ids,
+        context_parallel_state=cp_r1_b,
+        device=torch.device("cpu"),
+        sconv_width=4,
+        sliding_window=6,
+    )
+    assert st1.structure_signature != st1_b.structure_signature
+
+
+def test_raise_recompile_limits_overrides_existing_user_override() -> None:
+    import torch._dynamo
+
+    cfg: Any = torch._dynamo.config
+    prev_limit = cfg.recompile_limit
+    prev_accum = cfg.accumulated_recompile_limit
+    entries = getattr(cfg, "_config", {})
+    prev_def_limit = (
+        entries["recompile_limit"].default if "recompile_limit" in entries else None
+    )
+    prev_def_accum = (
+        entries["accumulated_recompile_limit"].default
+        if "accumulated_recompile_limit" in entries
+        else None
+    )
+    try:
+        cfg.recompile_limit = 256
+        cfg.accumulated_recompile_limit = 256
+        raise_recompile_limits()
+        assert int(cfg.recompile_limit) >= 512
+        assert int(cfg.accumulated_recompile_limit) >= 8192
+    finally:
+        cfg.recompile_limit = prev_limit
+        cfg.accumulated_recompile_limit = prev_accum
+        if prev_def_limit is not None:
+            entries["recompile_limit"].default = prev_def_limit
+        if prev_def_accum is not None:
+            entries["accumulated_recompile_limit"].default = prev_def_accum
 
 
 def test_uneven_cp_state_sizing_and_full_kv_all_to_all_plan() -> None:

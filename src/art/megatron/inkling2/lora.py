@@ -65,6 +65,7 @@ def apply_inkling2_attention_lora(
     alpha: int = LORA_ALPHA,
     lora_layout: LoraLayout | None = None,
 ) -> None:
+    del provider
     prefix = f"{adapter_model_prefix}.attn"
     for target, attr, linear_attr in INKLING2_ATTN_COLUMN_TARGETS:
         if _targets_include(target_modules, target):
@@ -89,7 +90,7 @@ def apply_inkling2_attention_lora(
             linear_proj=base_wo,
             rank=rank,
             alpha=alpha,
-            provider=provider,
+            provider=attention.linear_config,
         )
 
 

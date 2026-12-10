@@ -162,6 +162,8 @@ def _tp_non_zero_skips_hf_read(task: Any) -> bool:
         or int(getattr(mapping, "tp_rank", 0)) == 0
     ):
         return False
+    if bool(getattr(mapping, "tp_rank0_only_hf_read", False)):
+        return True
     cls = type(mapping)
     if cls.__module__ != "megatron.bridge.models.conversion.param_mapping":
         return False
@@ -494,13 +496,15 @@ def _load_task_group_in_waves(
 
     prefetch_task_by_key: dict[str, Any] = {}
     for task in group_tasks:
-        if br._needs_local_hf_prefetch(task):
+        if not _tp_non_zero_skips_hf_read(task) and br._needs_local_hf_prefetch(task):
             for key in br._iter_hf_param_names(task.mapping.hf_param):
                 prefetch_task_by_key.setdefault(key, task)
 
     expert_slices_needed: dict[str, tuple[int, int, Any]] = {}
     for task in group_tasks:
-        if not br._needs_expert_slice_prefetch(task):
+        if _tp_non_zero_skips_hf_read(task) or not br._needs_expert_slice_prefetch(
+            task
+        ):
             continue
         start, stop = br._expert_slice_range(task)
         for key in br._iter_hf_param_names(task.mapping.hf_param):
@@ -514,9 +518,21 @@ def _load_task_group_in_waves(
                     prev[2],
                 )
 
+    local_fallback_extra: tuple[str, ...] = ()
+    if not companion_map and fallback_extra:
+        local_seed_keys = tuple(
+            sorted(set(prefetch_task_by_key) | set(expert_slices_needed))
+        )
+        if local_seed_keys == tuple(sorted(all_group_keys)):
+            local_fallback_extra = fallback_extra
+        elif local_seed_keys:
+            _, local_fallback_extra = resolve_hf_companion_map(
+                bridge, local_seed_keys, hf_state_dict
+            )
+
     expand_hf_companion_prefetch(
         companion_map,
-        fallback_extra if (prefetch_task_by_key or expert_slices_needed) else (),
+        local_fallback_extra,
         prefetch_task_by_key=prefetch_task_by_key,
         expert_slices_needed=expert_slices_needed,
     )

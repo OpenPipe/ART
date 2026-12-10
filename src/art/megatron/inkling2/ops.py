@@ -232,8 +232,8 @@ class PrefixTreeSconvPlan:
         if batch == 1:
             row_idx = sources[:, 0]
             shifted = extended.index_select(0, row_idx.clamp(min=0))
-            keep = (row_idx >= 0).to(shifted.dtype)
-            return shifted * keep.view(-1, *([1] * (shifted.ndim - 1)))
+            mask = (row_idx >= 0).view(-1, *([1] * (shifted.ndim - 1)))
+            return torch.where(mask, shifted, 0.0)
         clamped = sources.clamp(min=0)
         flat_idx = clamped.reshape(-1)
         batch_idx = (
@@ -245,8 +245,8 @@ class PrefixTreeSconvPlan:
         shifted = extended[flat_idx, batch_idx].reshape(
             seq_len, batch, *extended.shape[2:]
         )
-        keep = (sources >= 0).to(shifted.dtype)
-        return shifted * keep.view(seq_len, batch, *([1] * (shifted.ndim - 2)))
+        mask = (sources >= 0).view(seq_len, batch, *([1] * (shifted.ndim - 2)))
+        return torch.where(mask, shifted, 0.0)
 
 
 def compute_prefix_tree_ancestors_and_depths(
@@ -255,48 +255,42 @@ def compute_prefix_tree_ancestors_and_depths(
 ) -> tuple[list[int], list[int], list[int]]:
     """Compute per-token ``(immediate_parent_token, depth, root_group_id)`` for one packed row.
 
-    Follows ART's prefix-tree packing semantics:
-      - Tokens with ``group_id < 0`` are padding (``parent_tok = -1, depth = 0, root = -1``).
+    Follows ART's canonical prefix-tree packing semantics:
+      - Trailing padding tokens receive ``parent_tok = -1, depth = 0, root = -1``.
       - Within each contiguous segment sharing ``group_id == g``, the first token's
-        immediate tree parent is the LAST token of segment ``parent_id`` (if ``parent_id >= 0``),
+        immediate tree parent is the LAST token of its parent segment (if any),
         and subsequent tokens have parent ``t - 1``.
     """
-    g_list = group_ids_row.detach().cpu().tolist()
-    p_list = parent_ids_row.detach().cpu().tolist()
-    seq_len = len(g_list)
+    from art.megatron.prefix_tree import parse_prefix_tree_row
+
+    g_cpu = group_ids_row.detach().to(device="cpu", dtype=torch.int64)
+    p_cpu = parent_ids_row.detach().to(device="cpu", dtype=torch.int64)
+    seq_len = int(g_cpu.numel())
+    try:
+        row = parse_prefix_tree_row(group_ids=g_cpu, parent_ids=p_cpu)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+
     parent_tok = [-1] * seq_len
     depths = [0] * seq_len
     roots = [-1] * seq_len
     last_tok_of_group: dict[int, int] = {}
-    root_of_group: dict[int, int] = {}
 
-    idx = 0
-    while idx < seq_len:
-        gid = int(g_list[idx])
-        pid = int(p_list[idx])
-        if gid < 0:
-            idx += 1
-            continue
-        seg_start = idx
-        while idx < seq_len and int(g_list[idx]) == gid and int(p_list[idx]) == pid:
-            idx += 1
-        seg_end = idx
-
-        if pid >= 0 and pid != gid and pid in last_tok_of_group:
-            anc = last_tok_of_group[pid]
+    for seg in row.segments:
+        if seg.ancestors:
+            anc = last_tok_of_group[seg.ancestors[-1]]
             base_depth = depths[anc] + 1
-            root_id = root_of_group[pid]
+            root_id = seg.ancestors[0]
         else:
             anc = -1
             base_depth = 0
-            root_id = gid
+            root_id = seg.group_id
 
-        root_of_group[gid] = root_id
-        for offset, tok in enumerate(range(seg_start, seg_end)):
+        for offset, tok in enumerate(range(seg.start, seg.end)):
             parent_tok[tok] = anc if offset == 0 else tok - 1
             depths[tok] = base_depth + offset
             roots[tok] = root_id
-        last_tok_of_group[gid] = seg_end - 1
+        last_tok_of_group[seg.group_id] = seg.end - 1
 
     return parent_tok, depths, roots
 
@@ -340,15 +334,17 @@ def build_prefix_tree_sconv_plan(
         )
     batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
     depths_out = torch.zeros((seq_len, batch), dtype=torch.int64)
+    valid_group_ids = torch.full((batch, seq_len), -1, dtype=torch.int64)
     parent_toks_by_row: list[list[int]] = []
     for b in range(batch):
-        parent_tok, depths, _roots = compute_prefix_tree_ancestors_and_depths(
+        parent_tok, depths, roots = compute_prefix_tree_ancestors_and_depths(
             group_ids[b], parent_ids[b]
         )
         parent_toks_by_row.append(parent_tok)
         depths_out[:, b] = torch.tensor(depths, dtype=torch.int64)
+        valid_group_ids[b] = torch.tensor(roots, dtype=torch.int64)
     plan = build_sconv_plan_from_parents(
-        group_ids=group_ids,
+        group_ids=valid_group_ids,
         parent_toks_by_row=parent_toks_by_row,
         width=width,
         device=device,
@@ -361,8 +357,10 @@ def _lagged_simple(x: Tensor, lag: int, positions: Tensor) -> Tensor:
         return x
     shifted = torch.zeros_like(x)
     shifted[lag:] = x[:-lag]
-    keep = (positions >= lag).to(x.dtype)
-    return shifted * keep.reshape(*keep.shape, *([1] * (x.ndim - keep.ndim)))
+    mask = (positions >= lag).reshape(
+        *positions.shape, *([1] * (x.ndim - positions.ndim))
+    )
+    return torch.where(mask, shifted, 0.0)
 
 
 def static_short_conv(

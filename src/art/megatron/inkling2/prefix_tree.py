@@ -11,6 +11,7 @@ from art.megatron.inkling2.ops import (
     build_sconv_plan_from_parents,
     cp_exchange_rows,
 )
+from art.megatron.prefix_tree import parse_prefix_tree_row
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,8 @@ def _analyze_prefix_tree(
     parent_ids: Tensor,
 ) -> _PrefixTreeAnalysis:
     batch, seq_len = int(group_ids.shape[0]), int(group_ids.shape[1])
-    g_rows = group_ids.detach().cpu().tolist()
-    p_rows = parent_ids.detach().cpu().tolist()
+    group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
+    parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
 
     parent_toks_by_row: list[list[int]] = []
     depths_out = torch.zeros((batch, seq_len), dtype=torch.int64)
@@ -80,60 +81,51 @@ def _analyze_prefix_tree(
     sig_rows: list[tuple[Any, ...]] = []
 
     for b in range(batch):
-        g_list = g_rows[b]
-        p_list = p_rows[b]
+        try:
+            row = parse_prefix_tree_row(
+                group_ids=group_ids_cpu[b],
+                parent_ids=parent_ids_cpu[b],
+                row_index=b,
+            )
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+
         parent_tok = [-1] * seq_len
         depths = [0] * seq_len
         last_tok_of_group: dict[int, int] = {}
         gid_to_dense: dict[int, int] = {}
-        parent_dense: list[int] = []
         seg_runs: list[tuple[int, int, int, int]] = []
 
-        idx = 0
-        while idx < seq_len:
-            gid = int(g_list[idx])
-            pid = int(p_list[idx])
-            if gid < 0:
-                idx += 1
-                continue
-            seg_start = idx
-            while idx < seq_len and int(g_list[idx]) == gid and int(p_list[idx]) == pid:
-                idx += 1
-            seg_end = idx
+        n_groups = max(1, len(row.segments))
+        max_groups = max(max_groups, n_groups)
+        anc_mat = [[False] * n_groups for _ in range(n_groups)]
 
-            has_parent = pid >= 0 and pid != gid
-            if has_parent and pid in last_tok_of_group:
-                anc = last_tok_of_group[pid]
+        for dense_id, seg in enumerate(row.segments):
+            gid_to_dense[seg.group_id] = dense_id
+            anc_mat[dense_id][dense_id] = True
+            for anc_gid in seg.ancestors:
+                anc_mat[dense_id][gid_to_dense[anc_gid]] = True
+
+            if seg.ancestors:
+                parent_gid = seg.ancestors[-1]
+                parent_dense_id = gid_to_dense[parent_gid]
+                anc = last_tok_of_group[parent_gid]
                 base_depth = depths[anc] + 1
             else:
+                parent_dense_id = -1
                 anc = -1
                 base_depth = 0
 
-            for offset, tok in enumerate(range(seg_start, seg_end)):
+            for offset, tok in enumerate(range(seg.start, seg.end)):
                 parent_tok[tok] = anc if offset == 0 else tok - 1
                 depths[tok] = base_depth + offset
-            last_tok_of_group[gid] = seg_end - 1
+            last_tok_of_group[seg.group_id] = seg.end - 1
 
-            if gid not in gid_to_dense:
-                dense_id = len(gid_to_dense)
-                gid_to_dense[gid] = dense_id
-                parent_dense.append(gid_to_dense.get(pid, -1) if has_parent else -1)
-            else:
-                dense_id = gid_to_dense[gid]
-            seg_ids_out[b, seg_start:seg_end] = dense_id
-            seg_runs.append((seg_start, seg_end, dense_id, parent_dense[dense_id]))
+            seg_ids_out[b, seg.start : seg.end] = dense_id
+            seg_runs.append((seg.start, seg.end, dense_id, parent_dense_id))
 
         parent_toks_by_row.append(parent_tok)
         depths_out[b] = torch.tensor(depths, dtype=torch.int64)
-
-        n_groups = max(1, len(gid_to_dense))
-        max_groups = max(max_groups, n_groups)
-        anc_mat = [[False] * n_groups for _ in range(n_groups)]
-        for g in range(len(gid_to_dense)):
-            cur = g
-            while cur >= 0 and not anc_mat[g][cur]:
-                anc_mat[g][cur] = True
-                cur = parent_dense[cur]
         per_row_anc.append(anc_mat)
         sig_rows.append(tuple(seg_runs))
 
@@ -179,7 +171,7 @@ def build_inkling2_prefix_tree_state(
     parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
     analysis = _analyze_prefix_tree(group_ids_cpu, parent_ids_cpu)
     sconv_plan = build_sconv_plan_from_parents(
-        group_ids=group_ids_cpu,
+        group_ids=analysis.seg_ids_bs,
         parent_toks_by_row=analysis.parent_toks_by_row,
         width=sconv_width,
         device=device,
@@ -517,6 +509,13 @@ def build_inkling2_context_parallel_state(
 
     q_depths_t = torch.tensor([local_depths], dtype=torch.int64, device=device)
     q_seg_t = torch.tensor([local_segs], dtype=torch.int64, device=device)
+    ownership_sig = tuple(
+        tuple(
+            (int(g_start), int(g_end), int(l_start))
+            for g_start, g_end, l_start in ranges
+        )
+        for ranges in rank_plan.token_layout_index.ownership_ranges_by_rank
+    )
     return Inkling2PrefixTreeState(
         positions=q_depths_t.transpose(0, 1).contiguous(),
         q_depths=q_depths_t,
@@ -531,6 +530,7 @@ def build_inkling2_context_parallel_state(
             ownership.cp_size,
             local_padded,
             s_global,
+            ownership_sig,
             analysis.sig_rows,
         ),
         local_kv_plan=local_kv_plan,
@@ -548,7 +548,7 @@ def _causal_fallback_state(
 ) -> Inkling2PrefixTreeState:
     if cu_seqlens is None:
         group_ids = torch.zeros((batch, seq_len), dtype=torch.int64)
-        parent_ids = torch.full((batch, seq_len), -1, dtype=torch.int64)
+        parent_ids = torch.zeros((batch, seq_len), dtype=torch.int64)
     else:
         if batch != 1:
             raise ValueError("Packed cu_seqlens requires batch size 1")
@@ -560,6 +560,7 @@ def _causal_fallback_state(
             end = min(seq_len, int(bounds[doc_idx + 1]))
             if end > start:
                 group_ids[0, start:end] = doc_idx
+                parent_ids[0, start:end] = doc_idx
     return build_inkling2_prefix_tree_state(
         group_ids=group_ids,
         parent_ids=parent_ids,

@@ -1761,7 +1761,9 @@ class SelfAttentionLinearProjLoRA(torch.nn.Module):
 
         lora_output = self.lora(x)
         if self.reduce_output and self.provider.tensor_model_parallel_size > 1:
-            if self.provider.sequence_parallel:
+            if getattr(
+                self.linear_proj, "sequence_parallel", self.provider.sequence_parallel
+            ):
                 lora_output = reduce_scatter_to_sequence_parallel_region(lora_output)
             else:
                 lora_output = reduce_from_tensor_model_parallel_region(lora_output)

@@ -133,6 +133,12 @@ def _needs_local_hf_prefetch(task: Any) -> bool:
 
 def _needs_expert_slice_prefetch(task: Any) -> bool:
     mapping = task.mapping
+    if (
+        int(getattr(mapping, "tp_size", 1)) > 1
+        and int(getattr(mapping, "tp_rank", 0)) != 0
+        and bool(getattr(mapping, "tp_rank0_only_hf_read", False))
+    ):
+        return False
     return (
         int(getattr(mapping, "ep_size", 1)) > 1
         and bool(getattr(mapping, "is_expert", False))
@@ -992,6 +998,8 @@ def _sequential_load_weights_hf_to_megatron(
     tasks: list[Any],
     allowed_mismatched_params: list[str] | None = None,
 ) -> list[Any]:
+    from art.megatron.runtime._fast_weight_loader import _tp_non_zero_skips_hf_read
+
     hf_state_dict = hf_pretrained.state
     raw_cache = load_unique_hf_keys_once(
         tasks,
@@ -1006,7 +1014,9 @@ def _sequential_load_weights_hf_to_megatron(
         if task is None or task.megatron_module is None:
             continue
         hf_param = task.mapping.hf_param
-        if (
+        if _tp_non_zero_skips_hf_read(task):
+            hf_weights = None
+        elif (
             isinstance(hf_param, str)
             and hf_param in raw_cache
             and hf_param not in hf_state_dict

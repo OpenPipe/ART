@@ -354,3 +354,148 @@ def test_lora_vllm_roundtrip_and_param_canonicalization() -> None:
         )
         == "decoder.layers.0.self_attention.wo_ud.weight"
     )
+
+
+def test_per_expert_lora_vllm_roundtrip_preserves_distinct_experts_without_layout_key() -> (
+    None
+):
+    torch.manual_seed(11)
+    rank, hidden, inter, num_experts = 4, 16, 12, 4
+    prefix = "base_model.model.model.llm.layers.0"
+
+    w1_a = torch.randn(num_experts, rank, hidden)
+    w3_a = torch.randn(num_experts, rank, hidden)
+    w1_b = torch.randn(num_experts, inter, rank)
+    w3_b = torch.randn(num_experts, inter, rank)
+    w2_a = torch.randn(num_experts, rank, inter)
+    w2_b = torch.randn(num_experts, hidden, rank)
+
+    # 1) Packed 2D input with NO "art_lora_layout" key (default LoraLayout() per_expert).
+    packed_tensors = {
+        f"{prefix}.mlp.experts.w1.lora_A.weight": w1_a.reshape(
+            num_experts * rank, hidden
+        ).contiguous(),
+        f"{prefix}.mlp.experts.w1.lora_B.weight": w1_b.permute(1, 2, 0)
+        .reshape(inter, rank * num_experts)
+        .contiguous(),
+        f"{prefix}.mlp.experts.w3.lora_A.weight": w3_a.reshape(
+            num_experts * rank, hidden
+        ).contiguous(),
+        f"{prefix}.mlp.experts.w3.lora_B.weight": w3_b.permute(1, 2, 0)
+        .reshape(inter, rank * num_experts)
+        .contiguous(),
+        f"{prefix}.mlp.experts.w2.lora_A.weight": w2_a.reshape(
+            num_experts * rank, inter
+        ).contiguous(),
+        f"{prefix}.mlp.experts.w2.lora_B.weight": w2_b.permute(1, 2, 0)
+        .reshape(hidden, rank * num_experts)
+        .contiguous(),
+    }
+    cfg_no_layout = {"r": rank}
+
+    exported, _ = inkling2_to_vllm_lora_tensors(
+        packed_tensors, adapter_config=cfg_no_layout
+    )
+    assert exported[f"{prefix}.mlp.experts.w1.lora_A.weight"].shape == (
+        num_experts,
+        rank,
+        hidden,
+    )
+    assert exported[f"{prefix}.mlp.experts.w3.lora_A.weight"].shape == (
+        num_experts,
+        rank,
+        hidden,
+    )
+    assert exported[f"{prefix}.mlp.experts.w2.lora_B.weight"].shape == (
+        num_experts,
+        hidden,
+        rank,
+    )
+
+    restored = inkling2_from_vllm_lora_tensors(exported, adapter_config=cfg_no_layout)
+    for e in range(num_experts):
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.gate_proj.lora_A.weight"], w1_a[e]
+        )
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.up_proj.lora_A.weight"], w3_a[e]
+        )
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.down_proj.lora_B.weight"], w2_b[e]
+        )
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.gate_proj.lora_B.weight"], w1_b[e]
+        )
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.up_proj.lora_B.weight"], w3_b[e]
+        )
+        assert torch.equal(
+            restored[f"{prefix}.mlp.experts.{e}.down_proj.lora_A.weight"], w2_a[e]
+        )
+
+    # 2) Re-export from per-expert dict with NO "art_lora_layout" key (and explicit per_expert).
+    for cfg in (
+        cfg_no_layout,
+        {"r": rank, "art_lora_layout": {"expert": "per_expert"}},
+    ):
+        reexported, _ = inkling2_to_vllm_lora_tensors(restored, adapter_config=cfg)
+        for k, v in exported.items():
+            assert torch.equal(reexported[k], v)
+
+    # 3) Identical expert slices without "art_lora_layout" still collapse to [1, ...].
+    shared_restored = dict(restored)
+    for e in range(num_experts):
+        shared_restored[f"{prefix}.mlp.experts.{e}.gate_proj.lora_A.weight"] = w1_a[0]
+        shared_restored[f"{prefix}.mlp.experts.{e}.up_proj.lora_A.weight"] = w3_a[0]
+        shared_restored[f"{prefix}.mlp.experts.{e}.down_proj.lora_B.weight"] = w2_b[0]
+    collapsed, _ = inkling2_to_vllm_lora_tensors(
+        shared_restored, adapter_config=cfg_no_layout
+    )
+    assert collapsed[f"{prefix}.mlp.experts.w1.lora_A.weight"].shape == (
+        1,
+        rank,
+        hidden,
+    )
+    assert collapsed[f"{prefix}.mlp.experts.w3.lora_A.weight"].shape == (
+        1,
+        rank,
+        hidden,
+    )
+    assert collapsed[f"{prefix}.mlp.experts.w2.lora_B.weight"].shape == (
+        1,
+        hidden,
+        rank,
+    )
+
+
+def test_spec_validation_and_max_position_embeddings_fallback() -> None:
+    # model_max_length falls back to max_position_embeddings when absent.
+    cfg = _small_config_dict()
+    cfg["text_config"]["max_position_embeddings"] = 262144
+    cfg["text_config"].pop("model_max_length", None)
+    assert parse_inkling2_text_spec(cfg).model_max_length == 262144
+
+    # Explicit model_max_length wins over max_position_embeddings.
+    cfg["text_config"]["model_max_length"] = 65536
+    assert parse_inkling2_text_spec(cfg).model_max_length == 65536
+
+    # Explicit null max_position_embeddings without model_max_length falls back to 1048576.
+    cfg["text_config"].pop("model_max_length", None)
+    cfg["text_config"]["max_position_embeddings"] = None
+    assert parse_inkling2_text_spec(cfg).model_max_length == 1048576
+
+    # gate_rank must be positive.
+    with pytest.raises(ValueError, match="gate_rank"):
+        Inkling2LoopSpec(core_start=6, core_end=18, num_passes=2, gate_rank=0)
+
+    # loop.core_end must not exceed num_hidden_layers.
+    bad_end = _mini_config_dict()
+    bad_end["text_config"]["loop_config"]["core_end"] = 30
+    with pytest.raises(ValueError, match="core_end"):
+        parse_inkling2_text_spec(bad_end)
+
+    # loop.core_start must be aligned to n_layers_per_attn_res_block.
+    bad_start = _mini_config_dict()
+    bad_start["text_config"]["loop_config"]["core_start"] = 5
+    with pytest.raises(ValueError, match="n_layers_per_attn_res_block"):
+        parse_inkling2_text_spec(bad_start)

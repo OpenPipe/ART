@@ -32,12 +32,18 @@ from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
 from art.megatron.inkling2.spec import require_inkling2_spec
 
 
-def _linear(module: nn.Module, x: Tensor, lora: nn.Module | None = None) -> Tensor:
+def _linear(
+    module: nn.Module,
+    x: Tensor,
+    lora: nn.Module | None = None,
+    *,
+    lora_x: Tensor | None = None,
+) -> Tensor:
     out, bias = module(x)
     if bias is not None:
         out = out + bias
     if lora is not None:
-        out = out + lora(x)
+        out = out + lora(x if lora_x is None else lora_x)
     return out
 
 
@@ -255,11 +261,32 @@ class Inkling2SelfAttention(MegatronModule):
         positions = state.positions
         sconv_halo = state.sconv_plan
 
-        query = _linear(self.wq_du, xq, self.wq_du_lora)
-        key = _linear(self.wk_dv, xk, self.wk_dv_lora)
-        value = _linear(self.wv_dv, xv, self.wv_dv_lora)
-        rel = _linear(self.wr_du, xq, self.wr_du_lora)
-        gate = _linear(self.gate_attn, xq, self.gate_attn_lora)
+        tp_lora_inputs: dict[int, Tensor] = {}
+        if self.tp_size > 1:
+            for src, needed in (
+                (
+                    xq,
+                    self.wq_du_lora is not None
+                    or self.wr_du_lora is not None
+                    or self.gate_attn_lora is not None,
+                ),
+                (xk, self.wk_dv_lora is not None),
+                (xv, self.wv_dv_lora is not None),
+            ):
+                if needed and id(src) not in tp_lora_inputs:
+                    tp_lora_inputs[id(src)] = cast(
+                        Tensor,
+                        copy_to_tensor_model_parallel_region(src, group=self.tp_group),
+                    )
+        xq_lora = tp_lora_inputs.get(id(xq), xq)
+        xk_lora = tp_lora_inputs.get(id(xk), xk)
+        xv_lora = tp_lora_inputs.get(id(xv), xv)
+
+        query = _linear(self.wq_du, xq, self.wq_du_lora, lora_x=xq_lora)
+        key = _linear(self.wk_dv, xk, self.wk_dv_lora, lora_x=xk_lora)
+        value = _linear(self.wv_dv, xv, self.wv_dv_lora, lora_x=xv_lora)
+        rel = _linear(self.wr_du, xq, self.wr_du_lora, lora_x=xq_lora)
+        gate = _linear(self.gate_attn, xq, self.gate_attn_lora, lora_x=xq_lora)
         sink = _linear(self.attn_sink_proj, xq, None)
 
         if self.is_local:

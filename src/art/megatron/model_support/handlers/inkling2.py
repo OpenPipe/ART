@@ -21,6 +21,7 @@ from art.megatron.model_support.spec import (
     ExpertPackedLoraGroup,
     ExpertPackedLoraSlot,
     LayerFamilyInstance,
+    NativeVllmLoraStatus,
     PrefixTreeModelStateContext,
 )
 
@@ -93,7 +94,7 @@ class Inkling2Handler(DefaultMoeHandler):
     key = "inkling2"
     is_moe = True
     cp_supported = True
-    native_vllm_lora_status = "validated"
+    native_vllm_lora_status: NativeVllmLoraStatus = "validated"
     supports_lora_layout = True
 
     def default_lora_layout(self) -> Any:

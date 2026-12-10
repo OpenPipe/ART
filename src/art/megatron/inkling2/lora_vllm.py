@@ -61,8 +61,21 @@ def _unpack_rank_major_expert_cols(
 def _is_shared_outer(adapter_config: dict[str, Any]) -> bool:
     layout = adapter_config.get("art_lora_layout")
     if isinstance(layout, dict):
-        return str(layout.get("expert", "shared_outer")) == "shared_outer"
-    return True
+        return str(layout.get("expert", "")) == "shared_outer"
+    return False
+
+
+def _should_collapse_shared_slot(
+    ten: torch.Tensor,
+    *,
+    shared_outer: bool,
+    is_shared_slot: bool,
+) -> bool:
+    if not is_shared_slot or int(ten.shape[0]) <= 1:
+        return False
+    if shared_outer:
+        return True
+    return all(torch.equal(ten[0], ten[e]) for e in range(1, int(ten.shape[0])))
 
 
 def _canonicalize_unembed_key(key: str) -> str:
@@ -128,7 +141,9 @@ def _export_packed_moe_group(
     )
     for proj, _, lora, is_shared_slot in _SLOT_SPECS:
         ten = unpacked[(proj, lora)]
-        if shared_outer and is_shared_slot:
+        if _should_collapse_shared_slot(
+            ten, shared_outer=shared_outer, is_shared_slot=is_shared_slot
+        ):
             ten = ten[:1]
         out[f"{prefix}.{proj}.{lora}.weight"] = ten.contiguous()
 
@@ -148,11 +163,10 @@ def _export_per_expert_moe_group(
             raise RuntimeError(
                 f"Incomplete Inkling 2 MoE LoRA block for {prefix}"
             ) from exc
-        merged = (
-            items[0].unsqueeze(0)
-            if (shared_outer and is_shared_slot)
-            else torch.stack(items, dim=0)
+        should_collapse = is_shared_slot and (
+            shared_outer or all(torch.equal(items[0], item) for item in items[1:])
         )
+        merged = items[0].unsqueeze(0) if should_collapse else torch.stack(items, dim=0)
         out[f"{prefix}.{proj}.{lora}.weight"] = merged.contiguous()
 
 

@@ -10,7 +10,9 @@ from typing import Any, cast
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
+    gather_from_tensor_model_parallel_region,
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -25,7 +27,11 @@ from art.megatron.inkling2.ops import (
     static_short_conv,
 )
 from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
-from art.megatron.inkling2.spec import Inkling2TextSpec, require_inkling2_spec
+from art.megatron.inkling2.spec import (
+    Inkling2TextSpec,
+    require_inkling2_spec,
+    validate_inkling2_pipeline_parallel,
+)
 from art.megatron.runtime.te_cutlass_grouped_gemm import (
     release_transient_moe_dispatcher_state,
 )
@@ -99,12 +105,17 @@ class Inkling2FinalNorm(MegatronModule):
         )
         self.attn_res_eps = float(getattr(config, "layernorm_epsilon", 1e-6))
         params_dtype = getattr(config, "params_dtype", torch.bfloat16)
-        use_cpu_init = bool(getattr(config, "use_cpu_initialization", False))
-        device = (
-            torch.device("cuda", torch.cuda.current_device())
-            if (not use_cpu_init and torch.cuda.is_available())
-            else None
+        use_meta_init = (
+            bool(getattr(config, "init_model_with_meta_device", False))
+            or torch.get_default_device().type == "meta"
         )
+        use_cpu_init = bool(getattr(config, "use_cpu_initialization", False))
+        if use_meta_init:
+            device: torch.device | None = torch.device("meta")
+        elif not use_cpu_init and torch.cuda.is_available():
+            device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            device = None
         weight = nn.Parameter(
             torch.ones((hidden_size,), dtype=params_dtype, device=device)
         )
@@ -362,7 +373,6 @@ class Inkling2TransformerLayer(TransformerLayer):
 @dataclass(frozen=True)
 class _DecoderRunConfig:
     recompute: bool
-    distribute_saved: bool
     normalize_values: bool
     attn_res_eps: float
     msg_queries: Tensor | None
@@ -429,7 +439,10 @@ def _run_layer_range(
                     Tensor,
                     tensor_parallel.checkpoint(
                         capture_routes(visit_fn),
-                        run_cfg.distribute_saved,
+                        # `h` stays live in the AttnRes `bank` / `pre_loop_hidden`
+                        # across layers, so CheckpointFunction must not flatten/shard
+                        # `args[0].data` in place.
+                        False,
                         h,
                         *bank_snapshot,
                         *prev_sources,
@@ -464,6 +477,7 @@ def _inkling2_decoder_forward(
     del padding_mask, kwargs
 
     cfg = decoder.config
+    validate_inkling2_pipeline_parallel(cfg)
     spec = require_inkling2_spec(cfg)
     layers: Sequence[Inkling2TransformerLayer] = decoder.layers
     run_cfg = _DecoderRunConfig(
@@ -471,7 +485,6 @@ def _inkling2_decoder_forward(
             getattr(cfg, "recompute_granularity", None) == "full"
             and torch.is_grad_enabled()
         ),
-        distribute_saved=bool(getattr(cfg, "distribute_saved_activations", False)),
         normalize_values=spec.attn_res_normalize_values,
         attn_res_eps=spec.rms_norm_eps,
         msg_queries=getattr(decoder, "message_input_query", None),
@@ -553,15 +566,45 @@ def _inkling2_output_layer_forward(
         logits = logits + bias
         bias = None
 
+    tp_group = getattr(output_layer, "tp_group", None)
+    tp_size = int(tp_group.size()) if tp_group is not None else 1
+    should_gather = (
+        runtime_gather_output
+        if runtime_gather_output is not None
+        else bool(getattr(output_layer, "gather_output", False))
+    )
+
     lm_head_lora = getattr(output_layer, "lm_head_lora", None)
     if lm_head_lora is not None:
         lora_input = input_
         if bool(getattr(output_layer, "sequence_parallel", False)):
-            lora_input = gather_from_sequence_parallel_region(
-                lora_input,
-                group=getattr(output_layer, "tp_group", None),
+            lora_input = cast(
+                Tensor,
+                gather_from_sequence_parallel_region(
+                    lora_input,
+                    group=tp_group,
+                ),
             )
-        logits = logits + lm_head_lora(lora_input)
+        elif tp_size > 1 and not bool(
+            getattr(output_layer, "disable_grad_reduce", False)
+        ):
+            lora_input = cast(
+                Tensor,
+                copy_to_tensor_model_parallel_region(
+                    lora_input,
+                    group=tp_group,
+                ),
+            )
+        lora_out = lm_head_lora(lora_input)
+        if should_gather and tp_size > 1:
+            lora_out = cast(
+                Tensor,
+                gather_from_tensor_model_parallel_region(
+                    lora_out,
+                    group=tp_group,
+                ),
+            )
+        logits = logits + lora_out.to(dtype=logits.dtype)
 
     logits = logits.float()
     spec = require_inkling2_spec(output_layer.config)
@@ -574,8 +617,7 @@ def _inkling2_output_layer_forward(
     local_vocab = int(logits.shape[-1])
     total_vocab = int(getattr(output_layer, "output_size", local_vocab))
     start = 0
-    if local_vocab != total_vocab:
-        tp_group = getattr(output_layer, "tp_group", None)
+    if not should_gather and local_vocab != total_vocab:
         if tp_group is not None and torch.distributed.is_initialized():
             start = int(torch.distributed.get_rank(tp_group)) * local_vocab
     if start + local_vocab > unpadded_int:

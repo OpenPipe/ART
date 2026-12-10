@@ -92,6 +92,8 @@ class _LazyBf16DequantExperts:
 
 
 class _InterleavedBf16GateUpMapping(FusedGatedExpertMapping):
+    tp_rank0_only_hf_read = True
+
     def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
         del global_param_name
         return ()
@@ -101,6 +103,8 @@ class _InterleavedBf16GateUpMapping(FusedGatedExpertMapping):
         hf_weights: Any,
         megatron_module: torch.nn.Module,
     ) -> torch.Tensor:
+        if self.tp_rank != 0:
+            return self._gated_mapping.hf_to_megatron(None, megatron_module)
         expert_idx = int(extract_expert_number_from_param(self.megatron_param))
         expert_weight = hf_weights[expert_idx]
         return self._gated_mapping.hf_to_megatron(
@@ -139,55 +143,72 @@ def _load_frozen_quant_expert(
     split_fn: Callable[[torch.Tensor, int], list[torch.Tensor]],
 ) -> torch.Tensor:
     normalized = mapping._normalize_expert_param_name(mapping.megatron_param)
-    linear_mod, _ = get_module_and_param_from_name(megatron_module, normalized)
+    linear_mod, target_param = get_module_and_param_from_name(
+        megatron_module, normalized
+    )
     global_expert = int(extract_expert_number_from_param(mapping.megatron_param))
     local_expert = global_expert % int(linear_mod.num_gemms)
-    target_param = linear_mod._buffers[f"weight{local_expert}"]
 
-    payload = (
-        hf_weights
-        if isinstance(hf_weights, _QuantExpertPayload)
-        else _QuantExpertPayload(fmt="bf16", weight=hf_weights)
-    )
+    payload: _QuantExpertPayload | None = None
+    if hf_weights is not None:
+        payload = (
+            hf_weights
+            if isinstance(hf_weights, _QuantExpertPayload)
+            else _QuantExpertPayload(fmt="bf16", weight=hf_weights)
+        )
 
     w_splits: list[torch.Tensor] | None = None
     s_splits: list[torch.Tensor] | None = None
     if mapping.tp_rank == 0:
+        assert payload is not None
         w_splits = split_fn(payload.weight[global_expert], mapping.tp_size)
         if payload.scale is not None:
             s_splits = split_fn(payload.scale[global_expert], mapping.tp_size)
 
-    if payload.fmt in ("nvfp4", "mxfp8") and linear_mod._scale is not None:
-        scale_target = linear_mod._scale[local_expert]
+    scale_buf = getattr(linear_mod, "_scale", None)
+    if scale_buf is not None:
+        scale_target = scale_buf[local_expert]
         scale_conv = scatter_raw_tensor_to_tp(mapping, s_splits, scale_target)
         if scale_conv.data_ptr() != scale_target.data_ptr():
             scale_target.copy_(scale_conv, non_blocking=True)
-    if (
-        payload.fmt == "nvfp4"
-        and linear_mod._amax is not None
-        and payload.amax is not None
-    ):
-        amax_val = payload.amax[global_expert].to(
-            device=linear_mod._amax.device, dtype=torch.float32, non_blocking=True
-        )
-        linear_mod._amax[local_expert].copy_(amax_val, non_blocking=True)
-    if (
-        payload.fmt == "nvfp4"
-        and linear_mod._outer_denom is not None
-        and payload.outer_denom is not None
-    ):
-        denom_val = payload.outer_denom.reshape(1).to(
-            device=linear_mod._outer_denom.device,
-            dtype=torch.float32,
-            non_blocking=True,
-        )
-        linear_mod._outer_denom.copy_(denom_val, non_blocking=True)
+
+    amax_buf = getattr(linear_mod, "_amax", None)
+    if amax_buf is not None:
+        amax_target = amax_buf[local_expert : local_expert + 1]
+        if mapping.tp_rank == 0:
+            assert payload is not None and payload.amax is not None
+            amax_val = (
+                payload.amax[global_expert]
+                .reshape(1)
+                .to(device=amax_buf.device, dtype=torch.float32, non_blocking=True)
+            )
+        else:
+            amax_val = torch.empty(1, device=amax_buf.device, dtype=torch.float32)
+        if mapping.tp_size > 1:
+            amax_val = mapping.broadcast_tensor_to_tp_ranks(amax_val, src_rank=0)
+        amax_target.copy_(amax_val, non_blocking=True)
+
+    denom_buf = getattr(linear_mod, "_outer_denom", None)
+    if denom_buf is not None:
+        if mapping.tp_rank == 0:
+            assert payload is not None and payload.outer_denom is not None
+            denom_val = payload.outer_denom.reshape(1).to(
+                device=denom_buf.device,
+                dtype=torch.float32,
+                non_blocking=True,
+            )
+        else:
+            denom_val = torch.empty(1, device=denom_buf.device, dtype=torch.float32)
+        if mapping.tp_size > 1:
+            denom_val = mapping.broadcast_tensor_to_tp_ranks(denom_val, src_rank=0)
+        denom_buf.copy_(denom_val, non_blocking=True)
 
     return scatter_raw_tensor_to_tp(mapping, w_splits, target_param)
 
 
 class _FrozenQuantExpertMappingMixin:
     is_grouped_export = True
+    tp_rank0_only_hf_read = True
     hf_param: str
     allow_hf_name_mismatch = True
 
@@ -235,6 +256,8 @@ class _Inkling2FrozenQuantDownMapping(
 
 
 class _Inkling2MessageQueriesMapping(ReplicatedMapping):
+    tp_rank0_only_hf_read = True
+
     def __init__(self, megatron_param: str, hf_param: dict[str, str]) -> None:
         super().__init__(megatron_param, hf_param)
         self.allow_hf_name_mismatch = True
@@ -294,6 +317,7 @@ def _extract_hf_quant_formats(
         getattr(hf_pretrained, "pretrained_model_name_or_path", None),
         getattr(hf_pretrained, "local_dir", None),
         getattr(getattr(hf_pretrained, "config", None), "_name_or_path", None),
+        getattr(state_source, "path", None),
         getattr(state_source, "base_path", None),
         getattr(state_source, "model_path", None),
     )
@@ -434,12 +458,16 @@ def _layer_mappings(
             for wname in ("down_weight", "forget_weight", "gain_weight")
         )
 
+    use_quant_layer = quant_experts and spec.quant_format_for_layer(idx) in (
+        "nvfp4",
+        "mxfp8",
+    )
     fc1_cls = (
         _Inkling2FrozenQuantGateUpMapping
-        if quant_experts
+        if use_quant_layer
         else _InterleavedBf16GateUpMapping
     )
-    fc2_cls = _Inkling2FrozenQuantDownMapping if quant_experts else FusedExpertMapping
+    fc2_cls = _Inkling2FrozenQuantDownMapping if use_quant_layer else FusedExpertMapping
     mappings.append(
         fc1_cls(
             f"{m_layer}.mlp.experts.linear_fc1.weight*",
@@ -631,11 +659,7 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
         fmt = _detect_expert_format(hf_param, all_keys)
         weight = hf_state_dict[hf_param]
         if fmt is None:
-            return (
-                _QuantExpertPayload(fmt="bf16", weight=weight)
-                if quant_experts
-                else weight
-            )
+            return weight
 
         scale = hf_state_dict[f"{hf_param}_scale"]
         if fmt == "nvfp4":

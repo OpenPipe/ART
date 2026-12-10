@@ -25,7 +25,7 @@ _BLACKWELL_BACKWARD_KERNEL_OPTIONS: dict[str, Any] = {
 
 
 def raise_recompile_limits() -> None:
-    """Raise TorchDynamo default recompile limits so recompute threads stay compiled."""
+    """Raise TorchDynamo recompile limits so recompute threads stay compiled."""
     try:
         import torch._dynamo
     except Exception:
@@ -38,6 +38,9 @@ def raise_recompile_limits() -> None:
         entry = getattr(config, "_config", {}).get(name)
         if entry is not None and isinstance(getattr(entry, "default", None), int):
             entry.default = max(entry.default, limit)
+        current = getattr(config, name, None)
+        if isinstance(current, int):
+            setattr(config, name, max(int(current), limit))
 
 
 def flex_padded_length(seq_len: int) -> int:
