@@ -83,20 +83,17 @@ class CpKvExchangePlan:
         """Exchange ``(key, value)`` in a single CP all-to-all collective."""
         if self.mode == "halo":
             n_send = int(self.send_indices.numel())
-            if n_send > 0:
-                packed_send = torch.cat(
-                    (
-                        key.index_select(0, self.send_indices),
-                        value.index_select(0, self.send_indices),
-                    ),
-                    dim=2,
-                )
-                id_indices = torch.arange(n_send, dtype=torch.int64, device=key.device)
-            else:
-                packed_send = key.new_empty(
-                    (0, int(key.shape[1]), 2 * int(key.shape[2]), int(key.shape[3]))
-                )
-                id_indices = self.send_indices
+            # Always derive packed_send from (key, value) via index_select even when
+            # n_send == 0 so autograd stays attached on every CP rank and backward
+            # all_to_all_single never deadlocks on send-empty, recv-nonempty ranks.
+            packed_send = torch.cat(
+                (
+                    key.index_select(0, self.send_indices),
+                    value.index_select(0, self.send_indices),
+                ),
+                dim=2,
+            )
+            id_indices = torch.arange(n_send, dtype=torch.int64, device=key.device)
             remote = cp_exchange_rows(
                 packed_send,
                 send_indices=id_indices,

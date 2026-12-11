@@ -592,3 +592,48 @@ def test_gpu_multitile_parity_and_zero_recompile_dynamic_flex() -> None:
     assert total_compiles == compiles_after_warmup, (
         f"Expected 0 recompiles after warmup ({compiles_after_warmup}), got {total_compiles}"
     )
+
+
+def test_exchange_kv_pair_empty_send_preserves_backward_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Send-empty, recv-nonempty halo rank must still execute backward all_to_all_single."""
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def fake_all_to_all_single(
+        output: torch.Tensor,
+        input_tensor: torch.Tensor,
+        *,
+        output_split_sizes: list[int] | tuple[int, ...],
+        input_split_sizes: list[int] | tuple[int, ...],
+        group: Any = None,
+    ) -> None:
+        del group
+        calls.append((tuple(input_split_sizes), tuple(output_split_sizes)))
+        output.zero_()
+        if output.numel() > 0:
+            output.fill_(1.0)
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", fake_all_to_all_single)
+
+    plan = CpKvExchangePlan(
+        mode="halo",
+        cp_group=object(),
+        kv_depths=torch.zeros((1, 6), dtype=torch.int64),
+        kv_seg_ids=torch.zeros((1, 6), dtype=torch.int64),
+        send_indices=torch.empty((0,), dtype=torch.int64),
+        send_splits=(0, 0),
+        recv_splits=(2, 0),
+    )
+    key = torch.randn(4, 1, 2, 8, requires_grad=True)
+    value = torch.randn(4, 1, 2, 8, requires_grad=True)
+
+    k_out, v_out = plan.exchange_kv_pair(key, value)
+    assert k_out.shape == (6, 1, 2, 8)
+    assert v_out.shape == (6, 1, 2, 8)
+    assert k_out.requires_grad and v_out.requires_grad
+    (k_out.sum() + v_out.sum()).backward()
+
+    # Forward collective + backward reverse collective must both execute.
+    assert calls == [((0, 0), (2, 0)), ((2, 0), (0, 0))]
+    assert key.grad is not None and value.grad is not None
