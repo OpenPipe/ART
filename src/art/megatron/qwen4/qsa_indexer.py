@@ -236,28 +236,29 @@ def _triton_bf16_score_and_topk(
         if k_end_ids is not None
         else q_ids_i32
     )
-    _qsa_index_scores_kernel[grid](
-        q_3d,
-        k_2d,
-        q_ids_i32,
-        k_ids_i32,
-        out,
-        q_len,
-        k_len,
-        *q_3d.stride(),
-        *k_2d.stride(),
-        *out.stride(),
-        float(scale),
-        COMPRESS_RATIO=compress_ratio,  # ty: ignore[invalid-argument-type]
-        HEADS=heads,  # ty: ignore[invalid-argument-type]
-        HEAD_DIM=head_dim,  # ty: ignore[invalid-argument-type]
-        BLOCK_Q=block_q,  # ty: ignore[invalid-argument-type]
-        BLOCK_K=block_k,  # ty: ignore[invalid-argument-type]
-        EXPLICIT_IDS=(k_end_ids is not None),  # ty: ignore[invalid-argument-type]
-        RANKING_KEYS=(not use_flashinfer),  # ty: ignore[invalid-argument-type]
-        num_warps=4,  # ty: ignore[unknown-argument]
-        num_stages=3,  # ty: ignore[unknown-argument]
-    )
+    with torch.cuda.device(q_3d.device):
+        _qsa_index_scores_kernel[grid](
+            q_3d,
+            k_2d,
+            q_ids_i32,
+            k_ids_i32,
+            out,
+            q_len,
+            k_len,
+            *q_3d.stride(),
+            *k_2d.stride(),
+            *out.stride(),
+            float(scale),
+            COMPRESS_RATIO=compress_ratio,  # ty: ignore[invalid-argument-type]
+            HEADS=heads,  # ty: ignore[invalid-argument-type]
+            HEAD_DIM=head_dim,  # ty: ignore[invalid-argument-type]
+            BLOCK_Q=block_q,  # ty: ignore[invalid-argument-type]
+            BLOCK_K=block_k,  # ty: ignore[invalid-argument-type]
+            EXPLICIT_IDS=(k_end_ids is not None),  # ty: ignore[invalid-argument-type]
+            RANKING_KEYS=(not use_flashinfer),  # ty: ignore[invalid-argument-type]
+            num_warps=4,  # ty: ignore[unknown-argument]
+            num_stages=3,  # ty: ignore[unknown-argument]
+        )
     if use_flashinfer:
         top_scores, top_pos = _FLASHINFER_TOPK(
             out,

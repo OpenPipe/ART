@@ -968,6 +968,8 @@ def forward_tilelang(
                 float(scale),
             )(q_pad, k_pad, v_pad, safe_idx)
     out = out_pad[:, :, :, :orig_g, :].reshape(bsz, q_len, num_q_heads, head_dim)
+    if out._base is not None:
+        out = out.clone()
     lse = lse_pad[:, :, :, :orig_g].contiguous()
     return out, lse, safe_idx
 
@@ -1090,14 +1092,20 @@ def backward_tilelang(
                 grad_k,
                 grad_v,
             )
-    grad_q = grad_q_pad[:, :, :, :orig_g, :].reshape(bsz, q_len, num_q_heads, head_dim)
+    grad_q = (
+        grad_q_pad[:, :, :, :orig_g, :]
+        .reshape(bsz, q_len, num_q_heads, head_dim)
+        .contiguous()
+    )
+    if grad_q._base is not None:
+        grad_q = grad_q.clone()
     if splits == 1:
         dk = grad_k[:, 0, :-1].to(k.dtype).contiguous()
         dv = grad_v[:, 0, :-1].to(v.dtype).contiguous()
     else:
         dk = grad_k.sum(dim=1)[:, :-1].to(k.dtype).contiguous()
         dv = grad_v.sum(dim=1)[:, :-1].to(v.dtype).contiguous()
-    return grad_q.contiguous(), dk, dv
+    return grad_q, dk, dv
 
 
 class _QsaSparseGqaFn(torch.autograd.Function):
