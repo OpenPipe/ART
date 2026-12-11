@@ -322,6 +322,38 @@ def test_selective_ac_policy_parser_auto_planner_and_sp_reserve(
     assert ckpt_sp <= ckpt_nosp
     assert ckpt_etp3 > ckpt_etp2
 
+    # TP=1, CP=3, EP=1, ETP=3 with SP=False still gathers across ETP=3 shards!
+    cfg_tp1_etp1 = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=3,
+        sequence_parallel=False,
+    )
+    cfg_tp1_etp3 = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=3,
+        context_parallel_size=3,
+        sequence_parallel=False,
+    )
+    with torch.enable_grad():
+        ckpt_tp1_etp1, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_tp1_etp1,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(16384)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+        ckpt_tp1_etp3, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_tp1_etp3,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(16384)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert ckpt_tp1_etp3 > ckpt_tp1_etp1
+
     # CP-aware slope horizon: CP=2 (32K cp_tokens @ 65K global) caps tighter than CP=8 (8K).
     cfg_cp2 = SimpleNamespace(
         recompute_granularity="full",
@@ -457,6 +489,20 @@ def test_selective_ac_mp_sync_convergence_and_dp_wave_isolation(
     assert _simulate_grid(6, 2, 3, [48, 48, 36, 36, 36, 36], use_etp=True) == [48] * 6
     assert _simulate_grid(12, 4, 6, [48] + [38] * 11) == [48] * 12
     assert _simulate_grid(24, 8, 12, [48] + [20] * 23) == [48] * 24
+
+    # Distinct ProcessGroup handles covering identical ranks (CP=EP=4) collapse to 1 pass.
+    tp_cp_h = SimpleNamespace(size=lambda: 4, ranks=(0, 1, 2, 3))
+    ep_h = SimpleNamespace(size=lambda: 4, ranks=(0, 1, 2, 3))
+    aligned_dec = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                pg_collection=SimpleNamespace(
+                    tp=None, cp=None, tp_cp=tp_cp_h, ep=ep_h, expt_tp=None
+                )
+            )
+        ]
+    )
+    assert layer_mod._collect_mp_sync_groups(aligned_dec) == (tp_cp_h,)
 
     # Uneven CP=2 (512 vs 388 tokens): verify BOTH ranks enter all_reduce with same group!
     cp2_pg = SimpleNamespace(size=lambda: 2)
@@ -642,16 +688,16 @@ def test_selective_ac_r3_routing_replay_and_recompute_reuse_guard(
     assert len(recompute_closures) == 10
 
     # Real Inkling2TransformerLayer.forward_with_bank(..., checkpoint_mlp_only=True)
-    # must capture the active visit_index so backward recompute replays it after exit.
-    mlp_recompute_closures: list[Any] = []
+    # driven through real PyTorch autograd checkpoint recomputation on .backward().
+    from torch.utils.checkpoint import checkpoint as torch_ckpt
+
     mlp_seen_visits: list[int] = []
 
-    def _rec_mlp_ckpt(fn, distribute_saved, *args):
+    def _real_reentrant_ckpt(fn, distribute_saved, *args):
         assert distribute_saved is False
-        mlp_recompute_closures.append((fn, args))
-        return fn(*args)
+        return torch_ckpt(fn, *args, use_reentrant=True)
 
-    monkeypatch.setattr(layer_mod.tensor_parallel, "checkpoint", _rec_mlp_ckpt)
+    monkeypatch.setattr(layer_mod.tensor_parallel, "checkpoint", _real_reentrant_ckpt)
 
     real_layer = object.__new__(layer_mod.Inkling2TransformerLayer)
     torch.nn.Module.__init__(real_layer)
@@ -672,25 +718,25 @@ def test_selective_ac_r3_routing_replay_and_recompute_reuse_guard(
         cur = CURRENT_ROUTES.get()
         assert cur is not None and cur.visit_index is not None
         mlp_seen_visits.append(int(cur.visit_index))
-        return inp, None
+        return inp * 2.0, None
 
     real_layer.mlp = cast(Any, _stub_mlp)
     real_layer._mlp_sconv = cast(Any, lambda out, **kw: out)
 
     from art.megatron.routed_experts import use_route_visit
 
+    h_req = torch.randn(4, 1, 16, requires_grad=True)
     with use_routes(ctx):
         with use_route_visit(7):
-            real_layer.forward_with_bank(
-                torch.randn(4, 1, 16), bank=(), checkpoint_mlp_only=True
+            out_real = real_layer.forward_with_bank(
+                h_req, bank=(), checkpoint_mlp_only=True
             )
     assert mlp_seen_visits == [7]
-    assert len(mlp_recompute_closures) == 1
-    mlp_seen_visits.clear()
-    # Replay outside use_routes / use_route_visit to verify real capture_routes pinned visit 7.
-    fn_captured, args_captured = mlp_recompute_closures[0]
-    fn_captured(*args_captured)
-    assert mlp_seen_visits == [7]
+    # Backprop AFTER exiting both use_routes and use_route_visit to verify autograd
+    # recomputation restores visit_index=7 inside _stub_mlp.
+    out_real.sum().backward()
+    assert mlp_seen_visits == [7, 7]
+    assert h_req.grad is not None
 
 
 def test_active_only_dequant_including_192_experts_and_mode_parser(

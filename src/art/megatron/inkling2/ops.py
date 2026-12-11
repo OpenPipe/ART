@@ -2693,6 +2693,7 @@ def static_short_conv(
     if (
         inkling2_fused_ops_enabled()
         and x.is_cuda
+        and weight.is_cuda
         and x.ndim == 3
         and x.numel() > 0
         and 1 <= width <= _MAX_SCONV_WIDTH
@@ -2751,7 +2752,11 @@ def dynamic_short_conv(
     if (
         inkling2_fused_ops_enabled()
         and x.is_cuda
+        and static_weight.is_cuda
+        and dynamic_weight.is_cuda
         and x.ndim == 3
+        and dynamic_weight.ndim == 4
+        and tuple(dynamic_weight.shape[:2]) == (int(x.shape[0]), int(x.shape[1]))
         and x.numel() > 0
         and 1 <= width <= _MAX_SCONV_WIDTH
         and head_dim <= 512
@@ -2772,7 +2777,6 @@ def dynamic_short_conv(
             halo.lag_sources.is_cuda
             and int(halo.lag_sources.shape[0]) >= width
             and tuple(halo.lag_sources.shape[1:]) == (int(x.shape[0]), int(x.shape[1]))
-            and tuple(dynamic_weight.shape[:2]) == (int(x.shape[0]), int(x.shape[1]))
         ):
             return cast(
                 Tensor,

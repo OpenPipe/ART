@@ -152,7 +152,7 @@ def _estimate_visit_activation_bytes_per_cp_tok(
         moe_bytes = 0
     else:
         moe_per_row = topk * (4 * h + 4 * inter_local) * 2
-        moe_bytes = (moe_per_row * etp) // tp if sequence_parallel else moe_per_row
+        moe_bytes = (moe_per_row * etp) // sp_div
     loop_extra = ((8 * h * 2) // sp_div) if spec.is_looped else 0
     bytes_per_tok = attn_bytes + moe_bytes + loop_extra
     if not fused_ops:
@@ -207,13 +207,31 @@ def _collect_mp_sync_groups(decoder: Any) -> tuple[Any, ...]:
         if pg is not None and all(id(pg) != id(g) for g in expert):
             expert.append(pg)
 
+    def _group_ranks(pg: Any) -> tuple[int, ...] | None:
+        if hasattr(pg, "ranks"):
+            return tuple(int(r) for r in pg.ranks)
+        if hasattr(torch.distributed, "get_process_group_ranks"):
+            try:
+                return tuple(
+                    int(r) for r in torch.distributed.get_process_group_ranks(pg)
+                )
+            except Exception:
+                return None
+        return None
+
     if not primary:
         return tuple(expert)
     if not expert:
         return tuple(primary)
-    # If every expert group is identical to a primary group, one primary pass suffices.
+    # If every expert group covers the exact same ranks as a primary group (e.g.
+    # CP=EP=4 with distinct ProcessGroup handles), one primary pass suffices.
     primary_ids = {id(g) for g in primary}
-    if all(id(g) in primary_ids for g in expert):
+    primary_rank_sets = {r for g in primary if (r := _group_ranks(g)) is not None}
+    if all(
+        id(g) in primary_ids
+        or ((gr := _group_ranks(g)) is not None and gr in primary_rank_sets)
+        for g in expert
+    ):
         return tuple(primary)
 
     p_size = 1
