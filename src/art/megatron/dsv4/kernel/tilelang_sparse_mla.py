@@ -38,6 +38,18 @@ def _pad_topk_idxs(topk_idxs: torch.Tensor, block_size: int = 64) -> torch.Tenso
     return torch.cat([topk_idxs, pad], dim=-1).contiguous()
 
 
+def _bwd_threads_for_heads(block_h: int) -> int:
+    """Select thread count for single-pass TileLang sparse MQA backward.
+
+    With `BS = 32` and `T.GemmWarpPolicy.FullCol`, `block_H = 64` has
+    `(64 // 16) * (32 // 16) = 8` warps (`256` threads), doubling cp.async
+    in-flight concurrency and halving per-thread register pressure vs 128
+    threads. Smaller head blocks lack the warp tiling work to fill 256
+    threads and stay at 128.
+    """
+    return 256 if int(block_h) >= 64 else 128
+
+
 class DeepSeekV4SparseAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, kv, attn_sink, topk_idxs, sm_scale=None, output_dtype=None):
@@ -80,8 +92,61 @@ class DeepSeekV4SparseAttention(torch.autograd.Function):
         return dq, dkv, d_attn_sink, None, None, None
 
 
+class DeepSeekV4SparseAttentionFast64H(torch.autograd.Function):
+    """Single-pass 64-head TileLang sparse MQA autograd function.
+
+    Saves `o` from forward so backward computes `Delta = sum_d (O * dO)` via
+    `preprocess_o_do` instead of re-running `Q@KV^T` and `dO@KV^T`, and runs
+    all `topk` blocks in one 256-thread 64-head kernel launch without
+    chunking or FP32 `dq_accum` buffers.
+    """
+
+    @staticmethod
+    def forward(ctx, q, kv, attn_sink, topk_idxs, sm_scale=None, output_dtype=None):
+        with preserve_tilelang_env():
+            from art.megatron.dsv4.kernel import (
+                tilelang_sparse_mla_fwd as sparse_mla_fwd,
+            )
+
+            o, lse = sparse_mla_fwd.sparse_mqa_fwd_interface(
+                q, kv, attn_sink, topk_idxs, sm_scale=sm_scale
+            )
+
+        output = o if output_dtype is None else o.to(output_dtype)
+        ctx.save_for_backward(q, kv, attn_sink, o, topk_idxs, lse)
+        ctx.sm_scale = sm_scale
+
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any):
+        do = grad_outputs[0]
+        q, kv, attn_sink, o, topk_idxs, lse = ctx.saved_tensors
+        sm_scale = ctx.sm_scale
+
+        with preserve_tilelang_env():
+            from art.megatron.dsv4.kernel import (
+                tilelang_sparse_mla_bwd as sparse_mla_bwd,
+            )
+
+            dq, dkv, d_attn_sink = sparse_mla_bwd.sparse_mqa_bwd_fast_64h_interface(
+                q,
+                kv,
+                attn_sink,
+                o,
+                do.to(q.dtype),
+                topk_idxs,
+                lse,
+                sm_scale=sm_scale,
+            )
+
+        return dq, dkv, d_attn_sink, None, None, None
+
+
 @torch.compiler.disable
-def sparse_attn_tilelang(q, kv, attn_sink, topk_idxs, sm_scale=None):
+def sparse_attn_tilelang(
+    q, kv, attn_sink, topk_idxs, sm_scale=None, *, fast_64h_bwd: bool = False
+):
     """Run TileLang sparse MLA outside TorchDynamo tracing.
 
     TileLang's TVM FFI adapter uses non-literal string objects internally, which
@@ -110,7 +175,6 @@ def sparse_attn_tilelang(q, kv, attn_sink, topk_idxs, sm_scale=None):
             [attn_sink, attn_sink.new_zeros(pad_heads)],
             dim=0,
         ).contiguous()
-    out = DeepSeekV4SparseAttention.apply(
-        q, kv, attn_sink, topk_idxs, sm_scale, output_dtype
-    )
+    fn = DeepSeekV4SparseAttentionFast64H if fast_64h_bwd else DeepSeekV4SparseAttention
+    out = fn.apply(q, kv, attn_sink, topk_idxs, sm_scale, output_dtype)
     return out[:, :, :head_count, :]

@@ -20,6 +20,8 @@ Faithfully matches `dsv41_ref/inference/model.py`:
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import math
 import os
 from typing import Any
@@ -31,13 +33,44 @@ import torch.nn.functional as F
 from art.megatron.dsv41.mxfp4_experts import _get_e2m1_lut
 
 DSV41_FAKE_QUANT_ENV = "ART_DSV41_FAKE_QUANT"
+DSV41_ZERO_D2H_SYNC_ENV = "ART_DSV41_ZERO_D2H_SYNC"
+DSV41_SHARED_CSA2_PLAN_ENV = "ART_DSV41_SHARED_CSA2_PLAN"
+DSV41_FUSED_DUAL_ROPE_ENV = "ART_DSV41_FUSED_DUAL_ROPE"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _env_flag_enabled(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in _TRUTHY:
+        return True
+    if val in _FALSY:
+        return False
+    return default
 
 
 def dsv41_fake_quant_enabled(override: bool | None = None) -> bool:
     if override is not None:
         return bool(override)
-    return os.environ.get(DSV41_FAKE_QUANT_ENV, "0").strip().lower() in _TRUTHY
+    return _env_flag_enabled(DSV41_FAKE_QUANT_ENV, default=False)
+
+
+def dsv41_zero_d2h_sync_enabled() -> bool:
+    """Toggle elimination of per-layer D2H syncs (default ON; set `0` to disable)."""
+    return _env_flag_enabled(DSV41_ZERO_D2H_SYNC_ENV, default=True)
+
+
+def dsv41_shared_csa2_plan_enabled() -> bool:
+    """Toggle shared CSA2 sparse-index plan + AC recompute replay + int32 sort (default ON)."""
+    return _env_flag_enabled(DSV41_SHARED_CSA2_PLAN_ENV, default=True)
+
+
+def dsv41_fused_dual_rope_enabled() -> bool:
+    """Toggle fused Triton Dual-RoPE / Inverse-RoPE kernels on CUDA (default ON)."""
+    return _env_flag_enabled(DSV41_FUSED_DUAL_ROPE_ENV, default=True)
 
 
 def ste_fp8_ue8m0_act_quant(x: Tensor, block_size: int = 32) -> Tensor:
@@ -167,20 +200,14 @@ def compute_dsv41_rope_cos_sin(
     return torch.cos(angles), torch.sin(angles)
 
 
-def apply_dsv41_rope(
+def _apply_dsv41_rope_torch(
     x: Tensor,
     cos: Tensor,
     sin: Tensor,
     *,
     inverse: bool = False,
 ) -> Tensor:
-    """Apply interleaved complex RoPE (or its inverse) to `x[..., rope_dim]`.
-
-    Algebraically identical to `dsv41_ref/inference/model.py:274-285` using real FP32
-    arithmetic so autograd and `torch.compile` stay complex-free.
-    `cos` / `sin` broadcast over head axes (shape `[B, S, rope_dim//2]` or
-    `[B, S, 1, rope_dim//2]`).
-    """
+    """Reference FP32 interleaved complex RoPE (or inverse) on `x[..., rope_dim]`."""
     dtype = x.dtype
     x_f = x.float().view(*x.shape[:-1], -1, 2)
     x_even = x_f[..., 0]
@@ -195,6 +222,373 @@ def apply_dsv41_rope(
     return torch.stack((out_even, out_odd), dim=-1).flatten(-2).to(dtype)
 
 
+def _apply_dsv41_partial_rope_torch(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    rope_dim: int,
+    inverse: bool = False,
+) -> Tensor:
+    """Reference partial RoPE passing through `x[..., :-rope_dim]` and rotating `x[..., -rope_dim:]`."""
+    if rope_dim <= 0:
+        return x
+    if rope_dim == x.shape[-1]:
+        return _apply_dsv41_rope_torch(x, cos, sin, inverse=inverse)
+    x_nope = x[..., :-rope_dim]
+    x_pe = _apply_dsv41_rope_torch(x[..., -rope_dim:], cos, sin, inverse=inverse)
+    return torch.cat((x_nope, x_pe), dim=-1)
+
+
+_triton: Any = None
+_tl: Any = None
+_libdevice: Any = None
+_TRITON_DUAL_ROPE_KERNEL: Any = None
+_TRITON_NEXT_POW2: Any = None
+_TRITON_CDIV: Any = None
+_TRITON_DUAL_ROPE_CHECKED: bool = False
+_TRITON_DUAL_ROPE_AVAILABLE: bool = False
+
+
+def _ensure_triton_dual_rope() -> bool:
+    """Lazily compile/load the fused Triton Dual-RoPE kernel when Triton is installed."""
+    global _triton
+    global _tl
+    global _libdevice
+    global _TRITON_DUAL_ROPE_KERNEL
+    global _TRITON_NEXT_POW2
+    global _TRITON_CDIV
+    global _TRITON_DUAL_ROPE_CHECKED
+    global _TRITON_DUAL_ROPE_AVAILABLE
+    if _TRITON_DUAL_ROPE_CHECKED:
+        return _TRITON_DUAL_ROPE_AVAILABLE
+    _TRITON_DUAL_ROPE_CHECKED = True
+    try:
+        _triton = importlib.import_module("triton")
+        _tl = importlib.import_module("triton.language")
+    except Exception:
+        _TRITON_DUAL_ROPE_AVAILABLE = False
+        return False
+    lib_cand: Any = None
+    for mod_name in (
+        "triton.language.extra.cuda.libdevice",
+        "triton.language.extra.libdevice",
+    ):
+        try:
+            cand: Any = importlib.import_module(mod_name)
+            if (
+                hasattr(cand, "mul_rn")
+                and hasattr(cand, "add_rn")
+                and hasattr(cand, "sub_rn")
+            ):
+                lib_cand = cand
+                break
+        except Exception:
+            continue
+    _libdevice = lib_cand
+    use_ieee_rn = lib_cand is not None
+
+    @_triton.jit
+    def _dsv41_dual_rope_kernel(
+        x_ptr,
+        cos_ptr,
+        sin_ptr,
+        y_ptr,
+        S,
+        H,
+        sx_b,
+        sx_s,
+        sx_h,
+        sx_d,
+        sc_b,
+        sc_s,
+        sc_p,
+        ss_b,
+        ss_s,
+        ss_p,
+        sy_b,
+        sy_s,
+        sy_h,
+        NOPE_DIM: _tl.constexpr,
+        HALF_ROPE: _tl.constexpr,
+        BLOCK_NOPE: _tl.constexpr,
+        BLOCK_HALF: _tl.constexpr,
+        BLOCK_H: _tl.constexpr,
+        INVERSE: _tl.constexpr,
+        USE_IEEE_RN: _tl.constexpr,
+    ):
+        pid_bs = _tl.program_id(0).to(_tl.int64)
+        pid_h_blk = _tl.program_id(1).to(_tl.int64)
+        b = pid_bs // S
+        s = pid_bs % S
+
+        p_offs = _tl.arange(0, BLOCK_HALF)
+        p_mask = p_offs < HALF_ROPE
+        p_i64 = p_offs.to(_tl.int64)
+        c_base = b * sc_b + s * sc_s
+        s_base = b * ss_b + s * ss_s
+        c = _tl.load(cos_ptr + c_base + p_i64 * sc_p, mask=p_mask, other=1.0).to(
+            _tl.float32
+        )
+        sn = _tl.load(sin_ptr + s_base + p_i64 * ss_p, mask=p_mask, other=0.0).to(
+            _tl.float32
+        )
+
+        rope_offs = _tl.arange(0, 2 * BLOCK_HALF)
+        rope_mask = rope_offs < (2 * HALF_ROPE)
+        rope_idx = (NOPE_DIM + rope_offs).to(_tl.int64)
+
+        for dh in _tl.static_range(0, BLOCK_H):
+            h = pid_h_blk * BLOCK_H + dh
+            if h < H:
+                x_row = b * sx_b + s * sx_s + h * sx_h
+                y_row = b * sy_b + s * sy_s + h * sy_h
+                if NOPE_DIM > 0:
+                    for n0 in _tl.static_range(0, NOPE_DIM, BLOCK_NOPE):
+                        n_offs = n0 + _tl.arange(0, BLOCK_NOPE)
+                        n_mask = n_offs < NOPE_DIM
+                        n_i64 = n_offs.to(_tl.int64)
+                        vals = _tl.load(x_ptr + x_row + n_i64 * sx_d, mask=n_mask)
+                        _tl.store(y_ptr + y_row + n_i64, vals, mask=n_mask)
+                x_pair = _tl.load(
+                    x_ptr + x_row + rope_idx * sx_d, mask=rope_mask, other=0.0
+                ).to(_tl.float32)
+                x_even, x_odd = _tl.split(_tl.reshape(x_pair, (BLOCK_HALF, 2)))
+                if USE_IEEE_RN:
+                    # Explicit non-FMA IEEE round-to-nearest matches PyTorch's
+                    # separate FP32 mul + add/sub bit-for-bit, avoiding 1-ULP
+                    # midpoint tie flips across 40 MoE/sparse-index layers.
+                    t1 = _libdevice.mul_rn(x_even, c)
+                    t2 = _libdevice.mul_rn(x_odd, sn)
+                    t3 = _libdevice.mul_rn(x_even, sn)
+                    t4 = _libdevice.mul_rn(x_odd, c)
+                    if INVERSE:
+                        out_even = _libdevice.add_rn(t1, t2).to(y_ptr.dtype.element_ty)
+                        out_odd = _libdevice.sub_rn(t4, t3).to(y_ptr.dtype.element_ty)
+                    else:
+                        out_even = _libdevice.sub_rn(t1, t2).to(y_ptr.dtype.element_ty)
+                        out_odd = _libdevice.add_rn(t3, t4).to(y_ptr.dtype.element_ty)
+                else:
+                    if INVERSE:
+                        out_even = (x_even * c + x_odd * sn).to(y_ptr.dtype.element_ty)
+                        out_odd = (x_odd * c - x_even * sn).to(y_ptr.dtype.element_ty)
+                    else:
+                        out_even = (x_even * c - x_odd * sn).to(y_ptr.dtype.element_ty)
+                        out_odd = (x_even * sn + x_odd * c).to(y_ptr.dtype.element_ty)
+                out_pair = _tl.reshape(_tl.join(out_even, out_odd), (2 * BLOCK_HALF,))
+                _tl.store(y_ptr + y_row + rope_idx, out_pair, mask=rope_mask)
+
+    _TRITON_DUAL_ROPE_KERNEL = _dsv41_dual_rope_kernel
+    _TRITON_NEXT_POW2 = _triton.next_power_of_2
+    _TRITON_CDIV = _triton.cdiv
+    _TRITON_DUAL_ROPE_AVAILABLE = True
+    _dsv41_dual_rope_kernel._use_ieee_rn = use_ieee_rn
+    return True
+
+
+def _cos_sin_3d_strides(
+    t: Tensor, B: int, S: int, half_rope: int
+) -> tuple[int, int, int] | None:
+    """Normalize `cos` / `sin` broadcast strides to `(stride_b, stride_s, stride_p)`."""
+    if t.ndim == 4 and t.shape[2] == 1:
+        t = t.squeeze(2)
+    if t.ndim == 3:
+        if t.shape[1] != S or t.shape[2] != half_rope:
+            return None
+        if t.shape[0] == 1:
+            return (0, int(t.stride(1)), int(t.stride(2)))
+        if t.shape[0] == B:
+            return (int(t.stride(0)), int(t.stride(1)), int(t.stride(2)))
+        return None
+    if t.ndim == 2 and t.shape[0] == S and t.shape[1] == half_rope:
+        return (0, int(t.stride(0)), int(t.stride(1)))
+    return None
+
+
+def _launch_dsv41_dual_rope_triton(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    rope_dim: int,
+    inverse: bool,
+) -> Tensor:
+    orig_ndim = x.ndim
+    x4 = x.unsqueeze(2) if orig_ndim == 3 else x
+    B, S, H, D = x4.shape
+    half_rope = rope_dim // 2
+    nope_dim = D - rope_dim
+    # Allocate directly in `x.shape` and view `y4` into the kernel so the
+    # returned tensor `y` is viewless (`y._base is None`, matching ART#1268).
+    y = torch.empty(x.shape, dtype=x4.dtype, device=x4.device)
+    if B == 0 or S == 0 or H == 0:
+        return y
+    y4 = y.unsqueeze(2) if orig_ndim == 3 else y
+
+    c_strides = _cos_sin_3d_strides(cos, B, S, half_rope)
+    s_strides = _cos_sin_3d_strides(sin, B, S, half_rope)
+    assert c_strides is not None and s_strides is not None
+
+    block_half = max(16, int(_TRITON_NEXT_POW2(half_rope)))
+    block_nope = (
+        min(512, max(16, int(_TRITON_NEXT_POW2(nope_dim)))) if nope_dim > 0 else 16
+    )
+    block_h = 4 if H >= 4 else 1
+    grid = (B * S, int(_TRITON_CDIV(H, block_h)))
+    device_ctx = (
+        torch.cuda.device(x4.device)
+        if x4.device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    with device_ctx:
+        _TRITON_DUAL_ROPE_KERNEL[grid](
+            x4,
+            cos,
+            sin,
+            y4,
+            S,
+            H,
+            int(x4.stride(0)),
+            int(x4.stride(1)),
+            int(x4.stride(2)),
+            int(x4.stride(3)),
+            c_strides[0],
+            c_strides[1],
+            c_strides[2],
+            s_strides[0],
+            s_strides[1],
+            s_strides[2],
+            int(y4.stride(0)),
+            int(y4.stride(1)),
+            int(y4.stride(2)),
+            NOPE_DIM=nope_dim,
+            HALF_ROPE=half_rope,
+            BLOCK_NOPE=block_nope,
+            BLOCK_HALF=block_half,
+            BLOCK_H=block_h,
+            INVERSE=inverse,
+            USE_IEEE_RN=bool(getattr(_TRITON_DUAL_ROPE_KERNEL, "_use_ieee_rn", False)),
+            num_warps=4,
+        )
+    return y
+
+
+def _can_use_triton_dual_rope(
+    x: Tensor, cos: Tensor, sin: Tensor, *, rope_dim: int
+) -> bool:
+    if not dsv41_fused_dual_rope_enabled():
+        return False
+    if not x.is_cuda or not cos.is_cuda or not sin.is_cuda:
+        return False
+    if x.device != cos.device or x.device != sin.device:
+        return False
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    if x.ndim not in (3, 4) or rope_dim <= 0 or (rope_dim % 2) != 0:
+        return False
+    if rope_dim > int(x.shape[-1]):
+        return False
+    if cos.requires_grad or sin.requires_grad:
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if not _ensure_triton_dual_rope():
+        return False
+    B, S = int(x.shape[0]), int(x.shape[1])
+    half_rope = rope_dim // 2
+    return (
+        _cos_sin_3d_strides(cos, B, S, half_rope) is not None
+        and _cos_sin_3d_strides(sin, B, S, half_rope) is not None
+    )
+
+
+class _FusedDualRopeFn(torch.autograd.Function):
+    """Autograd wrapper for fused Triton partial/full Dual-RoPE & Inverse-RoPE.
+
+    Because the rotation block is orthogonal (`R(theta)^T = R(-theta)`) and the
+    leading `nope_dim` block is the identity, backward invokes the exact same
+    fused kernel with `inverse = not ctx.inverse`!
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        rope_dim: int,
+        inverse: bool,
+    ) -> Tensor:
+        out = _launch_dsv41_dual_rope_triton(
+            x, cos, sin, rope_dim=rope_dim, inverse=inverse
+        )
+        ctx.save_for_backward(cos, sin)
+        ctx.rope_dim = int(rope_dim)
+        ctx.inverse = bool(inverse)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
+        grad_out = grad_outputs[0]
+        cos, sin = ctx.saved_tensors
+        grad_x = _launch_dsv41_dual_rope_triton(
+            grad_out,
+            cos,
+            sin,
+            rope_dim=ctx.rope_dim,
+            inverse=not ctx.inverse,
+        )
+        return grad_x, None, None, None, None
+
+
+def apply_dsv41_rope(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    inverse: bool = False,
+) -> Tensor:
+    """Apply interleaved complex RoPE (or its inverse) to `x[..., rope_dim]`.
+
+    Uses fused Triton forward/backward kernels on CUDA when
+    `ART_DSV41_FUSED_DUAL_ROPE=1` (default) and falls back to exact real FP32
+    PyTorch arithmetic on CPU or when disabled.
+    `cos` / `sin` broadcast over head axes (shape `[B, S, rope_dim//2]` or
+    `[B, S, 1, rope_dim//2]`).
+    """
+    rope_dim = int(x.shape[-1])
+    if _can_use_triton_dual_rope(x, cos, sin, rope_dim=rope_dim):  # pragma: no cover
+        out = _FusedDualRopeFn.apply(x, cos, sin, rope_dim, bool(inverse))
+        assert isinstance(out, Tensor)
+        return out
+    return _apply_dsv41_rope_torch(x, cos, sin, inverse=inverse)
+
+
+def apply_dsv41_partial_rope(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    rope_dim: int,
+    inverse: bool = False,
+) -> Tensor:
+    """Pass through leading `D - rope_dim` channels and apply Dual-RoPE to trailing `rope_dim`.
+
+    Fuses slice + RoPE + concat into one Triton kernel on CUDA (both forward and
+    backward) when `ART_DSV41_FUSED_DUAL_ROPE=1`, with exact PyTorch fallback on
+    CPU or when `ART_DSV41_FUSED_DUAL_ROPE=0`.
+    """
+    if rope_dim <= 0:
+        return x
+    if _can_use_triton_dual_rope(x, cos, sin, rope_dim=rope_dim):  # pragma: no cover
+        out = _FusedDualRopeFn.apply(x, cos, sin, int(rope_dim), bool(inverse))
+        assert isinstance(out, Tensor)
+        return out
+    return _apply_dsv41_partial_rope_torch(
+        x, cos, sin, rope_dim=rope_dim, inverse=inverse
+    )
+
+
 def select_candidate_blocks(
     index_score: Tensor,
     compress_lens: Tensor | None,
@@ -203,6 +597,7 @@ def select_candidate_blocks(
     *,
     visible_mask: Tensor | None = None,
     logical_comp_pos: Tensor | None = None,
+    num_blocks: int | None = None,
 ) -> Tensor:
     """Two-level coarse block selection matching `dsv41_ref/inference/model.py:429-466`.
 
@@ -218,6 +613,8 @@ def select_candidate_blocks(
       logical_comp_pos: optional `[B, width]` int64 logical compressed indices
         (`comp_start_pos // ratio`) so packed / prefix-tree candidate blocks align
         bit-for-bit with standalone sequences regardless of packing offset.
+      num_blocks: optional precomputed block count (`max_logical_block + 1`) to avoid
+        a per-call `.max().item()` D2H sync.
 
     Returns:
       Boolean mask `[B, S, width]` where `True` marks compressed keys inside the
@@ -233,13 +630,19 @@ def select_candidate_blocks(
     block_size = int(candidate_block_size)
     if visible_mask is not None and logical_comp_pos is not None:
         B, S, _ = index_score.shape
-        logical_block = (logical_comp_pos.to(index_score.device) // block_size).to(
-            torch.long
+        lcp = (
+            logical_comp_pos
+            if logical_comp_pos.device == index_score.device
+            else logical_comp_pos.to(index_score.device)
         )
-        num_blocks = int(logical_block.max().item()) + 1
+        logical_block = (lcp // block_size).to(torch.long)
+        if num_blocks is not None and dsv41_zero_d2h_sync_enabled():
+            num_blocks_val = int(num_blocks)
+        else:
+            num_blocks_val = int(logical_block.max().item()) + 1
         idx_exp = logical_block.unsqueeze(1).expand(B, S, width)
         block_scores = torch.full(
-            (B, S, num_blocks),
+            (B, S, num_blocks_val),
             float("-inf"),
             dtype=index_score.dtype,
             device=index_score.device,
@@ -260,7 +663,7 @@ def select_candidate_blocks(
             torch.full_like(block_scores, float("inf")),
             block_scores,
         )
-        k = min(int(candidate_topk_blocks), num_blocks)
+        k = min(int(candidate_topk_blocks), num_blocks_val)
         top_vals, top_idx = block_scores.topk(k, dim=-1)
         selected_blocks = torch.zeros_like(block_scores, dtype=torch.bool)
         selected_blocks.scatter_(-1, top_idx, top_vals > float("-inf"))
@@ -273,7 +676,7 @@ def select_candidate_blocks(
         padded = index_score
 
     block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = int(block_scores.shape[-1])
+    num_blocks_val = int(block_scores.shape[-1])
 
     # Always pin each query's newest reachable block to +inf so recent context survives.
     if visible_mask is not None:
@@ -295,7 +698,7 @@ def select_candidate_blocks(
         block_scores,
     )
 
-    k = min(int(candidate_topk_blocks), num_blocks)
+    k = min(int(candidate_topk_blocks), num_blocks_val)
     top_vals, top_idx = block_scores.topk(k, dim=-1)
     selected_blocks = torch.zeros_like(block_scores, dtype=torch.bool)
     selected_blocks.scatter_(-1, top_idx, top_vals > float("-inf"))
@@ -314,6 +717,7 @@ def select_candidate_block_indices(
     *,
     visible_mask: Tensor | None = None,
     logical_comp_pos: Tensor | None = None,
+    num_blocks: int | None = None,
 ) -> Tensor:
     """Compact `int32` candidate block indices `[B, S, k_blocks]` (`-1` for invalid).
 
@@ -330,13 +734,19 @@ def select_candidate_block_indices(
 
     if visible_mask is not None and logical_comp_pos is not None:
         B, S, _ = index_score.shape
-        logical_block = (logical_comp_pos.to(index_score.device) // block_size).to(
-            torch.long
+        lcp = (
+            logical_comp_pos
+            if logical_comp_pos.device == index_score.device
+            else logical_comp_pos.to(index_score.device)
         )
-        num_blocks = int(logical_block.max().item()) + 1
+        logical_block = (lcp // block_size).to(torch.long)
+        if num_blocks is not None and dsv41_zero_d2h_sync_enabled():
+            num_blocks_val = int(num_blocks)
+        else:
+            num_blocks_val = int(logical_block.max().item()) + 1
         idx_exp = logical_block.unsqueeze(1).expand(B, S, width)
         block_scores = torch.full(
-            (B, S, num_blocks),
+            (B, S, num_blocks_val),
             float("-inf"),
             dtype=index_score.dtype,
             device=index_score.device,
@@ -365,7 +775,7 @@ def select_candidate_block_indices(
             else index_score
         )
         block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
-        num_blocks = int(block_scores.shape[-1])
+        num_blocks_val = int(block_scores.shape[-1])
         if visible_mask is not None:
             has_any = visible_mask.any(dim=-1)
             pos_grid = torch.arange(width, device=index_score.device).view(1, 1, width)
@@ -384,12 +794,16 @@ def select_candidate_block_indices(
             block_scores,
         )
 
-    k = min(int(candidate_topk_blocks), num_blocks)
+    k = min(int(candidate_topk_blocks), num_blocks_val)
     top_vals, top_idx = block_scores.topk(k, dim=-1)
     valid = top_vals > float("-inf")
     # Sort selected block ids ascending so downstream key ordering and tie-breaking
     # match dense `select_candidate_blocks` bit-for-bit!
-    sentinel = num_blocks + 1
+    sentinel = num_blocks_val + 1
+    if dsv41_shared_csa2_plan_enabled():
+        sort_key = torch.where(valid, top_idx.to(torch.int32), sentinel)
+        sorted_idx, _ = sort_key.sort(dim=-1)
+        return sorted_idx.masked_fill(sorted_idx == sentinel, -1)
     sort_key = torch.where(valid, top_idx, torch.full_like(top_idx, sentinel))
     sorted_idx, _ = sort_key.sort(dim=-1)
     return torch.where(
@@ -495,9 +909,7 @@ class Dsv41Indexer(nn.Module):
         """Project pre-RoPE compressor latent `[B, S_c, head_dim]` -> `[B, S_c, 128]`."""
         assert self.wk is not None
         k = self._k_rms_norm(self.wk(pre_rope_latent))
-        k_nope = k[..., : -self.rope_dim]
-        k_pe = apply_dsv41_rope(k[..., -self.rope_dim :], comp_cos, comp_sin)
-        k = torch.cat((k_nope, k_pe), dim=-1)
+        k = apply_dsv41_partial_rope(k, comp_cos, comp_sin, rope_dim=self.rope_dim)
         if dsv41_fake_quant_enabled(fake_quant):
             k = ste_fp4_act_quant(k, block_size=32, scale_fmt="ue8m0")
         return k
@@ -517,6 +929,7 @@ class Dsv41Indexer(nn.Module):
         logical_comp_pos: Tensor | None = None,
         candidates_in: Tensor | None = None,
         key_offset: int = 0,
+        num_blocks: int | None = None,
         fake_quant: bool | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Compute top-`index_topk` compressed KV indices (sorted ascending, `-1` for invalid).
@@ -537,9 +950,7 @@ class Dsv41Indexer(nn.Module):
             return empty_idxs, empty_cand
 
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.index_head_dim))
-        q_nope = q[..., : -self.rope_dim]
-        q_pe = apply_dsv41_rope(q[..., -self.rope_dim :], q_cos, q_sin)
-        q = torch.cat((q_nope, q_pe), dim=-1)
+        q = apply_dsv41_partial_rope(q, q_cos, q_sin, rope_dim=self.rope_dim)
         if dsv41_fake_quant_enabled(fake_quant):
             q = ste_fp4_act_quant(q, block_size=32, scale_fmt="ue8m0")
 
@@ -548,6 +959,7 @@ class Dsv41Indexer(nn.Module):
         kf = index_k.float()
         k_sel = min(self.index_topk, S_c)
         sentinel = S_c + 1
+        use_i32_sort = dsv41_shared_csa2_plan_enabled()
 
         has_custom_vis = (visible_mask is not None) or (compact_visibility is not None)
 
@@ -596,18 +1008,28 @@ class Dsv41Indexer(nn.Module):
                 )
                 scores_c = scores_c.masked_fill(~valid_key, float("-inf"))
                 top_vals, top_local = scores_c.topk(k_sel_cand, dim=-1)
-                top_keys = cand_keys.gather(-1, top_local).to(torch.long)
                 valid = top_vals > float("-inf")
-                sort_key = torch.where(
-                    valid, top_keys, torch.full_like(top_keys, sentinel)
-                )
-                sorted_idx, _ = sort_key.sort(dim=-1)
-                is_valid = sorted_idx < sentinel
-                out_idx[:, s0:s1, :k_sel_cand] = torch.where(
-                    is_valid,
-                    sorted_idx + int(key_offset),
-                    torch.full_like(sorted_idx, -1),
-                ).to(torch.int32)
+                if use_i32_sort:
+                    top_keys_i32 = cand_keys.gather(-1, top_local)
+                    sort_key = torch.where(valid, top_keys_i32, sentinel)
+                    sorted_idx, _ = sort_key.sort(dim=-1)
+                    out_idx[:, s0:s1, :k_sel_cand] = torch.where(
+                        sorted_idx < sentinel,
+                        sorted_idx + int(key_offset),
+                        -1,
+                    )
+                else:
+                    top_keys = cand_keys.gather(-1, top_local).to(torch.long)
+                    sort_key = torch.where(
+                        valid, top_keys, torch.full_like(top_keys, sentinel)
+                    )
+                    sorted_idx, _ = sort_key.sort(dim=-1)
+                    is_valid = sorted_idx < sentinel
+                    out_idx[:, s0:s1, :k_sel_cand] = torch.where(
+                        is_valid,
+                        sorted_idx + int(key_offset),
+                        torch.full_like(sorted_idx, -1),
+                    ).to(torch.int32)
             return out_idx, None
 
         # Memory-bounded Q/K tiled scoring for layers 2, 8, 14, 20 (and prefix-tree mode).
@@ -616,18 +1038,24 @@ class Dsv41Indexer(nn.Module):
         )
         logical_block: Tensor | None = None
         if has_custom_vis and logical_comp_pos is not None:
-            logical_block = (
-                logical_comp_pos.to(x.device) // self.candidate_block_size
-            ).to(torch.long)
-            num_blocks = int(logical_block.max().item()) + 1
+            lcp = (
+                logical_comp_pos
+                if logical_comp_pos.device == x.device
+                else logical_comp_pos.to(x.device)
+            )
+            logical_block = (lcp // self.candidate_block_size).to(torch.long)
+            if num_blocks is not None and dsv41_zero_d2h_sync_enabled():
+                num_blocks_val = int(num_blocks)
+            else:
+                num_blocks_val = int(logical_block.max().item()) + 1
         else:
-            num_blocks = (
+            num_blocks_val = (
                 S_c + self.candidate_block_size - 1
             ) // self.candidate_block_size
 
         candidates_out: Tensor | None = None
         if self.produces_candidates:
-            k_blocks = min(self.candidate_topk_blocks, num_blocks)
+            k_blocks = min(self.candidate_topk_blocks, num_blocks_val)
             candidates_out = torch.full(
                 (B, S, k_blocks), -1, dtype=torch.int32, device=x.device
             )
@@ -670,6 +1098,7 @@ class Dsv41Indexer(nn.Module):
                     self.candidate_block_size,
                     visible_mask=vm_c,
                     logical_comp_pos=logical_comp_pos,
+                    num_blocks=num_blocks_val,
                 )
 
             if self.uses_candidates and candidates_in is not None:
@@ -680,15 +1109,15 @@ class Dsv41Indexer(nn.Module):
                     # Route invalid `-1` entries to a throwaway sentinel column so they
                     # can never overwrite valid block `0` during scatter_.
                     sel_blk_c = torch.zeros(
-                        (B, qc, num_blocks + 1), dtype=torch.bool, device=x.device
+                        (B, qc, num_blocks_val + 1), dtype=torch.bool, device=x.device
                     )
                     safe_blk = torch.where(
                         blk_c >= 0,
                         blk_c.to(torch.long),
-                        torch.full_like(blk_c, num_blocks, dtype=torch.long),
+                        torch.full_like(blk_c, num_blocks_val, dtype=torch.long),
                     )
                     sel_blk_c.scatter_(-1, safe_blk, True)
-                    sel_blk_c = sel_blk_c[..., :num_blocks]
+                    sel_blk_c = sel_blk_c[..., :num_blocks_val]
                     if logical_block is not None:
                         cand_mask_c = sel_blk_c.gather(
                             -1, logical_block.unsqueeze(1).expand(B, qc, S_c)
@@ -701,25 +1130,44 @@ class Dsv41Indexer(nn.Module):
 
             top_vals, top_idx = score_c.topk(k_sel, dim=-1)
             valid = top_vals > float("-inf")
-            sort_key = torch.where(valid, top_idx, torch.full_like(top_idx, sentinel))
-            sorted_idx, _ = sort_key.sort(dim=-1)
-            is_valid = sorted_idx < sentinel
-            out_idx[:, s0:s1, :k_sel] = torch.where(
-                is_valid,
-                sorted_idx + int(key_offset),
-                torch.full_like(sorted_idx, -1),
-            ).to(torch.int32)
+            if use_i32_sort:
+                sort_key = torch.where(valid, top_idx.to(torch.int32), sentinel)
+                sorted_idx, _ = sort_key.sort(dim=-1)
+                out_idx[:, s0:s1, :k_sel] = torch.where(
+                    sorted_idx < sentinel,
+                    sorted_idx + int(key_offset),
+                    -1,
+                )
+            else:
+                sort_key = torch.where(
+                    valid, top_idx, torch.full_like(top_idx, sentinel)
+                )
+                sorted_idx, _ = sort_key.sort(dim=-1)
+                is_valid = sorted_idx < sentinel
+                out_idx[:, s0:s1, :k_sel] = torch.where(
+                    is_valid,
+                    sorted_idx + int(key_offset),
+                    torch.full_like(sorted_idx, -1),
+                ).to(torch.int32)
 
         return out_idx, candidates_out
 
 
 __all__ = [
     "DSV41_FAKE_QUANT_ENV",
+    "DSV41_FUSED_DUAL_ROPE_ENV",
+    "DSV41_SHARED_CSA2_PLAN_ENV",
+    "DSV41_ZERO_D2H_SYNC_ENV",
     "Dsv41Indexer",
+    "apply_dsv41_partial_rope",
     "apply_dsv41_rope",
     "compute_dsv41_inv_freqs",
     "compute_dsv41_rope_cos_sin",
     "dsv41_fake_quant_enabled",
+    "dsv41_fused_dual_rope_enabled",
+    "dsv41_shared_csa2_plan_enabled",
+    "dsv41_zero_d2h_sync_enabled",
+    "select_candidate_block_indices",
     "select_candidate_blocks",
     "ste_fp4_act_quant",
     "ste_fp8_ue8m0_act_quant",
