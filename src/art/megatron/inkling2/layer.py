@@ -126,6 +126,7 @@ def _estimate_visit_activation_bytes(
     etp_size: int,
     cp_size: int = 1,
     fused_ops: bool = True,
+    mlp_checkpointed: bool = False,
 ) -> int:
     """Calibrated per-visit uncheckpointed activation footprint in bytes.
 
@@ -143,12 +144,31 @@ def _estimate_visit_activation_bytes(
         28 * h + 14 * hq_local * d + (8 + 2 * max(1, cp_size)) * hkv_local * d
     ) * 2
     # MoE MLP (HybridEP dispatch/combine, SiTU inputs, grouped LoRA saved tensors).
-    moe_bytes_per_tok = topk * (4 * h + 4 * inter_local) * 2
+    moe_bytes_per_tok = 0 if mlp_checkpointed else topk * (4 * h + 4 * inter_local) * 2
     loop_extra_per_tok = (8 * h * 2) if spec.is_looped else 0
     bytes_per_tok = attn_bytes_per_tok + moe_bytes_per_tok + loop_extra_per_tok
     if not fused_ops:
         bytes_per_tok = int(bytes_per_tok * 1.45)
     return int(local_tokens) * bytes_per_tok
+
+
+def _r3_expects_recompute_reuse() -> bool:
+    """Return True when active MoeRoutingReplayController enforces recompute reuse."""
+    try:
+        from art.megatron.routing_replay import _active_routing_replay_controller
+    except Exception:
+        return False
+    ctrl = _active_routing_replay_controller()
+    return ctrl is not None and bool(getattr(ctrl, "_expect_recompute_reuse", False))
+
+
+def _in_fixed_slope_memory_profiling() -> bool:
+    """Return True when TrainerRank is collecting fixed-slope memory profiles."""
+    try:
+        from art.trainer_rank._memory import _FIXED_SLOPE_PROFILES
+    except Exception:
+        return False
+    return bool(_FIXED_SLOPE_PROFILES.get())
 
 
 def _collect_mp_groups(decoder: Any) -> tuple[Any, ...]:
@@ -211,58 +231,71 @@ def resolve_selective_ac_plan(
         return 0, False
 
     pol = parse_selective_ac_policy() if policy is None else policy
-    if pol.mode == "full":
-        return total_visits, False
-    if pol.mode == "none":
-        return 0, False
-    if pol.mode == "last":
-        return max(0, total_visits - pol.keep_last), False
-    if pol.mode == "mlp_only":
-        return 0, True
-
-    # mode == "auto"
     local_tokens = int(hidden_states.shape[0]) * int(hidden_states.shape[1])
-    if (
-        local_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS
-        or not hidden_states.is_cuda
-        or not torch.cuda.is_available()
-    ):
-        return total_visits, False
-
-    device = hidden_states.device
     tp_size = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
     etp_size = max(
         1, int(getattr(cfg, "expert_tensor_parallel_size", None) or tp_size or 1)
     )
     cp_size = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
-    bytes_per_visit = _estimate_visit_activation_bytes(
-        local_tokens=local_tokens,
-        spec=spec,
-        tp_size=tp_size,
-        etp_size=etp_size,
-        cp_size=cp_size,
-        fused_ops=inkling2_fused_ops_enabled(),
-    )
-    avail_bytes, total_bytes = _available_cuda_hbm(device)
-    safety_margin = max(
-        _SELECTIVE_AC_MIN_SAFETY_BYTES,
-        int(total_bytes * _SELECTIVE_AC_SAFETY_FRAC),
-    )
-    # Budget for BF16 + FP32 logits peak at output layer (conservative).
-    local_vocab = max(1, int(spec.vocab_size) // tp_size)
-    output_reserve = local_tokens * local_vocab * 4
-    # If HBM is tight (e.g. 262K context or Inkling-2-Small), evict any cached
-    # BF16 expert weights first so we never OOM.
-    if avail_bytes < safety_margin + output_reserve + 2 * bytes_per_visit:
-        freed = clear_inkling2_bf16_weight_cache(device=device)
-        if freed > 0:
-            avail_bytes, total_bytes = _available_cuda_hbm(device)
+    r3_recompute = _r3_expects_recompute_reuse()
+
+    # Evict persistent BF16 expert cache when HBM is tight under ANY AC policy
+    # (including explicit "full") so long-context 262K steps never OOM.
+    avail_bytes = 0
+    total_bytes = 0
+    safety_margin = 0
+    output_reserve = 0
+    bytes_per_visit = 1
+    if hidden_states.is_cuda and torch.cuda.is_available():
+        device = hidden_states.device
+        bytes_per_visit = _estimate_visit_activation_bytes(
+            local_tokens=local_tokens,
+            spec=spec,
+            tp_size=tp_size,
+            etp_size=etp_size,
+            cp_size=cp_size,
+            fused_ops=inkling2_fused_ops_enabled(),
+            mlp_checkpointed=r3_recompute,
+        )
+        avail_bytes, total_bytes = _available_cuda_hbm(device)
+        safety_margin = max(
+            _SELECTIVE_AC_MIN_SAFETY_BYTES,
+            int(total_bytes * _SELECTIVE_AC_SAFETY_FRAC),
+        )
+        local_vocab = max(1, int(spec.vocab_size) // tp_size)
+        output_reserve = local_tokens * local_vocab * 4
+        if avail_bytes < safety_margin + output_reserve + 2 * bytes_per_visit:
+            freed = clear_inkling2_bf16_weight_cache(device=device)
+            if freed > 0:
+                avail_bytes, total_bytes = _available_cuda_hbm(device)
+
+    if pol.mode == "full":
+        return total_visits, False
+    if pol.mode == "none":
+        return 0, r3_recompute
+    if pol.mode == "last":
+        num_ckpt = max(0, total_visits - pol.keep_last)
+        return num_ckpt, (r3_recompute and num_ckpt < total_visits)
+    if pol.mode == "mlp_only":
+        return 0, True
+
+    # mode == "auto"
+    if (
+        local_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS
+        or _in_fixed_slope_memory_profiling()
+        or not hidden_states.is_cuda
+        or not torch.cuda.is_available()
+    ):
+        return total_visits, False
 
     # Reserve 1 extra visit for backward recompute scratch when any visit is ckpt'd.
     budget = max(0, avail_bytes - safety_margin - output_reserve - bytes_per_visit)
     keep_uncheckpointed = min(total_visits, int(budget // max(1, bytes_per_visit)))
     num_ckpt = total_visits - keep_uncheckpointed
-    return _sync_num_ckpt_visits(num_ckpt, decoder=decoder, device=device), False
+    synced_ckpt = _sync_num_ckpt_visits(
+        num_ckpt, decoder=decoder, device=hidden_states.device
+    )
+    return synced_ckpt, (r3_recompute and synced_ckpt < total_visits)
 
 
 # ---------------------------------------------------------------------------
@@ -366,19 +399,20 @@ class _FusedSoftcapAndMaskVocab(torch.autograd.Function):
         block_v = 1024
         grid = (n_rows, triton.cdiv(local_vocab, block_v))
         has_softcap = softcap > 0.0
-        kernels["fwd"][grid](
-            inp,
-            out,
-            n_rows,
-            local_vocab,
-            int(valid_cols),
-            float(softcap),
-            1.0 / float(softcap) if has_softcap else 0.0,
-            float(mask_value),
-            HAS_SOFTCAP=has_softcap,
-            BLOCK_V=block_v,
-            num_warps=4,
-        )
+        with torch.cuda.device(inp.device):
+            kernels["fwd"][grid](
+                inp,
+                out,
+                n_rows,
+                local_vocab,
+                int(valid_cols),
+                float(softcap),
+                1.0 / float(softcap) if has_softcap else 0.0,
+                float(mask_value),
+                HAS_SOFTCAP=has_softcap,
+                BLOCK_V=block_v,
+                num_warps=4,
+            )
         # Save BF16/input-dtype logits (2x smaller than FP32 output & immune to
         # in-place mutation of FP32 logits by VocabParallelCrossEntropy).
         ctx.save_for_backward(inp)
@@ -399,18 +433,19 @@ class _FusedSoftcapAndMaskVocab(torch.autograd.Function):
         block_v = 1024
         grid = (n_rows, triton.cdiv(local_vocab, block_v))
         has_softcap = ctx.softcap > 0.0
-        kernels["bwd"][grid](
-            inp,
-            go,
-            grad_in,
-            n_rows,
-            local_vocab,
-            ctx.valid_cols,
-            ctx.softcap,
-            HAS_SOFTCAP=has_softcap,
-            BLOCK_V=block_v,
-            num_warps=4,
-        )
+        with torch.cuda.device(inp.device):
+            kernels["bwd"][grid](
+                inp,
+                go,
+                grad_in,
+                n_rows,
+                local_vocab,
+                ctx.valid_cols,
+                ctx.softcap,
+                HAS_SOFTCAP=has_softcap,
+                BLOCK_V=block_v,
+                num_warps=4,
+            )
         return grad_in, None, None, None
 
 

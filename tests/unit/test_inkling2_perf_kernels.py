@@ -871,3 +871,58 @@ def test_triton_softcap_and_mask_vocab_fwd_bwd_parity(
     assert torch.all(y_f[..., 200058:] == layer_mod.INKLING2_MASKED_LOGIT)
     assert x_f.grad is not None and x_r.grad is not None
     assert _rel_l2(x_f.grad, x_r.grad) < 1e-3
+
+
+def test_selective_ac_preserves_r3_recompute_reuse_and_fixed_slope_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_megatron: None,  # noqa: F811
+) -> None:
+    """R3 recompute reuse requires MLP checkpointing; fixed-slope profiling forces full AC."""
+    del stub_megatron
+    import art.megatron.inkling2.layer as layer_mod
+
+    spec = _mini_spec()
+    cfg = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=1,
+    )
+    decoder = SimpleNamespace(layers=[])
+    hidden = torch.zeros((1024, 1, spec.hidden_size))
+
+    # Active R3 controller expecting recompute reuse must enable checkpoint_mlp_only
+    # whenever any visit skips full-visit checkpointing.
+    monkeypatch.setattr(layer_mod, "_r3_expects_recompute_reuse", lambda: True)
+    assert layer_mod.resolve_selective_ac_plan(
+        cfg=cfg,
+        spec=spec,
+        decoder=decoder,
+        hidden_states=hidden,
+        policy=layer_mod.SelectiveAcPolicy(mode="none"),
+    ) == (0, True)
+    assert layer_mod.resolve_selective_ac_plan(
+        cfg=cfg,
+        spec=spec,
+        decoder=decoder,
+        hidden_states=hidden,
+        policy=layer_mod.SelectiveAcPolicy(mode="last", keep_last=8),
+    ) == (spec.num_layer_visits - 8, True)
+    assert layer_mod.resolve_selective_ac_plan(
+        cfg=cfg,
+        spec=spec,
+        decoder=decoder,
+        hidden_states=hidden,
+        policy=layer_mod.SelectiveAcPolicy(mode="full"),
+    ) == (spec.num_layer_visits, False)
+
+    # Fixed-slope profiling must force full AC under "auto" even when CUDA HBM is abundant.
+    monkeypatch.setattr(layer_mod, "_r3_expects_recompute_reuse", lambda: False)
+    monkeypatch.setattr(layer_mod, "_in_fixed_slope_memory_profiling", lambda: True)
+    assert layer_mod.resolve_selective_ac_plan(
+        cfg=cfg,
+        spec=spec,
+        decoder=decoder,
+        hidden_states=hidden,
+        policy=layer_mod.SelectiveAcPolicy(mode="auto"),
+    ) == (spec.num_layer_visits, False)

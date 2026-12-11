@@ -491,20 +491,24 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         entry_bytes = self.num_gemms * self.out_features * self.in_features * 2
         if not _can_allocate_bf16_cache(weight_q.device, entry_bytes):
             return None
-        buf = torch.empty(
-            (self.num_gemms, self.out_features, self.in_features),
-            dtype=torch.bfloat16,
-            device=weight_q.device,
-        )
-        if self.quant_format == "nvfp4":
-            assert amax is not None and denom is not None
-            dequant_nvfp4_3d_to_bf16(
-                weight_q, scale, amax, denom, out=buf, m_splits=None, coalesced=True
+        try:
+            buf = torch.empty(
+                (self.num_gemms, self.out_features, self.in_features),
+                dtype=torch.bfloat16,
+                device=weight_q.device,
             )
-        else:
-            dequant_mxfp8_3d_to_bf16(
-                weight_q, scale, out=buf, m_splits=None, coalesced=True
-            )
+            if self.quant_format == "nvfp4":
+                assert amax is not None and denom is not None
+                dequant_nvfp4_3d_to_bf16(
+                    weight_q, scale, amax, denom, out=buf, m_splits=None, coalesced=True
+                )
+            else:
+                dequant_mxfp8_3d_to_bf16(
+                    weight_q, scale, out=buf, m_splits=None, coalesced=True
+                )
+        except torch.cuda.OutOfMemoryError:
+            self.clear_bf16_cache()
+            return None
         self._bf16_cache_tensor = buf
         self._bf16_cache_sig = sig
         return buf

@@ -229,8 +229,9 @@ def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
 
         interleaved = tl.interleave(lo_val, hi_val)
         local_out_offs = pid_x * (2 * BLOCK_PAIRS) + tl.arange(0, 2 * BLOCK_PAIRS)
-        out_mask = local_out_offs < (expert_pairs * 2)
-        global_out_offs = e_i64 * (expert_pairs * 2) + local_out_offs.to(tl.int64)
+        expert_pairs_i64 = expert_pairs.to(tl.int64)
+        out_mask = local_out_offs.to(tl.int64) < (expert_pairs_i64 * 2)
+        global_out_offs = e_i64 * (expert_pairs_i64 * 2) + local_out_offs.to(tl.int64)
         tl.store(out_ptr + global_out_offs, interleaved, mask=out_mask)
 
     @triton.jit
@@ -402,11 +403,32 @@ def dequant_nvfp4_3d_to_bf16(
     amax_c = amax.contiguous()
     denom_c = denominator.contiguous()
     nvfp4_kernel, _, nvfp4_baseline, _ = _ensure_triton_kernels()
-    if not coalesced:
-        total_pairs = e * n_out * k_half
-        block_pairs = 512
-        grid = ((total_pairs + block_pairs - 1) // block_pairs,)
-        nvfp4_baseline[grid](
+    with torch.cuda.device(packed_c.device):
+        if not coalesced:
+            total_pairs = e * n_out * k_half
+            block_pairs = 512
+            grid = ((total_pairs + block_pairs - 1) // block_pairs,)
+            nvfp4_baseline[grid](
+                packed_c,
+                scale_c,
+                amax_c,
+                denom_c,
+                out,
+                n_out,
+                k_half,
+                int(scale_c.shape[2]),
+                total_pairs,
+                BLOCK_PAIRS=block_pairs,
+                SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
+                num_warps=4,
+            )
+            return out
+
+        use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
+        expert_pairs = n_out * k_half
+        block_pairs = 1024
+        grid_2d = ((expert_pairs + block_pairs - 1) // block_pairs, e)
+        nvfp4_kernel[grid_2d](
             packed_c,
             scale_c,
             amax_c,
@@ -415,36 +437,16 @@ def dequant_nvfp4_3d_to_bf16(
             n_out,
             k_half,
             int(scale_c.shape[2]),
-            total_pairs,
+            expert_pairs,
+            mask0,
+            mask1,
+            mask2,
+            mask3,
+            USE_ACTIVE_MASK=use_mask,
             BLOCK_PAIRS=block_pairs,
             SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
-            num_warps=4,
+            num_warps=8,
         )
-        return out
-
-    use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
-    expert_pairs = n_out * k_half
-    block_pairs = 1024
-    grid_2d = ((expert_pairs + block_pairs - 1) // block_pairs, e)
-    nvfp4_kernel[grid_2d](
-        packed_c,
-        scale_c,
-        amax_c,
-        denom_c,
-        out,
-        n_out,
-        k_half,
-        int(scale_c.shape[2]),
-        expert_pairs,
-        mask0,
-        mask1,
-        mask2,
-        mask3,
-        USE_ACTIVE_MASK=use_mask,
-        BLOCK_PAIRS=block_pairs,
-        SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
-        num_warps=8,
-    )
     return out
 
 
@@ -486,44 +488,45 @@ def dequant_mxfp8_3d_to_bf16(
     weight_c = weight.contiguous()
     scale_c = scale.contiguous()
     _, mxfp8_kernel, _, mxfp8_baseline = _ensure_triton_kernels()
-    if not coalesced:
-        total_elems = e * n_out * k_in
-        block_elems = 1024
-        grid = ((total_elems + block_elems - 1) // block_elems,)
-        mxfp8_baseline[grid](
+    with torch.cuda.device(weight_c.device):
+        if not coalesced:
+            total_elems = e * n_out * k_in
+            block_elems = 1024
+            grid = ((total_elems + block_elems - 1) // block_elems,)
+            mxfp8_baseline[grid](
+                weight_c,
+                scale_c,
+                out,
+                k_in,
+                int(scale_c.shape[2]),
+                total_elems,
+                BLOCK_ELEMS=block_elems,
+                SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
+                num_warps=4,
+            )
+            return out
+
+        use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
+        expert_elems = n_out * k_in
+        block_elems = 2048
+        grid_2d = ((expert_elems + block_elems - 1) // block_elems, e)
+        mxfp8_kernel[grid_2d](
             weight_c,
             scale_c,
             out,
+            n_out,
             k_in,
             int(scale_c.shape[2]),
-            total_elems,
+            expert_elems,
+            mask0,
+            mask1,
+            mask2,
+            mask3,
+            USE_ACTIVE_MASK=use_mask,
             BLOCK_ELEMS=block_elems,
             SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
-            num_warps=4,
+            num_warps=8,
         )
-        return out
-
-    use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
-    expert_elems = n_out * k_in
-    block_elems = 2048
-    grid_2d = ((expert_elems + block_elems - 1) // block_elems, e)
-    mxfp8_kernel[grid_2d](
-        weight_c,
-        scale_c,
-        out,
-        n_out,
-        k_in,
-        int(scale_c.shape[2]),
-        expert_elems,
-        mask0,
-        mask1,
-        mask2,
-        mask3,
-        USE_ACTIVE_MASK=use_mask,
-        BLOCK_ELEMS=block_elems,
-        SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
-        num_warps=8,
-    )
     return out
 
 
