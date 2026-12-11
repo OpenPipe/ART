@@ -13,10 +13,12 @@ torch = pytest.importorskip("torch")
 
 from art.megatron.prefix_tree import parse_prefix_tree  # noqa: E402
 from art.megatron.qwen4.qsa_indexer import (  # noqa: E402
+    Qwen4PrefixTreeState,
     Qwen4QSAIndexer,
     _deterministic_topk_from_scores,
     build_qwen4_context_parallel_state,
     build_qwen4_prefix_tree_state,
+    checkpointed_topk_indices,
     qsa_indexer_deterministic_tiebreak_enabled,
 )
 from art.megatron.qwen4.tilelang_qsa import tilelang_qsa_opt_enabled  # noqa: E402
@@ -682,3 +684,30 @@ def test_qsa_attention_dense_shortcut_and_ac_cache_cuda(
         if created_pg and dist.is_initialized():
             parallel_state.destroy_model_parallel()
             dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("with_state", [True, False])
+def test_overlapping_checkpoints_keep_their_own_indices(with_state: bool) -> None:
+    states = [Qwen4PrefixTreeState(4, (), 0) if with_state else None for _ in range(2)]
+    calls = []
+
+    def run(batch: int, phase: str) -> int:
+        def compute() -> torch.Tensor:
+            calls.append(batch)
+            return torch.tensor(batch)
+
+        return int(
+            checkpointed_topk_indices(
+                states[batch],
+                phase=phase,
+                layer_number=3,
+                shape=(1, 2176, 256),
+                device=torch.device("cpu"),
+                compute=compute,
+            ).item()
+        )
+
+    assert [run(i, "save") for i in range(2)] == [0, 1]
+    assert [run(i, "recompute") for i in range(2)] == [0, 1]
+    assert calls == ([0, 1] if with_state else [0, 1, 0, 1])
+    assert all(state is None or not state._topk_cache for state in states)

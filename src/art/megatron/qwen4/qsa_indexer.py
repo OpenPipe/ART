@@ -24,6 +24,7 @@ Also precomputes exact packed-document / prefix-tree / CP routing tables for BOT
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import importlib
 import math
@@ -352,6 +353,29 @@ class Qwen4PrefixTreeState:
     _topk_cache: dict[int, tuple[tuple[int, ...], torch.device, Tensor]] = field(
         default_factory=dict, compare=False, repr=False
     )
+
+
+def checkpointed_topk_indices(
+    state: Qwen4PrefixTreeState | None,
+    *,
+    phase: str,
+    layer_number: int,
+    shape: tuple[int, ...],
+    device: torch.device,
+    compute: Callable[[], Tensor],
+) -> Tensor:
+    # Only the prefix-tree state identifies a microbatch. Two outstanding
+    # standalone forwards can have identical shapes and different routes.
+    if state is None:
+        return compute()
+    if phase == "recompute":
+        entry = state._topk_cache.pop(layer_number, None)
+        if entry is not None and entry[:2] == (shape, device):
+            return entry[2]
+    indices = compute()
+    if phase == "save":
+        state._topk_cache[layer_number] = (shape, device, indices)
+    return indices
 
 
 def _extract_ancestor_boundary(anc_segments: list[Any], max_needed: int) -> np.ndarray:

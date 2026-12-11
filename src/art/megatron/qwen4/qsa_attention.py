@@ -13,7 +13,7 @@ of `Qwen/Qwen4-35B-A3B`:
   - Dense causal FlashAttention / FlexAttention / ART CP fast path when every query has
     `<= token_budget + compress_ratio - 1` (`<= 2051`) visible keys (`ART_QWEN4_QSA_DENSE_SHORTCUT=1`),
     eliminating indexer + TileLang sparse attention overhead completely on short/medium batches.
-  - Leak-free AC recompute caching of frozen `@torch.no_grad()` `topk_indices`
+  - Per-microbatch AC recompute caching of frozen `@torch.no_grad()` `topk_indices`
     (`ART_QWEN4_CACHE_QSA_INDICES=1`), eliminating the duplicate indexer forward and CP
     stage exchange during activation recomputation.
   - Sparse attention via `art.megatron.qwen4.tilelang_qsa` (both CP=1 and CP>1 via
@@ -61,6 +61,7 @@ from art.megatron.qwen4.qsa_indexer import (
     Qwen4PrefixTreeState,
     Qwen4QSAIndexer,
     apply_qwen4_rope,
+    checkpointed_topk_indices,
 )
 from art.megatron.qwen4.tilelang_qsa import (
     backward_tilelang,
@@ -467,11 +468,8 @@ class Qwen4QSAAttention(MegatronModule):
         self.v_lora: Any = None
 
         # Lazy dense FlexAttention wrapper (only constructed when branching prefix-tree
-        # dense shortcut triggers) and standalone AC recompute cache for `qwen4_state is None`.
+        # dense shortcut triggers).
         self._dense_flex_kernel: FlexAttentionWrapper | None = None
-        self._standalone_topk_cache: dict[
-            tuple[tuple[int, ...], torch.device], Tensor
-        ] = {}
 
     def _get_dense_flex_kernel(self) -> FlexAttentionWrapper:
         if self._dense_flex_kernel is None:
@@ -660,21 +658,38 @@ class Qwen4QSAAttention(MegatronModule):
         seq_len: int,
     ) -> Tensor:
         """Compute frozen indexer `topk_indices`, reusing cached indices on AC recompute."""
-        cache_enabled = qsa_cache_indices_enabled()
-        phase = _qsa_checkpoint_phase() if cache_enabled else "none"
-        shape_key = (bsz, seq_len, self.hidden_size)
-        device = hidden_states.device
 
-        if phase == "recompute":
-            if qwen4_state is not None:
-                entry = qwen4_state._topk_cache.pop(self.layer_number, None)
-                if entry is not None and entry[0] == shape_key and entry[1] == device:
-                    return entry[2]
-            else:
-                cached = self._standalone_topk_cache.pop((shape_key, device), None)
-                if cached is not None:
-                    return cached
+        def compute() -> Tensor:
+            return self._compute_topk_indices(
+                hidden_states=hidden_states,
+                cos=cos,
+                sin=sin,
+                qwen4_state=qwen4_state,
+                bsz=bsz,
+                seq_len=seq_len,
+            )
 
+        if not qsa_cache_indices_enabled():
+            return compute()
+        return checkpointed_topk_indices(
+            qwen4_state,
+            phase=_qsa_checkpoint_phase(),
+            layer_number=self.layer_number,
+            shape=(bsz, seq_len, self.hidden_size),
+            device=hidden_states.device,
+            compute=compute,
+        )
+
+    def _compute_topk_indices(
+        self,
+        *,
+        hidden_states: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        qwen4_state: Qwen4PrefixTreeState | None,
+        bsz: int,
+        seq_len: int,
+    ) -> Tensor:
         # Prepare indexer input in [B, S, H] without unnecessary copy for B=1.
         hs_raw = (
             self._gather_sp(hidden_states).detach()
@@ -724,17 +739,6 @@ class Qwen4QSAAttention(MegatronModule):
                 )
         else:
             topk_indices = self.indexer.forward_contiguous(hs_for_idx, cos, sin)
-
-        if phase == "save":
-            if qwen4_state is not None:
-                qwen4_state._topk_cache[self.layer_number] = (
-                    shape_key,
-                    device,
-                    topk_indices,
-                )
-            else:
-                self._standalone_topk_cache.clear()
-                self._standalone_topk_cache[(shape_key, device)] = topk_indices
 
         return topk_indices
 
