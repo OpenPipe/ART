@@ -219,3 +219,57 @@ def test_dynamic_l2norm_fp32_empty_tensor(dtype: torch.dtype) -> None:
     assert y.dtype == torch.float32
     y.sum().backward()
     assert x.grad is not None and x.grad.dtype == dtype
+
+
+@pytest.mark.parametrize(
+    ("raw_activation", "expected"),
+    [
+        ("silu", "SILU_FP32"),
+        ("swish", "SILU_FP32"),
+        ("gelu", "gelu"),
+    ],
+)
+def test_gdn_causal_conv_uses_silu_fp32_for_silu(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_activation: str,
+    expected: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from art.megatron.gdn import operator as gdn_operator
+    from art.megatron.gdn.conv_gelu import PackedConvActivation
+
+    captured: dict[str, object] = {}
+
+    def _fake_conv(
+        qkv: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        conv_initial: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        *,
+        activation: object,
+        output_final_state: bool,
+    ) -> tuple[torch.Tensor, None]:
+        captured["activation"] = activation
+        captured["output_final_state"] = output_final_state
+        return qkv, None
+
+    monkeypatch.setattr(gdn_operator, "packed_varlen_causal_conv", _fake_conv)
+    fake_gdn = SimpleNamespace(
+        activation=raw_activation,
+        conv1d=SimpleNamespace(weight=torch.zeros(4, 1, 4), bias=None),
+    )
+    qkv = torch.zeros(1, 3, 4, dtype=torch.bfloat16)
+    gdn_operator._causal_conv1d_packed_varlen_with_state(
+        fake_gdn,
+        qkv,
+        torch.zeros(1, 4, 3, dtype=torch.bfloat16),
+        torch.tensor([0, 3], dtype=torch.int32),
+        output_final_state=False,
+    )
+    expected_val = (
+        PackedConvActivation.SILU_FP32 if expected == "SILU_FP32" else expected
+    )
+    assert captured["activation"] == expected_val
+    assert captured["output_final_state"] is False
