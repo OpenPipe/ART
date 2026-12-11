@@ -77,6 +77,7 @@ class Glm5NextHyperConnection(nn.Module):
         return post, comb, layer_input
 
     @staticmethod
+    @torch.compiler.disable
     def post(
         sublayer_out: Tensor,
         residual: Tensor,
