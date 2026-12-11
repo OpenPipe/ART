@@ -1,56 +1,15 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
-import os
 from typing import Any, Literal, NamedTuple
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from art.megatron.inkling2.ops import (
-    PrefixTreeSconvPlan,
-    build_sconv_plan_from_parents,
-    cp_exchange_rows,
-)
+from art.megatron.inkling2.ops import PrefixTreeSconvPlan, cp_exchange_rows
 from art.megatron.prefix_tree import parse_prefix_tree_row
-
-INKLING2_VECTORIZED_PREFIX_TREE_ENV = "ART_INKLING2_VECTORIZED_PREFIX_TREE"
-INKLING2_PAIRED_KV_A2A_ENV = "ART_INKLING2_PAIRED_KV_A2A"
-
-
-def inkling2_paired_kv_a2a_enabled(raw: str | None = None) -> bool:
-    value = (
-        (os.environ.get(INKLING2_PAIRED_KV_A2A_ENV, "1") if raw is None else raw)
-        .strip()
-        .lower()
-    )
-    if value in {"1", "true", "yes", "on"}:
-        return True
-    if value in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError(
-        f"{INKLING2_PAIRED_KV_A2A_ENV} must be a boolean ('1'/'0'), got {value!r}."
-    )
-
-
-def inkling2_vectorized_prefix_tree_enabled(raw: str | None = None) -> bool:
-    value = (
-        (
-            os.environ.get(INKLING2_VECTORIZED_PREFIX_TREE_ENV, "1")
-            if raw is None
-            else raw
-        )
-        .strip()
-        .lower()
-    )
-    if value in {"1", "true", "yes", "on"}:
-        return True
-    if value in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError(
-        f"{INKLING2_VECTORIZED_PREFIX_TREE_ENV} must be a boolean ('1'/'0'), got {value!r}."
-    )
 
 
 @dataclass(frozen=True)
@@ -81,41 +40,7 @@ class CpKvExchangePlan:
 
     def exchange_kv_pair(self, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
         """Exchange ``(key, value)`` in a single CP all-to-all collective."""
-        if self.mode == "halo":
-            n_send = int(self.send_indices.numel())
-            # Always derive packed_send from (key, value) via index_select even when
-            # n_send == 0 so autograd stays attached on every CP rank and backward
-            # all_to_all_single never deadlocks on send-empty, recv-nonempty ranks.
-            packed_send = torch.cat(
-                (
-                    key.index_select(0, self.send_indices),
-                    value.index_select(0, self.send_indices),
-                ),
-                dim=2,
-            )
-            id_indices = torch.arange(n_send, dtype=torch.int64, device=key.device)
-            remote = cp_exchange_rows(
-                packed_send,
-                send_indices=id_indices,
-                send_splits=self.send_splits,
-                recv_splits=self.recv_splits,
-                cp_group=self.cp_group,
-            )
-            k_remote, v_remote = remote.chunk(2, dim=2)
-            return torch.cat((key, k_remote), dim=0), torch.cat(
-                (value, v_remote), dim=0
-            )
-        packed = torch.cat((key, value), dim=2)
-        remote = cp_exchange_rows(
-            packed,
-            send_indices=self.send_indices,
-            send_splits=self.send_splits,
-            recv_splits=self.recv_splits,
-            cp_group=self.cp_group,
-        )
-        assert self.gather_order is not None
-        gathered = remote.index_select(0, self.gather_order)
-        k_out, v_out = gathered.chunk(2, dim=2)
+        k_out, v_out = self.exchange_kv(torch.cat((key, value), dim=2)).chunk(2, dim=2)
         return k_out, v_out
 
 
@@ -143,91 +68,14 @@ class _PrefixTreeAnalysis:
     sig_rows: tuple[Any, ...]
 
 
-def _analyze_prefix_tree_scalar(
-    group_ids_cpu: Tensor,
-    parent_ids_cpu: Tensor,
-) -> _PrefixTreeAnalysis:
-    batch, seq_len = int(group_ids_cpu.shape[0]), int(group_ids_cpu.shape[1])
-    parent_toks_by_row: list[np.ndarray] = []
-    depths_out = torch.zeros((batch, seq_len), dtype=torch.int64)
-    seg_ids_out = torch.full((batch, seq_len), -1, dtype=torch.int64)
-    per_row_anc: list[list[list[bool]]] = []
-    max_groups = 1
-    sig_rows: list[tuple[Any, ...]] = []
-
-    for b in range(batch):
-        try:
-            row = parse_prefix_tree_row(
-                group_ids=group_ids_cpu[b],
-                parent_ids=parent_ids_cpu[b],
-                row_index=b,
-            )
-        except RuntimeError as exc:
-            raise ValueError(str(exc)) from exc
-
-        parent_tok = [-1] * seq_len
-        depths = [0] * seq_len
-        last_tok_of_group: dict[int, int] = {}
-        gid_to_dense: dict[int, int] = {}
-        seg_runs: list[tuple[int, int, int, int]] = []
-
-        n_groups = max(1, len(row.segments))
-        max_groups = max(max_groups, n_groups)
-        anc_mat = [[False] * n_groups for _ in range(n_groups)]
-
-        for dense_id, seg in enumerate(row.segments):
-            gid_to_dense[seg.group_id] = dense_id
-            anc_mat[dense_id][dense_id] = True
-            for anc_gid in seg.ancestors:
-                anc_mat[dense_id][gid_to_dense[anc_gid]] = True
-
-            if seg.ancestors:
-                parent_gid = seg.ancestors[-1]
-                parent_dense_id = gid_to_dense[parent_gid]
-                anc = last_tok_of_group[parent_gid]
-                base_depth = depths[anc] + 1
-            else:
-                parent_dense_id = -1
-                anc = -1
-                base_depth = 0
-
-            for offset, tok in enumerate(range(seg.start, seg.end)):
-                parent_tok[tok] = anc if offset == 0 else tok - 1
-                depths[tok] = base_depth + offset
-            last_tok_of_group[seg.group_id] = seg.end - 1
-
-            seg_ids_out[b, seg.start : seg.end] = dense_id
-            seg_runs.append((seg.start, seg.end, dense_id, parent_dense_id))
-
-        parent_toks_by_row.append(np.asarray(parent_tok, dtype=np.int64))
-        depths_out[b] = torch.tensor(depths, dtype=torch.int64)
-        per_row_anc.append(anc_mat)
-        sig_rows.append(tuple(seg_runs))
-
-    is_ancestor = torch.zeros((batch, max_groups, max_groups), dtype=torch.bool)
-    for b, anc_mat in enumerate(per_row_anc):
-        ng = len(anc_mat)
-        is_ancestor[b, :ng, :ng] = torch.tensor(anc_mat, dtype=torch.bool)
-
-    return _PrefixTreeAnalysis(
-        parent_toks_by_row=parent_toks_by_row,
-        depths_bs=depths_out,
-        seg_ids_bs=seg_ids_out,
-        is_ancestor=is_ancestor,
-        sig_rows=tuple(sig_rows),
-    )
-
-
 def _analyze_prefix_tree(
     group_ids: Tensor,
     parent_ids: Tensor,
 ) -> _PrefixTreeAnalysis:
     group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
     parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
-    if not inkling2_vectorized_prefix_tree_enabled():
-        return _analyze_prefix_tree_scalar(group_ids_cpu, parent_ids_cpu)
-
     batch, seq_len = int(group_ids_cpu.shape[0]), int(group_ids_cpu.shape[1])
+
     parent_toks_by_row: list[np.ndarray] = []
     depths_np = np.zeros((batch, seq_len), dtype=np.int64)
     seg_ids_np = np.full((batch, seq_len), -1, dtype=np.int64)
@@ -317,7 +165,7 @@ def _build_segment_ancestor_tables(
     )
 
 
-def _build_cp1_sconv_plan_vectorized(
+def _build_cp1_sconv_plan(
     *,
     seg_ids_bs: Tensor,
     parent_toks_by_row: list[np.ndarray],
@@ -353,23 +201,13 @@ def build_inkling2_prefix_tree_state(
         raise ValueError(
             f"Inkling2 prefix-tree expects matching 2D [B, S], got {tuple(group_ids.shape)}"
         )
-    group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
-    parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
-    analysis = _analyze_prefix_tree(group_ids_cpu, parent_ids_cpu)
-    if inkling2_vectorized_prefix_tree_enabled():
-        sconv_plan = _build_cp1_sconv_plan_vectorized(
-            seg_ids_bs=analysis.seg_ids_bs,
-            parent_toks_by_row=analysis.parent_toks_by_row,
-            width=sconv_width,
-            device=device,
-        )
-    else:
-        sconv_plan = build_sconv_plan_from_parents(
-            group_ids=analysis.seg_ids_bs,
-            parent_toks_by_row=[row.tolist() for row in analysis.parent_toks_by_row],
-            width=sconv_width,
-            device=device,
-        )
+    analysis = _analyze_prefix_tree(group_ids, parent_ids)
+    sconv_plan = _build_cp1_sconv_plan(
+        seg_ids_bs=analysis.seg_ids_bs,
+        parent_toks_by_row=analysis.parent_toks_by_row,
+        width=sconv_width,
+        device=device,
+    )
     depths_dev = analysis.depths_bs.to(device=device)
     seg_dev = analysis.seg_ids_bs.to(device=device)
     return Inkling2PrefixTreeState(
@@ -388,16 +226,6 @@ def build_inkling2_prefix_tree_state(
 class _RankOwnership:
     cp_size: int
     valid_counts: list[int]
-    owner_rank: list[int]
-    owner_local_row: list[int]
-    rank_local_to_global: list[list[int]]
-    own_run: list[int]
-
-
-@dataclass(frozen=True)
-class _VectorizedRankOwnership:
-    cp_size: int
-    valid_counts: list[int]
     owner_rank: np.ndarray
     owner_local_row: np.ndarray
     rank_local_to_global: list[np.ndarray]
@@ -414,47 +242,7 @@ class _LinearRuns:
     parent_of_start: np.ndarray
 
 
-def _index_rank_ownership(
-    layout_index: Any, parent_tok: list[int], s_global: int
-) -> _RankOwnership:
-    cp_size = len(layout_index.ownership_ranges_by_rank)
-    valid_counts = [int(c) for c in layout_index.token_counts_by_rank]
-    owner_rank = [-1] * s_global
-    owner_local_row = [-1] * s_global
-    rank_local_to_global = [[-1] * valid_counts[r] for r in range(cp_size)]
-
-    for r, ranges in enumerate(layout_index.ownership_ranges_by_rank):
-        for g_start, g_end, l_start in ranges:
-            for offset, g in enumerate(range(int(g_start), int(g_end))):
-                if not 0 <= g < s_global:
-                    continue
-                local_row = int(l_start) + offset
-                owner_rank[g] = r
-                owner_local_row[g] = local_row
-                if local_row < valid_counts[r]:
-                    rank_local_to_global[r][local_row] = g
-
-    own_run = [0] * s_global
-    for g in range(s_global):
-        r = owner_rank[g]
-        if r < 0:
-            continue
-        p = parent_tok[g]
-        own_run[g] = own_run[p] + 1 if (0 <= p < g and owner_rank[p] == r) else 1
-
-    return _RankOwnership(
-        cp_size=cp_size,
-        valid_counts=valid_counts,
-        owner_rank=owner_rank,
-        owner_local_row=owner_local_row,
-        rank_local_to_global=rank_local_to_global,
-        own_run=own_run,
-    )
-
-
-def _index_rank_ownership_vectorized(
-    layout_index: Any, s_global: int
-) -> _VectorizedRankOwnership:
+def _index_rank_ownership(layout_index: Any, s_global: int) -> _RankOwnership:
     cp_size = len(layout_index.ownership_ranges_by_rank)
     valid_counts = [int(c) for c in layout_index.token_counts_by_rank]
     owner_rank = np.full(s_global, -1, dtype=np.int64)
@@ -479,7 +267,6 @@ def _index_rank_ownership_vectorized(
             n = ge - gs
             owner_rank[gs:ge] = r
             owner_local_row[gs:ge] = np.arange(ls, ls + n, dtype=np.int64)
-            # Track tokens mapped into valid local rows [0, vc)
             lo_off = max(0, -ls)
             hi_off = min(n, vc - ls)
             if hi_off > lo_off:
@@ -488,7 +275,7 @@ def _index_rank_ownership_vectorized(
                 )
                 in_rank_local[gs + lo_off : gs + hi_off] = True
 
-    return _VectorizedRankOwnership(
+    return _RankOwnership(
         cp_size=cp_size,
         valid_counts=valid_counts,
         owner_rank=owner_rank,
@@ -499,7 +286,7 @@ def _index_rank_ownership_vectorized(
 
 
 def _build_linear_runs(
-    ownership: _VectorizedRankOwnership,
+    ownership: _RankOwnership,
     parent_tok: np.ndarray,
     global_seg_ids: np.ndarray,
 ) -> _LinearRuns:
@@ -581,25 +368,25 @@ def _materialize_merged_intervals(intervals: list[tuple[int, int]]) -> np.ndarra
     return out
 
 
-class _VectorizedTreeHaloExchange(NamedTuple):
+class _TreeHaloExchange(NamedTuple):
     send_local_rows: np.ndarray
     send_splits: tuple[int, ...]
     recv_splits: tuple[int, ...]
     recv_global_toks: np.ndarray
 
 
-def _build_tree_halo_exchange_vectorized(
-    ownership: _VectorizedRankOwnership,
+def _build_tree_halo_exchange(
+    ownership: _RankOwnership,
     runs: _LinearRuns,
     *,
     my_rank: int,
     max_lag: int,
-) -> _VectorizedTreeHaloExchange:
+) -> _TreeHaloExchange:
     cp_size = ownership.cp_size
     if max_lag <= 0 or runs.starts.shape[0] == 0:
         empty = np.empty(0, dtype=np.int64)
         zeros = (0,) * cp_size
-        return _VectorizedTreeHaloExchange(
+        return _TreeHaloExchange(
             send_local_rows=empty,
             send_splits=zeros,
             recv_splits=zeros,
@@ -615,9 +402,6 @@ def _build_tree_halo_exchange_vectorized(
     segs_list = runs.segs.tolist()
     in_local_list = runs.in_local.tolist()
     parent_list = runs.parent_of_start.tolist()
-    starts_arr = runs.starts
-
-    from bisect import bisect_right
 
     for i in range(len(starts_list)):
         dst_r = ranks_list[i]
@@ -639,7 +423,6 @@ def _build_tree_halo_exchange_vectorized(
             remaining -= take
             if remaining > 0:
                 cur = parent_list[j]
-    del starts_arr
 
     send_parts: list[np.ndarray] = []
     send_splits_list: list[int] = []
@@ -663,7 +446,7 @@ def _build_tree_halo_exchange_vectorized(
         np.concatenate(recv_parts) if recv_parts else np.empty(0, dtype=np.int64)
     )
 
-    return _VectorizedTreeHaloExchange(
+    return _TreeHaloExchange(
         send_local_rows=send_local_rows,
         send_splits=tuple(send_splits_list),
         recv_splits=tuple(recv_splits_list),
@@ -671,125 +454,8 @@ def _build_tree_halo_exchange_vectorized(
     )
 
 
-def _collect_remote_ancestors(
-    g: int,
-    dst_r: int,
-    max_lag: int,
-    ownership: _RankOwnership,
-    parent_tok: list[int],
-    needed_by_dst: list[set[int]],
-) -> None:
-    cur = parent_tok[g]
-    steps = 1
-    while cur >= 0 and steps <= max_lag:
-        src_r = ownership.owner_rank[cur]
-        if src_r >= 0 and src_r != dst_r:
-            needed_by_dst[src_r].add(cur)
-        cur = parent_tok[cur]
-        steps += 1
-
-
-class _TreeHaloExchange(NamedTuple):
-    send_local_rows: list[int]
-    send_splits: list[int]
-    recv_splits: list[int]
-    remote_global_to_offset: dict[int, int]
-
-
-def _build_tree_halo_exchange(
-    ownership: _RankOwnership,
-    parent_tok: list[int],
-    global_seg_ids: list[int],
-    *,
-    my_rank: int,
-    max_lag: int,
-) -> _TreeHaloExchange:
-    cp_size = ownership.cp_size
-    needed_by: list[list[set[int]]] = [
-        [set() for _ in range(cp_size)] for _ in range(cp_size)
-    ]
-    for dst_r in range(cp_size):
-        for g in ownership.rank_local_to_global[dst_r]:
-            if g < 0 or global_seg_ids[g] < 0 or ownership.own_run[g] > max_lag:
-                continue
-            _collect_remote_ancestors(
-                g, dst_r, max_lag, ownership, parent_tok, needed_by[dst_r]
-            )
-
-    send_local_rows: list[int] = []
-    send_splits: list[int] = []
-    for dst_r in range(cp_size):
-        toks = sorted(needed_by[dst_r][my_rank])
-        send_splits.append(len(toks))
-        send_local_rows.extend(ownership.owner_local_row[g] for g in toks)
-
-    recv_splits: list[int] = []
-    remote_global_to_offset: dict[int, int] = {}
-    recv_cursor = 0
-    for src_r in range(cp_size):
-        toks = sorted(needed_by[my_rank][src_r])
-        recv_splits.append(len(toks))
-        for g in toks:
-            remote_global_to_offset[g] = recv_cursor
-            recv_cursor += 1
-    return _TreeHaloExchange(
-        send_local_rows=send_local_rows,
-        send_splits=send_splits,
-        recv_splits=recv_splits,
-        remote_global_to_offset=remote_global_to_offset,
-    )
-
-
 def _build_cp_sconv_plan(
     ownership: _RankOwnership,
-    parent_tok: list[int],
-    global_depths: list[int],
-    global_seg_ids: list[int],
-    *,
-    my_rank: int,
-    local_padded: int,
-    sconv_width: int,
-    cp_group: Any,
-    device: torch.device,
-) -> tuple[PrefixTreeSconvPlan, list[int], list[int]]:
-    halo = _build_tree_halo_exchange(
-        ownership, parent_tok, global_seg_ids, my_rank=my_rank, max_lag=sconv_width - 1
-    )
-    lag_sources = torch.full((sconv_width, local_padded, 1), -1, dtype=torch.int64)
-    local_depths = [0] * local_padded
-    local_segs = [-1] * local_padded
-
-    for l_idx, g in enumerate(ownership.rank_local_to_global[my_rank]):
-        if g < 0 or global_seg_ids[g] < 0:
-            continue
-        local_depths[l_idx] = global_depths[g]
-        local_segs[l_idx] = global_seg_ids[g]
-        cur = g
-        for lag in range(sconv_width):
-            if ownership.owner_rank[cur] == my_rank:
-                lag_sources[lag, l_idx, 0] = ownership.owner_local_row[cur]
-            else:
-                lag_sources[lag, l_idx, 0] = (
-                    local_padded + halo.remote_global_to_offset[cur]
-                )
-            cur = parent_tok[cur]
-            if cur < 0:
-                break
-
-    plan = PrefixTreeSconvPlan(
-        lag_sources=lag_sources.to(device=device),
-        cp_group=cp_group,
-        send_indices=torch.tensor(
-            halo.send_local_rows, dtype=torch.int64, device=device
-        ),
-        send_splits=tuple(halo.send_splits),
-        recv_splits=tuple(halo.recv_splits),
-    )
-    return plan, local_depths, local_segs
-
-
-def _build_cp_sconv_plan_vectorized(
-    ownership: _VectorizedRankOwnership,
     runs: _LinearRuns,
     parent_tok: np.ndarray,
     global_depths: np.ndarray,
@@ -801,7 +467,7 @@ def _build_cp_sconv_plan_vectorized(
     cp_group: Any,
     device: torch.device,
 ) -> tuple[PrefixTreeSconvPlan, np.ndarray, np.ndarray]:
-    halo = _build_tree_halo_exchange_vectorized(
+    halo = _build_tree_halo_exchange(
         ownership, runs, my_rank=my_rank, max_lag=sconv_width - 1
     )
     s_global = int(parent_tok.shape[0])
@@ -815,9 +481,7 @@ def _build_cp_sconv_plan_vectorized(
     if vc > 0:
         valid = l2g >= 0
         if valid.any():
-            valid_idx = l2g[valid]
-            seg_ok = global_seg_ids[valid_idx] >= 0
-            valid[valid] = seg_ok
+            valid[valid] = global_seg_ids[l2g[valid]] >= 0
         if valid.any():
             valid_g = l2g[valid]
             local_depths[:vc][valid] = global_depths[valid_g]
@@ -836,6 +500,11 @@ def _build_cp_sconv_plan_vectorized(
                     break
                 alive_cur = cur[alive]
                 is_mine = ownership.owner_rank[alive_cur] == my_rank
+                remote_toks = alive_cur[~is_mine]
+                if remote_toks.shape[0] > 0 and (remote_offset[remote_toks] < 0).any():
+                    raise ValueError(
+                        "Inkling2 CP sconv ancestor missing from remote halo exchange."
+                    )
                 src_rows = np.where(
                     is_mine,
                     ownership.owner_local_row[alive_cur],
@@ -858,45 +527,6 @@ def _build_cp_sconv_plan_vectorized(
 
 def _build_cp_local_kv_plan(
     ownership: _RankOwnership,
-    parent_tok: list[int],
-    global_depths: list[int],
-    global_seg_ids: list[int],
-    local_depths: list[int],
-    local_segs: list[int],
-    *,
-    my_rank: int,
-    local_padded: int,
-    sliding_window: int,
-    cp_group: Any,
-    device: torch.device,
-) -> CpKvExchangePlan:
-    halo = _build_tree_halo_exchange(
-        ownership,
-        parent_tok,
-        global_seg_ids,
-        my_rank=my_rank,
-        max_lag=max(0, sliding_window - 1),
-    )
-    kv_depths = [*local_depths, *([0] * len(halo.remote_global_to_offset))]
-    kv_segs = [*local_segs, *([-1] * len(halo.remote_global_to_offset))]
-    for g, offset in halo.remote_global_to_offset.items():
-        kv_depths[local_padded + offset] = global_depths[g]
-        kv_segs[local_padded + offset] = global_seg_ids[g]
-    return CpKvExchangePlan(
-        mode="halo",
-        cp_group=cp_group,
-        kv_depths=torch.tensor([kv_depths], dtype=torch.int64, device=device),
-        kv_seg_ids=torch.tensor([kv_segs], dtype=torch.int64, device=device),
-        send_indices=torch.tensor(
-            halo.send_local_rows, dtype=torch.int64, device=device
-        ),
-        send_splits=tuple(halo.send_splits),
-        recv_splits=tuple(halo.recv_splits),
-    )
-
-
-def _build_cp_local_kv_plan_vectorized(
-    ownership: _VectorizedRankOwnership,
     runs: _LinearRuns,
     global_depths: np.ndarray,
     global_seg_ids: np.ndarray,
@@ -908,7 +538,7 @@ def _build_cp_local_kv_plan_vectorized(
     cp_group: Any,
     device: torch.device,
 ) -> CpKvExchangePlan:
-    halo = _build_tree_halo_exchange_vectorized(
+    halo = _build_tree_halo_exchange(
         ownership,
         runs,
         my_rank=my_rank,
@@ -935,44 +565,6 @@ def _build_cp_local_kv_plan_vectorized(
 
 def _build_cp_full_kv_plan(
     ownership: _RankOwnership,
-    depths_dev: Tensor,
-    seg_ids_dev: Tensor,
-    *,
-    my_rank: int,
-    local_padded: int,
-    s_global: int,
-    cp_group: Any,
-    device: torch.device,
-) -> CpKvExchangePlan:
-    del s_global
-    rank_offsets: list[int] = []
-    cur_offset = 0
-    for count in ownership.valid_counts:
-        rank_offsets.append(cur_offset)
-        cur_offset += count
-    gather_order = [
-        rank_offsets[r] + lr if (r >= 0 and lr >= 0) else 0
-        for r, lr in zip(ownership.owner_rank, ownership.owner_local_row, strict=True)
-    ]
-    local_valid = ownership.valid_counts[my_rank]
-    send_indices = torch.arange(local_valid, dtype=torch.int64, device=device).repeat(
-        ownership.cp_size
-    )
-    return CpKvExchangePlan(
-        mode="all_gather",
-        cp_group=cp_group,
-        kv_depths=depths_dev,
-        kv_seg_ids=seg_ids_dev,
-        send_indices=send_indices,
-        send_splits=(local_valid,) * ownership.cp_size,
-        recv_splits=tuple(ownership.valid_counts),
-        gather_order=torch.tensor(gather_order, dtype=torch.int64, device=device),
-        expected_local_tokens=local_padded,
-    )
-
-
-def _build_cp_full_kv_plan_vectorized(
-    ownership: _VectorizedRankOwnership,
     depths_dev: Tensor,
     seg_ids_dev: Tensor,
     *,
@@ -1018,19 +610,17 @@ def build_inkling2_context_parallel_state(
     sliding_window: int = 1024,
     input_pos: Tensor | None = None,
 ) -> Inkling2PrefixTreeState:
-    group_ids_cpu = group_ids.detach().to(device="cpu", dtype=torch.int64)
-    parent_ids_cpu = parent_ids.detach().to(device="cpu", dtype=torch.int64)
-    if int(group_ids_cpu.shape[0]) != 1:
+    if int(group_ids.shape[0]) != 1:
         raise ValueError(
-            f"Inkling2 context parallel requires packed B=1, got shape {tuple(group_ids_cpu.shape)}"
+            f"Inkling2 context parallel requires packed B=1, got shape {tuple(group_ids.shape)}"
         )
 
     cp_group = context_parallel_state.cp_group
     rank_plan = context_parallel_state.rank_plan
     my_rank = int(rank_plan.rank)
-    s_global = int(group_ids_cpu.shape[1])
+    s_global = int(group_ids.shape[1])
 
-    analysis = _analyze_prefix_tree(group_ids_cpu, parent_ids_cpu)
+    analysis = _analyze_prefix_tree(group_ids, parent_ids)
     pos_hint = (
         input_pos
         if isinstance(input_pos, Tensor)
@@ -1039,101 +629,52 @@ def build_inkling2_context_parallel_state(
     depths_dev = analysis.depths_bs.to(device=device)
     seg_ids_dev = analysis.seg_ids_bs.to(device=device)
 
-    if inkling2_vectorized_prefix_tree_enabled():
-        parent_tok_np = analysis.parent_toks_by_row[0]
-        global_depths_np = analysis.depths_bs[0].numpy()
-        global_seg_ids_np = analysis.seg_ids_bs[0].numpy()
-        ownership_v = _index_rank_ownership_vectorized(
-            rank_plan.token_layout_index, s_global
-        )
-        local_padded = ownership_v.valid_counts[my_rank]
-        if isinstance(pos_hint, Tensor) and pos_hint.ndim >= 2:
-            local_padded = max(local_padded, int(pos_hint.shape[-1]))
-        runs = _build_linear_runs(ownership_v, parent_tok_np, global_seg_ids_np)
-        sconv_plan, local_depths_np, local_segs_np = _build_cp_sconv_plan_vectorized(
-            ownership_v,
-            runs,
-            parent_tok_np,
-            global_depths_np,
-            global_seg_ids_np,
-            my_rank=my_rank,
-            local_padded=local_padded,
-            sconv_width=sconv_width,
-            cp_group=cp_group,
-            device=device,
-        )
-        local_kv_plan = _build_cp_local_kv_plan_vectorized(
-            ownership_v,
-            runs,
-            global_depths_np,
-            global_seg_ids_np,
-            local_depths_np,
-            local_segs_np,
-            my_rank=my_rank,
-            sliding_window=sliding_window,
-            cp_group=cp_group,
-            device=device,
-        )
-        full_kv_plan = _build_cp_full_kv_plan_vectorized(
-            ownership_v,
-            depths_dev,
-            seg_ids_dev,
-            my_rank=my_rank,
-            local_padded=local_padded,
-            cp_group=cp_group,
-            device=device,
-        )
-        q_depths_t = torch.from_numpy(local_depths_np).unsqueeze(0).to(device=device)
-        q_seg_t = torch.from_numpy(local_segs_np).unsqueeze(0).to(device=device)
-        cp_size = ownership_v.cp_size
-    else:
-        parent_tok = analysis.parent_toks_by_row[0].tolist()
-        global_depths = analysis.depths_bs[0].tolist()
-        global_seg_ids = analysis.seg_ids_bs[0].tolist()
-        ownership = _index_rank_ownership(
-            rank_plan.token_layout_index, parent_tok, s_global
-        )
-        local_padded = ownership.valid_counts[my_rank]
-        if isinstance(pos_hint, Tensor) and pos_hint.ndim >= 2:
-            local_padded = max(local_padded, int(pos_hint.shape[-1]))
-        sconv_plan, local_depths, local_segs = _build_cp_sconv_plan(
-            ownership,
-            parent_tok,
-            global_depths,
-            global_seg_ids,
-            my_rank=my_rank,
-            local_padded=local_padded,
-            sconv_width=sconv_width,
-            cp_group=cp_group,
-            device=device,
-        )
-        local_kv_plan = _build_cp_local_kv_plan(
-            ownership,
-            parent_tok,
-            global_depths,
-            global_seg_ids,
-            local_depths,
-            local_segs,
-            my_rank=my_rank,
-            local_padded=local_padded,
-            sliding_window=sliding_window,
-            cp_group=cp_group,
-            device=device,
-        )
-        full_kv_plan = _build_cp_full_kv_plan(
-            ownership,
-            depths_dev,
-            seg_ids_dev,
-            my_rank=my_rank,
-            local_padded=local_padded,
-            s_global=s_global,
-            cp_group=cp_group,
-            device=device,
-        )
-        q_depths_t = torch.tensor([local_depths], dtype=torch.int64, device=device)
-        q_seg_t = torch.tensor([local_segs], dtype=torch.int64, device=device)
-        cp_size = ownership.cp_size
+    parent_tok_np = analysis.parent_toks_by_row[0]
+    global_depths_np = analysis.depths_bs[0].numpy()
+    global_seg_ids_np = analysis.seg_ids_bs[0].numpy()
+    ownership = _index_rank_ownership(rank_plan.token_layout_index, s_global)
 
+    local_padded = ownership.valid_counts[my_rank]
+    if isinstance(pos_hint, Tensor) and pos_hint.ndim >= 2:
+        local_padded = max(local_padded, int(pos_hint.shape[-1]))
+
+    runs = _build_linear_runs(ownership, parent_tok_np, global_seg_ids_np)
+    sconv_plan, local_depths_np, local_segs_np = _build_cp_sconv_plan(
+        ownership,
+        runs,
+        parent_tok_np,
+        global_depths_np,
+        global_seg_ids_np,
+        my_rank=my_rank,
+        local_padded=local_padded,
+        sconv_width=sconv_width,
+        cp_group=cp_group,
+        device=device,
+    )
+    local_kv_plan = _build_cp_local_kv_plan(
+        ownership,
+        runs,
+        global_depths_np,
+        global_seg_ids_np,
+        local_depths_np,
+        local_segs_np,
+        my_rank=my_rank,
+        sliding_window=sliding_window,
+        cp_group=cp_group,
+        device=device,
+    )
+    full_kv_plan = _build_cp_full_kv_plan(
+        ownership,
+        depths_dev,
+        seg_ids_dev,
+        my_rank=my_rank,
+        local_padded=local_padded,
+        cp_group=cp_group,
+        device=device,
+    )
+
+    q_depths_t = torch.from_numpy(local_depths_np).unsqueeze(0).to(device=device)
+    q_seg_t = torch.from_numpy(local_segs_np).unsqueeze(0).to(device=device)
     ownership_sig = tuple(
         tuple(
             (int(g_start), int(g_end), int(l_start))
@@ -1152,7 +693,7 @@ def build_inkling2_context_parallel_state(
         structure_signature=(
             "cp",
             my_rank,
-            cp_size,
+            ownership.cp_size,
             local_padded,
             s_global,
             int(sliding_window),
@@ -1234,15 +775,11 @@ def resolve_inkling2_state(
 
 
 __all__ = [
-    "INKLING2_PAIRED_KV_A2A_ENV",
-    "INKLING2_VECTORIZED_PREFIX_TREE_ENV",
     "CpKvExchangePlan",
     "Inkling2PrefixTreeState",
     "_build_segment_ancestor_tables",
     "build_inkling2_context_parallel_state",
     "build_inkling2_prefix_tree_state",
-    "inkling2_paired_kv_a2a_enabled",
-    "inkling2_vectorized_prefix_tree_enabled",
     "require_inkling2_state",
     "resolve_inkling2_state",
 ]

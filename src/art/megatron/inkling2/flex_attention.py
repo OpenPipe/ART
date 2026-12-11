@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import os
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 from torch import Tensor
@@ -12,13 +12,15 @@ INKLING2_FLEX_DYNAMIC_ENV = "ART_INKLING2_FLEX_DYNAMIC"
 
 _FLEX_BLOCK = 128
 _FLEX_BUCKET = 1024
+_FULL_WINDOW_LIMIT = 1 << 30
 _RECOMPILE_LIMIT = 512
 _ACCUMULATED_RECOMPILE_LIMIT = 8192
-_BLOCK_MASK_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_BLOCK_MASK_CACHE: OrderedDict[tuple[Any, ...], _BlockMaskEntry] = OrderedDict()
 _COMPILED_FLEX_CACHE: dict[tuple[bool, bool], Any] = {}
-_AUX_REQUEST_LSE: Any = None
-_AUX_REQUEST_INITIALIZED = False
 
+# Hopper (sm90) has a 232,448-byte shared-memory ceiling; Inductor's default
+# num_stages=3 FlexAttention backward kernel requires 265,216 bytes when
+# capturing int32 is_ancestor and fails to compile.
 _HOPPER_FP32_KERNEL_OPTIONS: dict[str, Any] = {
     "bwd_BLOCK_M1": 32,
     "bwd_BLOCK_N1": 128,
@@ -46,6 +48,12 @@ _BLACKWELL_BACKWARD_KERNEL_OPTIONS: dict[str, Any] = {
 }
 
 
+class _BlockMaskEntry(NamedTuple):
+    mask: Any
+    q_depths: Tensor
+    kv_depths: Tensor
+
+
 def inkling2_flex_dynamic_enabled(raw: str | None = None) -> bool:
     value = (
         (os.environ.get(INKLING2_FLEX_DYNAMIC_ENV, "1") if raw is None else raw)
@@ -59,19 +67,6 @@ def inkling2_flex_dynamic_enabled(raw: str | None = None) -> bool:
     raise ValueError(
         f"{INKLING2_FLEX_DYNAMIC_ENV} must be a boolean ('1'/'0'), got {value!r}."
     )
-
-
-def _get_aux_request_lse() -> Any:
-    global _AUX_REQUEST_LSE, _AUX_REQUEST_INITIALIZED
-    if not _AUX_REQUEST_INITIALIZED:
-        try:
-            from torch.nn.attention.flex_attention import AuxRequest
-
-            _AUX_REQUEST_LSE = AuxRequest(lse=True)
-        except ImportError:
-            _AUX_REQUEST_LSE = None
-        _AUX_REQUEST_INITIALIZED = True
-    return _AUX_REQUEST_LSE
 
 
 def raise_recompile_limits() -> None:
@@ -94,15 +89,21 @@ def raise_recompile_limits() -> None:
 
 
 def flex_padded_length(seq_len: int) -> int:
+    if inkling2_flex_dynamic_enabled():
+        # Pad dynamic paths to at least 2 blocks (256 tokens) so BlockMask
+        # block-table dimensions are always >= 2 and never trigger Dynamo
+        # size-1 specialization on short inputs.
+        if seq_len <= 2 * _FLEX_BLOCK:
+            return 2 * _FLEX_BLOCK
+        return -(-seq_len // _FLEX_BLOCK) * _FLEX_BLOCK
     if seq_len <= 0:
         return _FLEX_BLOCK
-    if inkling2_flex_dynamic_enabled():
-        step = _FLEX_BLOCK
-    else:
-        step = _FLEX_BLOCK if seq_len <= _FLEX_BUCKET else _FLEX_BUCKET
+    step = _FLEX_BLOCK if seq_len <= _FLEX_BUCKET else _FLEX_BUCKET
     return -(-seq_len // step) * step
 
 
+# Separate wrapper functions give local-SWA and full-attention layers isolated
+# TorchDynamo frame caches so their window constants never contend.
 def _flex_attention_local(*args: Any, **kwargs: Any) -> Any:
     from torch.nn.attention.flex_attention import flex_attention
 
@@ -142,111 +143,28 @@ def _flex_kernel_options(
     return None
 
 
-def _make_mask_mod_full(
+def _make_mask_mod(
     q_depths: Tensor,
     kv_depths: Tensor,
     q_seg_ids: Tensor,
     kv_seg_ids: Tensor,
     is_ancestor_i32: Tensor,
+    window: int | None,
 ) -> Any:
-    def mask_mod_full(b, h, q_idx, kv_idx):
+    window_limit = _FULL_WINDOW_LIMIT if window is None else int(window)
+
+    def mask_mod(b, h, q_idx, kv_idx):
         del h
         qs = q_seg_ids[b, q_idx]
         ks = kv_seg_ids[b, kv_idx]
         anc = is_ancestor_i32[b, qs.clamp(min=0), ks.clamp(min=0)] != 0
         dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
-        return (qs >= 0) & (ks >= 0) & anc & (dist >= 0)
+        return (qs >= 0) & (ks >= 0) & anc & (dist >= 0) & (dist < window_limit)
 
-    setattr(mask_mod_full, "_art_q_depths", q_depths)
-    setattr(mask_mod_full, "_art_kv_depths", kv_depths)
-    setattr(mask_mod_full, "_art_q_seg_ids", q_seg_ids)
-    setattr(mask_mod_full, "_art_kv_seg_ids", kv_seg_ids)
-    setattr(mask_mod_full, "_art_is_ancestor_i32", is_ancestor_i32)
-    return mask_mod_full
+    return mask_mod
 
 
-def _make_mask_mod_local(
-    q_depths: Tensor,
-    kv_depths: Tensor,
-    q_seg_ids: Tensor,
-    kv_seg_ids: Tensor,
-    is_ancestor_i32: Tensor,
-    window: int,
-) -> Any:
-    window_int = int(window)
-
-    def mask_mod_local(b, h, q_idx, kv_idx):
-        del h
-        qs = q_seg_ids[b, q_idx]
-        ks = kv_seg_ids[b, kv_idx]
-        anc = is_ancestor_i32[b, qs.clamp(min=0), ks.clamp(min=0)] != 0
-        dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
-        return (qs >= 0) & (ks >= 0) & anc & (dist >= 0) & (dist < window_int)
-
-    setattr(mask_mod_local, "_art_q_depths", q_depths)
-    setattr(mask_mod_local, "_art_kv_depths", kv_depths)
-    setattr(mask_mod_local, "_art_q_seg_ids", q_seg_ids)
-    setattr(mask_mod_local, "_art_kv_seg_ids", kv_seg_ids)
-    setattr(mask_mod_local, "_art_is_ancestor_i32", is_ancestor_i32)
-    return mask_mod_local
-
-
-def _mark_dynamic_flex_inputs(
-    q_c: Tensor,
-    k_c: Tensor,
-    v_c: Tensor,
-    rl_c: Tensor,
-    q_depths: Tensor,
-    kv_depths: Tensor,
-    block_mask: Any,
-) -> None:
-    if not inkling2_flex_dynamic_enabled():
-        return
-    try:
-        import torch._dynamo
-    except Exception:
-        return
-
-    mark = torch._dynamo.mark_dynamic
-    mask_mod = getattr(block_mask, "mask_mod", None)
-    q_seg_ids = getattr(mask_mod, "_art_q_seg_ids", None)
-    kv_seg_ids = getattr(mask_mod, "_art_kv_seg_ids", None)
-    is_ancestor_i32 = getattr(mask_mod, "_art_is_ancestor_i32", None)
-
-    for tensor, dim in (
-        (q_c, 2),
-        (k_c, 2),
-        (v_c, 2),
-        (rl_c, 2),
-        (q_depths, 1),
-        (kv_depths, 1),
-        (q_seg_ids, 1),
-        (kv_seg_ids, 1),
-        (is_ancestor_i32, 1),
-        (is_ancestor_i32, 2),
-    ):
-        if isinstance(tensor, Tensor) and tensor.ndim > dim and tensor.shape[dim] >= 2:
-            mark(tensor, dim)
-
-    for attr in (
-        "kv_num_blocks",
-        "full_kv_num_blocks",
-        "q_num_blocks",
-        "full_q_num_blocks",
-    ):
-        tensor = getattr(block_mask, attr, None)
-        if isinstance(tensor, Tensor) and tensor.ndim > 2 and tensor.shape[2] >= 2:
-            mark(tensor, 2)
-    for attr in ("kv_indices", "full_kv_indices", "q_indices", "full_q_indices"):
-        tensor = getattr(block_mask, attr, None)
-        if isinstance(tensor, Tensor) and tensor.ndim > 3:
-            if tensor.shape[2] >= 2:
-                mark(tensor, 2)
-            if tensor.shape[3] >= 2:
-                mark(tensor, 3)
-
-
-def _get_or_create_block_mask(
+def _get_or_create_block_mask_entry(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
@@ -256,9 +174,9 @@ def _get_or_create_block_mask(
     window: int | None,
     cache: dict[tuple[Any, ...], Any],
     cache_key: tuple[Any, ...],
-) -> Any:
+) -> _BlockMaskEntry:
     cached = cache.get(cache_key)
-    if cached is not None:
+    if isinstance(cached, _BlockMaskEntry):
         return cached
     global_cached = _BLOCK_MASK_CACHE.get(cache_key)
     if global_cached is not None:
@@ -274,9 +192,9 @@ def _get_or_create_block_mask(
     device = q_depths.device
 
     # Pass int32 (not bool/int64) into Triton mask_mod & score_mod: avoids
-    # multi-tile bool-load codegen defects, halves index bandwidth/registers,
-    # and pads single-group tables to >=2 so TorchDynamo never triggers a
-    # size-1 specialization on num_groups.
+    # multi-tile bool-load codegen defects (whitecircle/halo#172), halves index
+    # bandwidth/registers, and pads single-group tables to >=2 so TorchDynamo
+    # never triggers a size-1 specialization on num_groups.
     q_depths_i32 = q_depths.to(dtype=torch.int32).contiguous()
     kv_depths_i32 = kv_depths.to(dtype=torch.int32).contiguous()
     q_seg_ids_i32 = q_seg_ids.to(dtype=torch.int32).contiguous()
@@ -286,19 +204,14 @@ def _get_or_create_block_mask(
         is_ancestor_i32 = F.pad(is_ancestor_i32, (0, 1, 0, 1), value=0)
     is_ancestor_i32 = is_ancestor_i32.contiguous()
 
-    if window is None:
-        mask_mod = _make_mask_mod_full(
-            q_depths_i32, kv_depths_i32, q_seg_ids_i32, kv_seg_ids_i32, is_ancestor_i32
-        )
-    else:
-        mask_mod = _make_mask_mod_local(
-            q_depths_i32,
-            kv_depths_i32,
-            q_seg_ids_i32,
-            kv_seg_ids_i32,
-            is_ancestor_i32,
-            int(window),
-        )
+    mask_mod = _make_mask_mod(
+        q_depths_i32,
+        kv_depths_i32,
+        q_seg_ids_i32,
+        kv_seg_ids_i32,
+        is_ancestor_i32,
+        window,
+    )
 
     # Build sparse block tables directly at block granularity (128x128) so 262K
     # contexts never materialize a dense [Q_LEN, KV_LEN] boolean matrix (~128 GiB).
@@ -396,11 +309,35 @@ def _get_or_create_block_mask(
         mask_mod=mask_mod,
         seq_lengths=(q_len, kv_len),
     )
-    cache[cache_key] = mask
-    _BLOCK_MASK_CACHE[cache_key] = mask
+    entry = _BlockMaskEntry(mask=mask, q_depths=q_depths_i32, kv_depths=kv_depths_i32)
+    cache[cache_key] = entry
+    _BLOCK_MASK_CACHE[cache_key] = entry
     while len(_BLOCK_MASK_CACHE) > 16:
         _BLOCK_MASK_CACHE.popitem(last=False)
-    return mask
+    return entry
+
+
+def _get_or_create_block_mask(
+    *,
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    q_seg_ids: Tensor,
+    kv_seg_ids: Tensor,
+    is_ancestor: Tensor,
+    window: int | None,
+    cache: dict[tuple[Any, ...], Any],
+    cache_key: tuple[Any, ...],
+) -> Any:
+    return _get_or_create_block_mask_entry(
+        q_depths=q_depths,
+        kv_depths=kv_depths,
+        q_seg_ids=q_seg_ids,
+        kv_seg_ids=kv_seg_ids,
+        is_ancestor=is_ancestor,
+        window=window,
+        cache=cache,
+        cache_key=cache_key,
+    ).mask
 
 
 def _eager_relative_sink_attention(
@@ -527,6 +464,7 @@ def _make_relative_score_mod(
     return score_mod_batched
 
 
+@torch.compiler.disable
 def _run_flex_head_chunk(
     q_c: Tensor,
     k_c: Tensor,
@@ -543,35 +481,21 @@ def _run_flex_head_chunk(
     kernel_opts: dict[str, Any] | None,
     flex_fn: Any,
 ) -> Tensor:
-    _mark_dynamic_flex_inputs(q_c, k_c, v_c, rl_c, q_depths, kv_depths, block_mask)
+    from torch.nn.attention.flex_attention import AuxRequest
+
     score_mod = _make_relative_score_mod(q_depths, kv_depths, rl_c, extent, batch=batch)
-    aux_req = _get_aux_request_lse()
-    if aux_req is not None:
-        out_c, aux_c = flex_fn(
-            q_c,
-            k_c,
-            v_c,
-            score_mod=score_mod,
-            block_mask=block_mask,
-            enable_gqa=True,
-            scale=head_dim**-0.5,
-            return_aux=aux_req,
-            kernel_options=kernel_opts,
-        )
-        lse_c = aux_c.lse
-    else:
-        out_c, lse_c = flex_fn(
-            q_c,
-            k_c,
-            v_c,
-            score_mod=score_mod,
-            block_mask=block_mask,
-            enable_gqa=True,
-            scale=head_dim**-0.5,
-            return_lse=True,
-            kernel_options=kernel_opts,
-        )
-    sink_scale = torch.sigmoid(lse_c.float() - sink_c.float()).unsqueeze(-1)
+    out_c, aux_c = flex_fn(
+        q_c,
+        k_c,
+        v_c,
+        score_mod=score_mod,
+        block_mask=block_mask,
+        enable_gqa=True,
+        scale=head_dim**-0.5,
+        return_aux=AuxRequest(lse=True),
+        kernel_options=kernel_opts,
+    )
+    sink_scale = torch.sigmoid(aux_c.lse.float() - sink_c.float()).unsqueeze(-1)
     return out_c.float() * sink_scale
 
 
@@ -743,7 +667,7 @@ def relative_sink_flex_attention(
         kv_pad=pad_kv_len - kv_len,
     )
 
-    block_mask = _get_or_create_block_mask(
+    bm_entry = _get_or_create_block_mask_entry(
         q_depths=q_depths,
         kv_depths=kv_depths,
         q_seg_ids=q_seg_ids,
@@ -760,24 +684,17 @@ def relative_sink_flex_attention(
         ),
     )
 
-    # Reuse the exact depth tensors closed over by block_mask.mask_mod so
-    # TorchDynamo's `score_mod.kv_depths is mask_mod.kv_depths` guard always
-    # holds across layers, activation-checkpoint recomputes, and cached steps.
-    mask_mod = getattr(block_mask, "mask_mod", None)
-    score_q_depths = cast(Tensor, getattr(mask_mod, "_art_q_depths", q_depths))
-    score_kv_depths = cast(Tensor, getattr(mask_mod, "_art_kv_depths", kv_depths))
-
     q_bhqd = query.permute(1, 2, 0, 3).contiguous()
     k_bhkd = key.permute(1, 2, 0, 3).contiguous()
     v_bhkd = value.permute(1, 2, 0, 3).contiguous()
     rel_bhqd = rel.permute(1, 2, 0, 3).contiguous() if rel is not None else None
     chunk_kwargs = {
-        "q_depths": score_q_depths,
-        "kv_depths": score_kv_depths,
+        "q_depths": bm_entry.q_depths,
+        "kv_depths": bm_entry.kv_depths,
         "extent": extent,
         "batch": batch,
         "head_dim": head_dim,
-        "block_mask": block_mask,
+        "block_mask": bm_entry.mask,
         "kernel_opts": _flex_kernel_options(q_bhqd.device, head_dim, q_bhqd.dtype),
         "flex_fn": _get_compiled_flex_attention(has_window=window is not None),
     }
