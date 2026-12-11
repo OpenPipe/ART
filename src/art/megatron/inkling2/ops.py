@@ -1189,7 +1189,6 @@ def _ensure_sconv_kernels() -> dict[str, Any]:
 
     @triton.jit
     def _static_sconv_bwd_table_kernel(
-        x_ptr,
         ext_ptr,
         w_ptr,
         lag_ptr,
@@ -1210,7 +1209,7 @@ def _ensure_sconv_kernels() -> dict[str, Any]:
         b = sb % batch
         c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
         c_mask = c_offs < channels
-        x_ty = x_ptr.dtype.element_ty
+        x_ty = ext_ptr.dtype.element_ty
 
         g = (
             tl.load(grad_out_ptr + sb * channels + c_offs, mask=c_mask, other=0.0).to(
@@ -1227,9 +1226,9 @@ def _ensure_sconv_kernels() -> dict[str, Any]:
             grad_ext_fp32_ptr + sb * channels + c_offs, g * (1.0 + w_lag0), mask=c_mask
         )
         if NEED_W_GRAD:
-            x_self = tl.load(x_ptr + sb * channels + c_offs, mask=c_mask, other=0.0).to(
-                tl.float32
-            )
+            x_self = tl.load(
+                ext_ptr + sb * channels + c_offs, mask=c_mask, other=0.0
+            ).to(tl.float32)
             tl.atomic_add(
                 grad_w_ptr + c_offs * WIDTH + (WIDTH - 1), g * x_self, mask=c_mask
             )
@@ -1418,7 +1417,6 @@ def _ensure_sconv_kernels() -> dict[str, Any]:
 
     @triton.jit
     def _dynamic_sconv_bwd_table_kernel(
-        x_ptr,
         ext_ptr,
         static_w_ptr,
         dyn_w_ptr,
@@ -1451,7 +1449,7 @@ def _ensure_sconv_kernels() -> dict[str, Any]:
             )
             * inv_scale
         )
-        cur = tl.load(x_ptr + sb * channels + ch_offs, mask=d_mask, other=0.0).to(
+        cur = tl.load(ext_ptr + sb * channels + ch_offs, mask=d_mask, other=0.0).to(
             tl.float32
         )
         dyn_base = (sb * heads + head) * WIDTH
@@ -2061,7 +2059,6 @@ class _FusedStaticShortConv(torch.autograd.Function):
         with torch.cuda.device(ext_c.device):
             ops["static_bwd_table"][grid](
                 ext_c,
-                ext_c,
                 wc,
                 lp_c,
                 go,
@@ -2189,7 +2186,6 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         )
         with torch.cuda.device(ext_c.device):
             ops["dynamic_bwd_table"][grid](
-                ext_c,
                 ext_c,
                 sw_c,
                 dw_c,
@@ -2711,7 +2707,11 @@ def static_short_conv(
                     Tensor,
                     _FusedStaticShortConv.apply(x, weight, positions, None),
                 )
-        elif int(halo.lag_sources.shape[0]) >= width:
+        elif (
+            halo.lag_sources.is_cuda
+            and int(halo.lag_sources.shape[0]) >= width
+            and tuple(halo.lag_sources.shape[1:]) == (int(x.shape[0]), int(x.shape[1]))
+        ):
             return cast(
                 Tensor,
                 _FusedStaticShortConv.apply(x, weight, halo.lag_sources, halo),
@@ -2768,7 +2768,12 @@ def dynamic_short_conv(
                         x, static_weight, dynamic_weight, positions, None
                     ),
                 )
-        elif int(halo.lag_sources.shape[0]) >= width:
+        elif (
+            halo.lag_sources.is_cuda
+            and int(halo.lag_sources.shape[0]) >= width
+            and tuple(halo.lag_sources.shape[1:]) == (int(x.shape[0]), int(x.shape[1]))
+            and tuple(dynamic_weight.shape[:2]) == (int(x.shape[0]), int(x.shape[1]))
+        ):
             return cast(
                 Tensor,
                 _FusedDynamicShortConv.apply(

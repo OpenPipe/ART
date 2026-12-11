@@ -257,59 +257,113 @@ def test_selective_ac_policy_parser_auto_planner_and_sp_reserve(
     assert ckpt_8k == ckpt_65k
     assert ckpt_262k == 48
 
-    # Under TP=4 with sequence_parallel=True at T=262K (local_tokens=16384 -> cp_tokens=65536),
-    # attention and LM head operate on gathered 4x rows so SP=True MUST checkpoint strictly more
-    # visits than SP=False at the same local_tokens=16384!
-    cfg_nosp = SimpleNamespace(
+    # Compare equal cp_tokens=16384:
+    # 1) Under TP=4, ETP=4, SP=True (local=4096 -> cp=16384), MoE gathers ETP=4 shards
+    #    back to cp_tokens while loop gates stay sharded -> ckpt_sp <= ckpt_nosp.
+    # 2) Under TP=2, ETP=3, SP=True (local=8192 -> cp=16384), ETP gather produces 3/2 * cp_tokens
+    #    expert rows, requiring strictly more checkpoints than TP=2, ETP=2, SP=True!
+    cfg_tp4_nosp = SimpleNamespace(
         recompute_granularity="full",
         tensor_model_parallel_size=4,
         expert_tensor_parallel_size=4,
         context_parallel_size=4,
         sequence_parallel=False,
     )
-    cfg_sp = SimpleNamespace(
+    cfg_tp4_sp = SimpleNamespace(
         recompute_granularity="full",
         tensor_model_parallel_size=4,
         expert_tensor_parallel_size=4,
         context_parallel_size=4,
         sequence_parallel=True,
     )
+    cfg_tp2_etp2_sp = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=2,
+        expert_tensor_parallel_size=2,
+        context_parallel_size=4,
+        sequence_parallel=True,
+    )
+    cfg_tp2_etp3_sp = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=2,
+        expert_tensor_parallel_size=3,
+        context_parallel_size=4,
+        sequence_parallel=True,
+    )
     with torch.enable_grad():
         ckpt_nosp, _ = layer_mod.resolve_selective_ac_plan(
-            cfg=cfg_nosp,
+            cfg=cfg_tp4_nosp,
             spec=spec,
             decoder=decoder,
             hidden_states=cast(Any, _FakeCudaTensor(16384)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
         ckpt_sp, _ = layer_mod.resolve_selective_ac_plan(
-            cfg=cfg_sp,
+            cfg=cfg_tp4_sp,
             spec=spec,
             decoder=decoder,
-            hidden_states=cast(Any, _FakeCudaTensor(16384)),
+            hidden_states=cast(Any, _FakeCudaTensor(4096)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
-    assert ckpt_sp > ckpt_nosp
+        ckpt_etp2, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_tp2_etp2_sp,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(8192)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+        ckpt_etp3, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_tp2_etp3_sp,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(8192)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert ckpt_sp <= ckpt_nosp
+    assert ckpt_etp3 > ckpt_etp2
 
-
-def test_selective_ac_uneven_cp_split_joins_world_all_reduce(
-    stub_megatron: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Both ranks in a 512/388 uneven CP split enter world all_reduce(MAX) and agree on 48."""
-    del stub_megatron
-    import art.megatron.inkling2.layer as layer_mod
-
-    spec = _mini_spec()
-    cfg = SimpleNamespace(
+    # CP-aware slope horizon: CP=2 (32K cp_tokens @ 65K global) caps tighter than CP=8 (8K).
+    cfg_cp2 = SimpleNamespace(
         recompute_granularity="full",
         tensor_model_parallel_size=1,
         expert_tensor_parallel_size=1,
         context_parallel_size=2,
         sequence_parallel=False,
     )
-    decoder = SimpleNamespace(layers=[])
+    cfg_cp8 = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=8,
+        sequence_parallel=False,
+    )
+    with torch.enable_grad():
+        ckpt_cp2, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_cp2,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(2048)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+        ckpt_cp8, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_cp8,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(2048)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert ckpt_cp2 > ckpt_cp8
 
+
+def test_selective_ac_mp_sync_convergence_and_dp_wave_isolation(
+    stub_megatron: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-rank MAX convergence across non-aligned grids and zero collectives for DP-only."""
+    del stub_megatron
+    import art.megatron.inkling2.layer as layer_mod
+
+    spec = _mini_spec()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         layer_mod,
@@ -317,38 +371,136 @@ def test_selective_ac_uneven_cp_split_joins_world_all_reduce(
         lambda dev: (130 * (1024**3), 141 * (1024**3)),
     )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 6)
 
-    seen_proposals: list[int] = []
-
-    def _sim_all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None):
-        assert op == torch.distributed.ReduceOp.MAX
-        assert group is None
-        seen_proposals.append(int(tensor.item()))
-        tensor.fill_(max(seen_proposals))
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", _sim_all_reduce)
-
+    # 1) DP=2 with TP=CP=EP=ETP=1 on B300 (288 GiB): singleton MP groups must NOT
+    #    issue any all_reduce (prevents hangs when an idle DP replica skips the decoder).
+    monkeypatch.setattr(
+        layer_mod,
+        "_available_cuda_hbm",
+        lambda dev: (270 * (1024**3), 288 * (1024**3)),
+    )
+    singleton_pg = SimpleNamespace(size=lambda: 1)
+    dp_only_decoder = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                pg_collection=SimpleNamespace(
+                    tp=singleton_pg,
+                    cp=singleton_pg,
+                    tp_cp=singleton_pg,
+                    ep=singleton_pg,
+                    expt_tp=singleton_pg,
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("DP-only singleton must not call all_reduce")
+        ),
+    )
     with torch.enable_grad():
-        # Rank 0 owns 512 tokens (>= threshold), Rank 1 owns 388 tokens (< threshold).
-        layer_mod.resolve_selective_ac_plan(
-            cfg=cfg,
+        ckpt_dp, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=SimpleNamespace(
+                recompute_granularity="full",
+                tensor_model_parallel_size=1,
+                expert_tensor_parallel_size=1,
+                context_parallel_size=1,
+                sequence_parallel=False,
+            ),
             spec=spec,
-            decoder=decoder,
+            decoder=dp_only_decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(2048)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert 0 < ckpt_dp < 48
+    monkeypatch.setattr(
+        layer_mod,
+        "_available_cuda_hbm",
+        lambda dev: (130 * (1024**3), 141 * (1024**3)),
+    )
+
+    # 2) Simulate all ranks synchronously for non-aligned overlapping grids:
+    #    - 6 ranks: TP=2, CP=1, EP=1, ETP=3 (Codex case)
+    #    - 12 ranks: TP=1, CP=4, EP=6, ETP=1 (Gemini case)
+    #    - 24 ranks: TP=1, CP=8, EP=12, ETP=1 (Claude case)
+    #    - 2 ranks: CP=2 uneven 512/388 split (tiny rank participates!)
+    def _simulate_grid(
+        world: int,
+        p_size: int,
+        e_size: int,
+        proposals: list[int],
+        *,
+        use_etp: bool = False,
+    ) -> list[int]:
+        p_pg = SimpleNamespace(size=lambda: p_size, kind="primary")
+        e_pg = SimpleNamespace(size=lambda: e_size, kind="expert")
+        pg_coll = SimpleNamespace(
+            tp=p_pg if use_etp else None,
+            cp=None,
+            tp_cp=None if use_etp else p_pg,
+            ep=None if use_etp else e_pg,
+            expt_tp=e_pg if use_etp else None,
+        )
+        dec = SimpleNamespace(layers=[SimpleNamespace(pg_collection=pg_coll)])
+        schedule = layer_mod._collect_mp_sync_groups(dec)
+        vals = list(proposals)
+        for pg in schedule:
+            gsize = int(pg.size())
+            for start in range(0, world, gsize):
+                m = max(vals[start : start + gsize])
+                for r in range(start, start + gsize):
+                    vals[r] = m
+        return vals
+
+    assert _simulate_grid(6, 2, 3, [48, 48, 36, 36, 36, 36], use_etp=True) == [48] * 6
+    assert _simulate_grid(12, 4, 6, [48] + [38] * 11) == [48] * 12
+    assert _simulate_grid(24, 8, 12, [48] + [20] * 23) == [48] * 24
+
+    # Uneven CP=2 (512 vs 388 tokens): verify BOTH ranks enter all_reduce with same group!
+    cp2_pg = SimpleNamespace(size=lambda: 2)
+    cp2_dec = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                pg_collection=SimpleNamespace(
+                    tp=None, cp=cp2_pg, tp_cp=cp2_pg, ep=None, expt_tp=None
+                )
+            )
+        ]
+    )
+    seen: list[int] = []
+
+    def _rec_ar(tensor: torch.Tensor, op: Any = None, group: Any = None):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is cp2_pg
+        seen.append(int(tensor.item()))
+        tensor.fill_(max(seen))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _rec_ar)
+    cfg_cp2 = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=2,
+        sequence_parallel=False,
+    )
+    with torch.enable_grad():
+        layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_cp2,
+            spec=spec,
+            decoder=cp2_dec,
             hidden_states=cast(Any, _FakeCudaTensor(512)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
-        ckpt_rank1, _ = layer_mod.resolve_selective_ac_plan(
-            cfg=cfg,
+        ckpt_r1, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_cp2,
             spec=spec,
-            decoder=decoder,
+            decoder=cp2_dec,
             hidden_states=cast(Any, _FakeCudaTensor(388)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
-    assert len(seen_proposals) == 2
-    assert seen_proposals[0] < 48
-    assert seen_proposals[1] == 48
-    assert ckpt_rank1 == 48
+    assert len(seen) == 2 and seen[0] < 48 and seen[1] == 48 and ckpt_r1 == 48
 
 
 def test_selective_ac_r3_routing_replay_and_recompute_reuse_guard(
@@ -489,6 +641,57 @@ def test_selective_ac_r3_routing_replay_and_recompute_reuse_guard(
     # 6 full-visit checkpoints + 4 MLP-only checkpoints = 10 total router recomputes.
     assert len(recompute_closures) == 10
 
+    # Real Inkling2TransformerLayer.forward_with_bank(..., checkpoint_mlp_only=True)
+    # must capture the active visit_index so backward recompute replays it after exit.
+    mlp_recompute_closures: list[Any] = []
+    mlp_seen_visits: list[int] = []
+
+    def _rec_mlp_ckpt(fn, distribute_saved, *args):
+        assert distribute_saved is False
+        mlp_recompute_closures.append((fn, args))
+        return fn(*args)
+
+    monkeypatch.setattr(layer_mod.tensor_parallel, "checkpoint", _rec_mlp_ckpt)
+
+    real_layer = object.__new__(layer_mod.Inkling2TransformerLayer)
+    torch.nn.Module.__init__(real_layer)
+    real_layer.config = SimpleNamespace(sequence_parallel=False)
+    real_layer.is_local = True
+    real_layer.is_block_boundary = False
+    real_layer.normalize_values = True
+    real_layer.attn_res_eps = 1e-6
+    real_layer.conv_width = 4
+    real_layer.attn_res_query = None
+    real_layer.mlp_res_query = torch.nn.Parameter(torch.zeros(16, dtype=torch.float32))
+    real_layer.mlp_sconv_weight = torch.nn.Parameter(torch.zeros((16, 1, 4)))
+    real_layer.input_layernorm = torch.nn.Identity()
+    real_layer.pre_mlp_layernorm = torch.nn.Identity()
+    real_layer.self_attention = cast(Any, lambda q, k, v, **kw: q)
+
+    def _stub_mlp(inp: torch.Tensor) -> tuple[torch.Tensor, None]:
+        cur = CURRENT_ROUTES.get()
+        assert cur is not None and cur.visit_index is not None
+        mlp_seen_visits.append(int(cur.visit_index))
+        return inp, None
+
+    real_layer.mlp = cast(Any, _stub_mlp)
+    real_layer._mlp_sconv = cast(Any, lambda out, **kw: out)
+
+    from art.megatron.routed_experts import use_route_visit
+
+    with use_routes(ctx):
+        with use_route_visit(7):
+            real_layer.forward_with_bank(
+                torch.randn(4, 1, 16), bank=(), checkpoint_mlp_only=True
+            )
+    assert mlp_seen_visits == [7]
+    assert len(mlp_recompute_closures) == 1
+    mlp_seen_visits.clear()
+    # Replay outside use_routes / use_route_visit to verify real capture_routes pinned visit 7.
+    fn_captured, args_captured = mlp_recompute_closures[0]
+    fn_captured(*args_captured)
+    assert mlp_seen_visits == [7]
+
 
 def test_active_only_dequant_including_192_experts_and_mode_parser(
     stub_megatron: None,
@@ -496,11 +699,12 @@ def test_active_only_dequant_including_192_experts_and_mode_parser(
     del stub_megatron
     from art.megatron.inkling2.quant_experts import resolve_quant_dequant_mode
 
-    assert resolve_quant_dequant_mode("auto") == "coalesced"
     assert resolve_quant_dequant_mode("coalesced") == "coalesced"
     assert resolve_quant_dequant_mode("baseline") == "baseline"
     with pytest.raises(ValueError):
         resolve_quant_dequant_mode("cache")
+    with pytest.raises(ValueError):
+        resolve_quant_dequant_mode("auto")
 
     # Dense dispatch returns None (zero H2D copy path).
     ids_dense, n_dense = _resolve_active_expert_ids(

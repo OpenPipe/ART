@@ -4,6 +4,7 @@ from collections.abc import Sequence
 import copy
 from dataclasses import dataclass
 from functools import partial
+import math
 import os
 from types import MethodType
 from typing import Any, Literal, cast
@@ -43,12 +44,12 @@ from art.megatron.training.model_chunks import unwrap_language_model
 INKLING2_MASKED_LOGIT = -1e30
 INKLING2_SELECTIVE_AC_ENV = "ART_INKLING2_SELECTIVE_AC"
 INKLING2_FUSED_SOFTCAP_ENV = "ART_INKLING2_FUSED_SOFTCAP"
-# Minimum local tokens before "auto" selective AC skips recompute (guards tiny
-# ladder probes against fixed-cost slope inflation).
-_SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS = 512
-# Target CP-local token horizon (65K global @ CP4) used to cap per-token
+# Minimum CP-local tokens before "auto" selective AC skips recompute (guards
+# tiny ladder probes against fixed-cost slope inflation).
+_SELECTIVE_AC_AUTO_MIN_CP_TOKENS = 512
+# Target global packed horizon (65K tokens) divided by cp_size to cap per-token
 # activation slope so TrainerRank's linear memory model never over-predicts OOM.
-_SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS = 16384
+_SELECTIVE_AC_SLOPE_HORIZON_TOKENS = 65536
 _SELECTIVE_AC_MIN_SAFETY_BYTES = 16 * (1024**3)
 _SELECTIVE_AC_SAFETY_FRAC = 0.15
 
@@ -130,24 +131,28 @@ def _estimate_visit_activation_bytes_per_cp_tok(
     """Calibrated per-visit uncheckpointed activation footprint per CP-local token.
 
     Attention gathers sequence-parallel rows before QKV/sconv/flex-attention, so
-    attention tensors scale with ``cp_tokens`` (with heads sharded by ``tp_size``),
-    while MoE and loop gates operate on SP-sharded rows (``cp_tokens / tp_size``
-    when ``sequence_parallel=True``).
+    attention tensors scale with ``cp_tokens`` (heads sharded by ``tp_size``).
+    Under ``sequence_parallel=True``, Megatron's MoE all-to-all dispatcher gathers
+    across ``etp_size`` shards before the expert MLP (``cp_tokens * etp / tp`` rows
+    with ``inter_local = inter // etp``), while loop message gates stay SP-sharded.
     """
     h = int(spec.hidden_size)
     tp = max(1, tp_size)
+    etp = max(1, etp_size)
     hq_local = max(1, int(spec.num_attention_heads) // tp)
     hkv_local = max(1, int(spec.num_key_value_heads) // tp)
     d = int(spec.head_dim)
-    inter_local = max(1, int(spec.moe_intermediate_size) // max(1, etp_size))
+    inter_local = max(1, int(spec.moe_intermediate_size) // etp)
     topk = int(spec.num_experts_per_tok)
     attn_bytes = (
         28 * h + 14 * hq_local * d + (8 + 2 * max(1, cp_size)) * hkv_local * d
     ) * 2
     sp_div = tp if sequence_parallel else 1
-    moe_bytes = (
-        0 if mlp_checkpointed else (topk * (4 * h + 4 * inter_local) * 2) // sp_div
-    )
+    if mlp_checkpointed:
+        moe_bytes = 0
+    else:
+        moe_per_row = topk * (4 * h + 4 * inter_local) * 2
+        moe_bytes = (moe_per_row * etp) // tp if sequence_parallel else moe_per_row
     loop_extra = ((8 * h * 2) // sp_div) if spec.is_looped else 0
     bytes_per_tok = attn_bytes + moe_bytes + loop_extra
     if not fused_ops:
@@ -163,15 +168,78 @@ def _r3_expects_recompute_reuse() -> bool:
     return ctrl is not None and bool(ctrl._expect_recompute_reuse)
 
 
-def _sync_num_ckpt_visits(num_ckpt: int, *, device: torch.device) -> int:
-    """Synchronize checkpoint count across all ranks (PP=1 guarantees lockstep)."""
-    if (
-        not torch.distributed.is_initialized()
-        or torch.distributed.get_world_size() <= 1
-    ):
+def _collect_mp_sync_groups(decoder: Any) -> tuple[Any, ...]:
+    """Return exact alternating MP groups whose MAX covers the full connected component.
+
+    Never touches unrelated DP replicas when ``ep == 1`` and ``expt_tp == 1``
+    (avoiding hangs on uneven TrainerRank DP waves), while running
+    ``min(P, E) // gcd(P, E)`` alternating ``(primary, expert)`` rounds whenever
+    attention (``tp_cp``) and expert (``ep * expt_tp``) groups overlap so every
+    non-aligned layout (e.g. ``tp_cp=4, ep=6`` or ``tp=2, etp=3``) converges to
+    the identical checkpoint count across all connected ranks.
+    """
+    layers = getattr(decoder, "layers", ())
+    if not layers:
+        return ()
+    pg_collection = getattr(layers[0], "pg_collection", None)
+    if pg_collection is None:
+        return ()
+
+    def _active(attr: str) -> Any | None:
+        pg = getattr(pg_collection, attr, None)
+        if pg is not None and hasattr(pg, "size") and int(pg.size()) > 1:
+            return pg
+        return None
+
+    tp_cp_pg = _active("tp_cp")
+    primary: list[Any] = []
+    if tp_cp_pg is not None:
+        primary.append(tp_cp_pg)
+    else:
+        for attr in ("tp", "cp"):
+            pg = _active(attr)
+            if pg is not None and all(id(pg) != id(g) for g in primary):
+                primary.append(pg)
+
+    expert: list[Any] = []
+    for attr in ("ep", "expt_tp"):
+        pg = _active(attr)
+        if pg is not None and all(id(pg) != id(g) for g in expert):
+            expert.append(pg)
+
+    if not primary:
+        return tuple(expert)
+    if not expert:
+        return tuple(primary)
+    # If every expert group is identical to a primary group, one primary pass suffices.
+    primary_ids = {id(g) for g in primary}
+    if all(id(g) in primary_ids for g in expert):
+        return tuple(primary)
+
+    p_size = 1
+    for g in primary:
+        p_size *= int(g.size())
+    e_size = 1
+    for g in expert:
+        e_size *= int(g.size())
+    rounds = max(1, min(p_size, e_size) // math.gcd(p_size, e_size))
+    return (*primary, *expert) * rounds
+
+
+def _sync_num_ckpt_visits(
+    num_ckpt: int,
+    *,
+    decoder: Any,
+    device: torch.device,
+) -> int:
+    if not torch.distributed.is_initialized():
+        return num_ckpt
+    groups = _collect_mp_sync_groups(decoder)
+    if not groups:
         return num_ckpt
     val = torch.tensor([num_ckpt], dtype=torch.int64, device=device)
-    torch.distributed.all_reduce(val, op=torch.distributed.ReduceOp.MAX)
+    for pg in groups:
+        torch.distributed.all_reduce(val, op=torch.distributed.ReduceOp.MAX, group=pg)
     return int(val.item())
 
 
@@ -189,7 +257,6 @@ def resolve_selective_ac_plan(
     ``num_ckpt_visits .. total_visits - 1`` run uncheckpointed (minimizing peak
     backward recompute HBM because later visits' activations free first).
     """
-    del decoder
     total_visits = int(spec.num_layer_visits)
     if (
         getattr(cfg, "recompute_granularity", None) != "full"
@@ -219,8 +286,8 @@ def resolve_selective_ac_plan(
     sp = bool(getattr(cfg, "sequence_parallel", False))
     local_tokens = int(hidden_states.shape[0]) * int(hidden_states.shape[1])
     cp_tokens = local_tokens * tp_size if sp else local_tokens
-    if cp_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS:
-        # Propose full recompute on tiny shapes but still join the world MAX
+    if cp_tokens < _SELECTIVE_AC_AUTO_MIN_CP_TOKENS:
+        # Propose full recompute on tiny shapes but still join the MP MAX
         # reduction so uneven CP/DP splits never deadlock on collective mismatch.
         local_num_ckpt = total_visits
     else:
@@ -250,22 +317,21 @@ def resolve_selective_ac_plan(
         budget = max(0, avail_bytes - safety_margin - output_reserve - bytes_per_visit)
         keep_by_hbm = int(budget // bytes_per_visit)
 
-        # Cap per-cp-token slope to fit a 65K-packed horizon (16K cp_tokens @ CP4)
+        # Cap per-cp-token slope to fit a 65K global packed horizon at this CP size
         # so TrainerRank's linear memory model never over-predicts OOM at 65K.
         usable_hbm = max(0, avail_bytes - safety_margin)
+        horizon_cp_tokens = max(1, _SELECTIVE_AC_SLOPE_HORIZON_TOKENS // cp_size)
         full_ac_base_per_tok = int(spec.hidden_size) * 512
         lm_head_per_tok = local_vocab * 4
         max_extra_per_tok = max(
             0.0,
-            usable_hbm / _SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS
-            - full_ac_base_per_tok
-            - lm_head_per_tok,
+            usable_hbm / horizon_cp_tokens - full_ac_base_per_tok - lm_head_per_tok,
         )
         keep_by_slope = int(max_extra_per_tok // max(1, bytes_per_visit_per_tok))
         keep_uncheckpointed = min(total_visits, keep_by_hbm, keep_by_slope)
         local_num_ckpt = total_visits - keep_uncheckpointed
 
-    synced_ckpt = _sync_num_ckpt_visits(local_num_ckpt, device=device)
+    synced_ckpt = _sync_num_ckpt_visits(local_num_ckpt, decoder=decoder, device=device)
     return synced_ckpt, (r3_recompute and synced_ckpt < total_visits)
 
 

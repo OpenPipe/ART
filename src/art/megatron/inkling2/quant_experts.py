@@ -27,7 +27,7 @@ from art.megatron.runtime.te_cutlass_grouped_gemm import (
 
 INKLING2_QUANT_DEQUANT_MODE_ENV = "ART_INKLING2_QUANT_DEQUANT_MODE"
 QuantDequantMode = Literal["coalesced", "baseline"]
-_VALID_DEQUANT_MODES = frozenset({"auto", "coalesced", "baseline"})
+_VALID_DEQUANT_MODES = frozenset({"coalesced", "baseline"})
 
 
 def resolve_quant_dequant_mode(raw: str | None = None) -> QuantDequantMode:
@@ -40,10 +40,8 @@ def resolve_quant_dequant_mode(raw: str | None = None) -> QuantDequantMode:
         .strip()
         .lower()
     )
-    if value in ("auto", "coalesced"):
-        return "coalesced"
-    if value == "baseline":
-        return "baseline"
+    if value in _VALID_DEQUANT_MODES:
+        return cast(QuantDequantMode, value)
     raise ValueError(
         f"{INKLING2_QUANT_DEQUANT_MODE_ENV} must be one of "
         f"{sorted(_VALID_DEQUANT_MODES)}, got {value!r}."
