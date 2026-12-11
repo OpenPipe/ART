@@ -46,17 +46,36 @@ from art.megatron.dsv41.engram import (
     Dsv41Engram,
     EngramLayout,
     EngramPrefetchManager,
+    EngramRecomputeCache,
     HostEngramTable,
     NgramHashState,
+    dsv41_async_engram_enabled,
+    get_shared_engram_recompute_cache,
+    set_shared_engram_recompute_cache,
 )
 from art.megatron.dsv41.layer import (
+    Dsv41AcPlan,
     Dsv41HyperConnection,
     Dsv41MhcOffloadController,
     Dsv41RMSNorm,
+    _attach_backward_cache_cleanup,
+    build_dsv41_ac_plan,
+    is_memory_calibration_active,
+    is_r3_full_recompute_required,
+    parse_dsv41_ac_mode,
+    query_live_free_hbm_bytes,
+    resolve_collective_ac_inputs,
+    resolve_in_stage_ac_sync_groups,
 )
 from art.megatron.dsv41.mxfp4_experts import (
     DEFAULT_SWIGLU_LIMIT,
+    Dsv41MoeTailCache,
     apply_swiglu_with_limit,
+    dsv41_moe_tail_cache_enabled,
+    get_active_moe_tail_context,
+    install_hybrid_ep_combine_skip_hook,
+    moe_tail_recompute_skip_scope,
+    replace_forward_value,
 )
 from art.megatron.dsv41.spec import Dsv41Config
 
@@ -570,16 +589,14 @@ def _build_megatron_classes() -> dict[str, type[Any]]:
                 self.mlp, self.dsv41_config.swiglu_limit
             )
 
-        def forward_bsh(
+        def forward_attn_bsh(
             self,
             hidden_states: Tensor,
             pre_mix: Tensor,
             compress_kv: Tensor,
             shared_ctx: Dsv41SharedContext,
-            *,
-            padding_mask: Tensor | None = None,
         ) -> tuple[Tensor, Tensor, Tensor]:
-            """Run one layer on 4-stream `[B, S, hc, D]`; returns `(x, ffn_pre, compress_kv)`."""
+            """Run optional Engram + Single-Pass mHC Attention sublayer on `[B, S, hc, D]`."""
             x = hidden_states
             if self.engram is not None and self.layer_id in shared_ctx.engram_hashes:
                 x = self.engram(
@@ -587,6 +604,7 @@ def _build_megatron_classes() -> dict[str, type[Any]]:
                     shared_ctx.engram_hashes[self.layer_id],
                     token_mask=shared_ctx.engram_mask,
                     prefetch_manager=shared_ctx.prefetch_manager,
+                    recompute_cache=get_shared_engram_recompute_cache(shared_ctx),
                 )
 
             # Attention sublayer (Single-Pass mHC).
@@ -597,16 +615,65 @@ def _build_megatron_classes() -> dict[str, type[Any]]:
                 attn_normed, compress_kv, shared_ctx
             )
             x = Dsv41HyperConnection.hc_post(attn_out, x, attn_post, attn_comb)
+            return x, attn_pre, compress_kv_out
 
+        def forward_ffn_bsh(
+            self,
+            hidden_states: Tensor,
+            attn_pre: Tensor,
+            shared_ctx: Dsv41SharedContext,
+            *,
+            padding_mask: Tensor | None = None,
+        ) -> tuple[Tensor, Tensor]:
+            """Run Single-Pass mHC FFN/MoE sublayer on `[B, S, hc, D]` (supports `moe_tail` cache)."""
+            del shared_ctx
+            x = hidden_states
             # FFN / MoE sublayer (Megatron MoELayer expects `[S, B, D]`).
             ffn_pre, ffn_post, ffn_comb = self.hc_ffn.mixes(x)
             ffn_in = Dsv41HyperConnection.hc_pre(x, attn_pre)
             ffn_normed = _first_tensor(apply_module(self.pre_mlp_layernorm)(ffn_in))
             ffn_sbd = ffn_normed.transpose(0, 1).contiguous()
-            mlp_out_sbd = _first_tensor(self.mlp(ffn_sbd, padding_mask=padding_mask))
+            tail_ctx = get_active_moe_tail_context()
+            if tail_ctx is not None:
+                cache, layer_id = tail_ctx
+                if torch.is_grad_enabled() and cache.has(layer_id):
+                    cached = cache.pop(layer_id)
+                    assert cached is not None
+                    with moe_tail_recompute_skip_scope():
+                        recomp_sbd = _first_tensor(
+                            self.mlp(ffn_sbd, padding_mask=padding_mask)
+                        )
+                    mlp_out_sbd = replace_forward_value(recomp_sbd, cached)
+                else:
+                    mlp_out_sbd = _first_tensor(
+                        self.mlp(ffn_sbd, padding_mask=padding_mask)
+                    )
+                    cache.store(layer_id, mlp_out_sbd)
+            else:
+                mlp_out_sbd = _first_tensor(
+                    self.mlp(ffn_sbd, padding_mask=padding_mask)
+                )
             _release_transient_moe_dispatcher_state(self.mlp)
             ffn_out = mlp_out_sbd.transpose(0, 1)
             x = Dsv41HyperConnection.hc_post(ffn_out, x, ffn_post, ffn_comb)
+            return x, ffn_pre
+
+        def forward_bsh(
+            self,
+            hidden_states: Tensor,
+            pre_mix: Tensor,
+            compress_kv: Tensor,
+            shared_ctx: Dsv41SharedContext,
+            *,
+            padding_mask: Tensor | None = None,
+        ) -> tuple[Tensor, Tensor, Tensor]:
+            """Run one layer on 4-stream `[B, S, hc, D]`; returns `(x, ffn_pre, compress_kv)`."""
+            x, attn_pre, compress_kv_out = self.forward_attn_bsh(
+                hidden_states, pre_mix, compress_kv, shared_ctx
+            )
+            x, ffn_pre = self.forward_ffn_bsh(
+                x, attn_pre, shared_ctx, padding_mask=padding_mask
+            )
             return x, ffn_pre, compress_kv_out
 
         def forward(
@@ -752,6 +819,8 @@ def dsv41_megatron_decoder_forward(
     recompute: bool = False,
     offload_controller: Dsv41MhcOffloadController | None = None,
     padding_mask: Tensor | None = None,
+    moe_tail_cache: Dsv41MoeTailCache | None = None,
+    free_bytes_override: int | None = None,
 ) -> Tensor:
     """Run all `Dsv41MegatronTransformerLayer`s with explicit `(x, pre_mix, compress_kv)` carrier.
 
@@ -776,76 +845,260 @@ def dsv41_megatron_decoder_forward(
         if getattr(layer, "engram", None) is not None
         and getattr(layer.engram, "host_table", None) is not None
     }
+    prefetched_layers: set[int] = set()
 
-    def _maybe_prefetch_next_engram(cur_layer_id: int) -> None:
+    engram_recompute_cache: EngramRecomputeCache | None = None
+    active_tail_cache: Dsv41MoeTailCache | None = None
+
+    def _prefetch_engram_layer(target_id: int) -> None:
         pm = shared_ctx.prefetch_manager
-        if pm is None:
+        if pm is None or target_id in prefetched_layers:
             return
-        nxt = cur_layer_id + 1
-        eng = engram_by_layer.get(nxt)
+        eng = engram_by_layer.get(target_id)
         if (
             eng is not None
             and eng.host_table is not None
-            and nxt in shared_ctx.engram_hashes
+            and target_id in shared_ctx.engram_hashes
         ):
-            pm.prefetch(nxt, eng.host_table, shared_ctx.engram_hashes[nxt], x.device)
+            pm.prefetch(
+                target_id,
+                eng.host_table,
+                shared_ctx.engram_hashes[target_id],
+                x.device,
+                recompute_cache=engram_recompute_cache,
+            )
+            prefetched_layers.add(target_id)
+
+    def _maybe_prefetch_ahead(cur_layer_id: int) -> None:
+        if dsv41_async_engram_enabled():
+            _prefetch_engram_layer(cur_layer_id + 2)
+        _prefetch_engram_layer(cur_layer_id + 1)
 
     if not recompute or not torch.is_grad_enabled():
-        for layer in layers:
-            _maybe_prefetch_next_engram(layer.layer_id)
-            x, pre_mix, compress_kv = layer.forward_bsh(
-                x, pre_mix, compress_kv, shared_ctx, padding_mask=padding_mask
-            )
+        set_shared_engram_recompute_cache(shared_ctx, None)
+        pm = shared_ctx.prefetch_manager
+        if pm is not None:
+            pm.begin_step(cache_recompute_layers=None)
+            if dsv41_async_engram_enabled():
+                for lid in sorted(engram_by_layer):
+                    if lid <= 2:
+                        _prefetch_engram_layer(lid)
+        try:
+            for layer in layers:
+                _maybe_prefetch_ahead(layer.layer_id)
+                x, pre_mix, compress_kv = layer.forward_bsh(
+                    x, pre_mix, compress_kv, shared_ctx, padding_mask=padding_mask
+                )
+        except BaseException:
+            if pm is not None:
+                pm.clear()
+            raise
     else:
+        cp_size = (
+            int(shared_ctx.cp_info.cp_size) if shared_ctx.cp_info is not None else 1
+        )
+        s_global = (
+            int(shared_ctx.cp_info.global_seq_len)
+            if shared_ctx.cp_info is not None
+            else int(S) * cp_size
+        )
+        req_mode = parse_dsv41_ac_mode()
+        want_tail = dsv41_moe_tail_cache_enabled()
+        r3_req = is_r3_full_recompute_required()
+        cal_active = is_memory_calibration_active()
+        needs_collective_ac = (
+            req_mode != "full" and not r3_req and not cal_active
+        ) or (want_tail and not cal_active)
+        if needs_collective_ac:
+            raw_free = (
+                free_bytes_override
+                if free_bytes_override is not None
+                else query_live_free_hbm_bytes(x.device)
+            )
+            sync_groups = resolve_in_stage_ac_sync_groups(layers, shared_ctx)
+            free_bytes, s_local_sync = resolve_collective_ac_inputs(
+                device=x.device,
+                s_local=int(S),
+                free_bytes=raw_free,
+                sync_group=sync_groups,
+            )
+        else:
+            free_bytes = free_bytes_override
+            s_local_sync = int(S)
+        s_global_sync = max(s_global, s_local_sync * cp_size)
+        plan: Dsv41AcPlan = build_dsv41_ac_plan(
+            num_layers=len(layers),
+            s_local=s_local_sync,
+            s_global=s_global_sync,
+            batch_size=int(B),
+            hidden_size=cfg.hidden_size,
+            moe_intermediate_size=cfg.moe_intermediate_size,
+            topk=cfg.num_experts_per_tok,
+            num_heads=cfg.num_attention_heads,
+            head_dim=cfg.head_dim,
+            qk_rope_head_dim=cfg.qk_rope_head_dim,
+            q_lora_rank=cfg.q_lora_rank,
+            o_lora_rank=cfg.o_lora_rank,
+            hc_mult=cfg.hc_mult,
+            engram_layer_ids=cfg.engram_layer_ids,
+            engram_hash_cols=max(1, cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads,
+            engram_head_dim=cfg.engram_head_dim,
+            free_bytes=free_bytes,
+            mode=req_mode,
+            moe_tail_cache_requested=want_tail,
+            r3_full_recompute_required=r3_req,
+            calibration_active=cal_active,
+        )
+        setattr(decoder, "_art_dsv41_last_ac_plan", plan)
+
+        if plan.use_moe_tail_cache:
+            install_hybrid_ep_combine_skip_hook()
+            active_tail_cache = (
+                moe_tail_cache if moe_tail_cache is not None else Dsv41MoeTailCache()
+            )
+            active_tail_cache.clear()
+        setattr(
+            decoder,
+            "_art_dsv41_last_moe_tail_cache_stats",
+            active_tail_cache.stats if active_tail_cache is not None else None,
+        )
+
+        engram_cache_layers: set[int] = set()
+        if plan.use_engram_recompute_cache:
+            for idx, layer in enumerate(layers):
+                if (
+                    layer.layer_id in engram_by_layer
+                    and plan.layer_modes[idx] != "none"
+                ):
+                    engram_cache_layers.add(layer.layer_id)
+        if engram_cache_layers:
+            engram_recompute_cache = EngramRecomputeCache(engram_cache_layers)
+        set_shared_engram_recompute_cache(shared_ctx, engram_recompute_cache)
+        setattr(
+            decoder,
+            "_art_dsv41_last_engram_recompute_cache_stats",
+            engram_recompute_cache.stats
+            if engram_recompute_cache is not None
+            else None,
+        )
+
+        pm = shared_ctx.prefetch_manager
+        if pm is not None:
+            pm.begin_step(cache_recompute_layers=None)
+            if dsv41_async_engram_enabled():
+                for lid in sorted(engram_by_layer):
+                    if lid <= 2:
+                        _prefetch_engram_layer(lid)
+
         hidden_bytes = x.numel() * x.element_size()
         scope_cm: Any = (
             offload_controller.checkpointed_forward_scope(
                 is_cuda=x.is_cuda, hidden_bytes=hidden_bytes
             )
-            if offload_controller is not None
+            if (offload_controller is not None and plan.allow_mhc_offload)
             else nullcontext(None)
         )
-        with scope_cm as session:
-            for idx, layer in enumerate(layers):
-                _maybe_prefetch_next_engram(layer.layer_id)
-                if session is not None:
-                    session.register_boundary(idx, x)
-
-                def _make_step(_layer: Any) -> Any:
-                    def _step(
-                        _x: Tensor, _pre: Tensor, _ckv: Tensor
-                    ) -> tuple[Tensor, Tensor, Tensor]:
-                        return _layer.forward_bsh(
-                            _x,
-                            _pre,
-                            _ckv,
-                            shared_ctx,
-                            padding_mask=padding_mask,
-                        )
-
-                    return _step
-
-                try:
-                    x, pre_mix, compress_kv = cast(
-                        tuple[Tensor, Tensor, Tensor],
-                        torch_checkpoint(
-                            _make_step(layer),
+        try:
+            with scope_cm as session:
+                for idx, layer in enumerate(layers):
+                    _maybe_prefetch_ahead(layer.layer_id)
+                    lmode = plan.layer_modes[idx]
+                    if lmode == "none":
+                        x, pre_mix, compress_kv = layer.forward_bsh(
                             x,
                             pre_mix,
                             compress_kv,
-                            use_reentrant=False,
-                        ),
-                    )
-                finally:
+                            shared_ctx,
+                            padding_mask=padding_mask,
+                        )
+                        continue
+
+                    if lmode == "attn_only" and hasattr(layer, "forward_attn_bsh"):
+
+                        def _make_attn_step(_layer: Any) -> Any:
+                            def _step(
+                                _x: Tensor, _pre: Tensor, _ckv: Tensor
+                            ) -> tuple[Tensor, Tensor, Tensor]:
+                                return _layer.forward_attn_bsh(
+                                    _x, _pre, _ckv, shared_ctx
+                                )
+
+                            return _step
+
+                        x, attn_pre, compress_kv = cast(
+                            tuple[Tensor, Tensor, Tensor],
+                            torch_checkpoint(
+                                _make_attn_step(layer),
+                                x,
+                                pre_mix,
+                                compress_kv,
+                                use_reentrant=False,
+                            ),
+                        )
+                        x, pre_mix = layer.forward_ffn_bsh(
+                            x, attn_pre, shared_ctx, padding_mask=padding_mask
+                        )
+                        continue
+
                     if session is not None:
-                        session.clear_boundary()
+                        session.register_boundary(idx, x)
+
+                    def _make_step(
+                        _layer: Any, _cache: Dsv41MoeTailCache | None
+                    ) -> Any:
+                        def _step(
+                            _x: Tensor, _pre: Tensor, _ckv: Tensor
+                        ) -> tuple[Tensor, Tensor, Tensor]:
+                            if _cache is not None:
+                                with _cache.layer_scope(_layer.layer_id):
+                                    return _layer.forward_bsh(
+                                        _x,
+                                        _pre,
+                                        _ckv,
+                                        shared_ctx,
+                                        padding_mask=padding_mask,
+                                    )
+                            return _layer.forward_bsh(
+                                _x,
+                                _pre,
+                                _ckv,
+                                shared_ctx,
+                                padding_mask=padding_mask,
+                            )
+
+                        return _step
+
+                    try:
+                        x, pre_mix, compress_kv = cast(
+                            tuple[Tensor, Tensor, Tensor],
+                            torch_checkpoint(
+                                _make_step(layer, active_tail_cache),
+                                x,
+                                pre_mix,
+                                compress_kv,
+                                use_reentrant=False,
+                            ),
+                        )
+                    finally:
+                        if session is not None:
+                            session.clear_boundary()
+        except BaseException:
+            if engram_recompute_cache is not None:
+                engram_recompute_cache.clear()
+            if active_tail_cache is not None:
+                active_tail_cache.clear()
+            if pm is not None:
+                pm.clear()
+            raise
 
     final_norm = getattr(decoder, "final_layernorm", None)
     if final_norm is not None:
         collapsed_bsd = final_norm(x, pre_mix=pre_mix)
     else:
         collapsed_bsd = Dsv41HyperConnection.hc_pre(x, pre_mix)
-    return collapsed_bsd.transpose(0, 1).contiguous()
+    out_sbd = collapsed_bsd.transpose(0, 1).contiguous()
+    _attach_backward_cache_cleanup(out_sbd, engram_recompute_cache, active_tail_cache)
+    return out_sbd
 
 
 def _resolve_cp_info(
@@ -924,6 +1177,8 @@ def install_dsv41_decoder_runtime(
          `dsv41_megatron_decoder_forward` with full CED checkpointing & pinned-host mHC
          offload (`decoder._art_dsv41_mhc_offload_controller`).
     """
+    if dsv41_moe_tail_cache_enabled():
+        install_hybrid_ep_combine_skip_hook()
     controllers: list[Dsv41MhcOffloadController] = []
     for chunk in model_chunks:
         root = chunk
@@ -1094,7 +1349,10 @@ def install_dsv41_decoder_runtime(
                     prefetch_manager=pm,
                 )
                 cfg_obj = getattr(_decoder, "config", None)
-                recompute = getattr(cfg_obj, "recompute_granularity", None) == "full"
+                recompute = getattr(cfg_obj, "recompute_granularity", None) in {
+                    "full",
+                    "selective",
+                }
                 return dsv41_megatron_decoder_forward(
                     _decoder,
                     hidden_states,
