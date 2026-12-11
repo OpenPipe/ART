@@ -52,6 +52,7 @@ class _BlockMaskEntry(NamedTuple):
     mask: Any
     q_depths: Tensor
     kv_depths: Tensor
+    is_ancestor_i32: Tensor
 
 
 def inkling2_flex_dynamic_enabled(raw: str | None = None) -> bool:
@@ -116,9 +117,9 @@ def _flex_attention_full(*args: Any, **kwargs: Any) -> Any:
     return flex_attention(*args, **kwargs)
 
 
-def _get_compiled_flex_attention(*, has_window: bool = False) -> Any:
+def _get_compiled_flex_attention(*, has_window: bool) -> Any:
     dynamic = inkling2_flex_dynamic_enabled()
-    key = (dynamic, bool(has_window))
+    key = (dynamic, has_window)
     compiled = _COMPILED_FLEX_CACHE.get(key)
     if compiled is None:
         raise_recompile_limits()
@@ -129,7 +130,7 @@ def _get_compiled_flex_attention(*, has_window: bool = False) -> Any:
 
 
 def _flex_kernel_options(
-    device: torch.device, head_dim: int, dtype: torch.dtype | None = None
+    device: torch.device, head_dim: int, dtype: torch.dtype
 ) -> dict[str, Any] | None:
     if device.type != "cuda":
         return None
@@ -176,8 +177,8 @@ def _get_or_create_block_mask_entry(
     cache_key: tuple[Any, ...],
 ) -> _BlockMaskEntry:
     cached = cache.get(cache_key)
-    if isinstance(cached, _BlockMaskEntry):
-        return cached
+    if cached is not None:
+        return cast(_BlockMaskEntry, cached)
     global_cached = _BLOCK_MASK_CACHE.get(cache_key)
     if global_cached is not None:
         _BLOCK_MASK_CACHE.move_to_end(cache_key)
@@ -309,7 +310,12 @@ def _get_or_create_block_mask_entry(
         mask_mod=mask_mod,
         seq_lengths=(q_len, kv_len),
     )
-    entry = _BlockMaskEntry(mask=mask, q_depths=q_depths_i32, kv_depths=kv_depths_i32)
+    entry = _BlockMaskEntry(
+        mask=mask,
+        q_depths=q_depths_i32,
+        kv_depths=kv_depths_i32,
+        is_ancestor_i32=is_ancestor_i32,
+    )
     cache[cache_key] = entry
     _BLOCK_MASK_CACHE[cache_key] = entry
     while len(_BLOCK_MASK_CACHE) > 16:
@@ -474,6 +480,7 @@ def _run_flex_head_chunk(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
+    is_ancestor_i32: Tensor,
     extent: int,
     batch: int,
     head_dim: int,
@@ -482,6 +489,12 @@ def _run_flex_head_chunk(
     flex_fn: Any,
 ) -> Tensor:
     from torch.nn.attention.flex_attention import AuxRequest
+
+    if inkling2_flex_dynamic_enabled():
+        # Prevent duck-sizing from unifying is_ancestor_i32's group count with
+        # kv_blocks (e.g. warmup steps where num_groups == kv_len // 128).
+        torch._dynamo.mark_dynamic(is_ancestor_i32, 1)
+        torch._dynamo.mark_dynamic(is_ancestor_i32, 2)
 
     score_mod = _make_relative_score_mod(q_depths, kv_depths, rl_c, extent, batch=batch)
     out_c, aux_c = flex_fn(
@@ -509,6 +522,7 @@ def _run_flex_head_chunk_from_rel(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
+    is_ancestor_i32: Tensor,
     extent: int,
     batch: int,
     head_dim: int,
@@ -524,6 +538,7 @@ def _run_flex_head_chunk_from_rel(
         sink_c,
         q_depths=q_depths,
         kv_depths=kv_depths,
+        is_ancestor_i32=is_ancestor_i32,
         extent=extent,
         batch=batch,
         head_dim=head_dim,
@@ -691,6 +706,7 @@ def relative_sink_flex_attention(
     chunk_kwargs = {
         "q_depths": bm_entry.q_depths,
         "kv_depths": bm_entry.kv_depths,
+        "is_ancestor_i32": bm_entry.is_ancestor_i32,
         "extent": extent,
         "batch": batch,
         "head_dim": head_dim,

@@ -235,7 +235,6 @@ class _RankOwnership:
 @dataclass(frozen=True)
 class _LinearRuns:
     starts: np.ndarray
-    ends: np.ndarray
     ranks: np.ndarray
     segs: np.ndarray
     in_local: np.ndarray
@@ -303,7 +302,6 @@ def _build_linear_runs(
         empty = np.empty(0, dtype=np.int64)
         return _LinearRuns(
             starts=empty,
-            ends=empty,
             ranks=empty,
             segs=empty,
             in_local=np.empty(0, dtype=np.bool_),
@@ -324,14 +322,8 @@ def _build_linear_runs(
         starts[0] = 0
         starts[1:] = break_idx
 
-    ends = np.empty_like(starts)
-    if starts.shape[0] > 1:
-        ends[:-1] = starts[1:]
-    ends[-1] = s_global
-
     return _LinearRuns(
         starts=starts,
-        ends=ends,
         ranks=ownership.owner_rank[starts],
         segs=global_seg_ids[starts],
         in_local=ownership.in_rank_local[starts],

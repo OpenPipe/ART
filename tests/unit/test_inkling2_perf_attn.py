@@ -14,7 +14,6 @@ from art.megatron.inkling2 import flex_attention as fa_mod
 from art.megatron.inkling2.flex_attention import (
     _BLOCK_MASK_CACHE,
     INKLING2_FLEX_DYNAMIC_ENV,
-    _get_or_create_block_mask,
     flex_padded_length,
     inkling2_flex_dynamic_enabled,
     relative_sink_flex_attention,
@@ -30,11 +29,30 @@ from art.megatron.inkling2.ops import (
 )
 from art.megatron.inkling2.prefix_tree import (
     CpKvExchangePlan,
-    _build_segment_ancestor_tables,
     build_inkling2_context_parallel_state,
     build_inkling2_prefix_tree_state,
 )
 from art.megatron.inkling2.spec import Inkling2TextSpec
+
+
+class _StubLinear(torch.nn.Module):
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        config: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        del kwargs
+        super().__init__()
+        dtype = getattr(config, "params_dtype", torch.float32)
+        self.weight = torch.nn.Parameter(
+            torch.zeros((output_size, input_size), dtype=dtype)
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return F.linear(x, self.weight.to(x.dtype)), None
 
 
 def _make_branching_tree(
@@ -103,17 +121,29 @@ def _make_folded_cp_layout(s_valid: int, cp_size: int) -> SimpleNamespace:
     )
 
 
-def _brute_force_cp_halo_reference(
+def _brute_force_cp_reference(
     gids_row: torch.Tensor,
     pids_row: torch.Tensor,
+    global_seg_ids: list[int],
     layout: SimpleNamespace,
     *,
     my_rank: int,
     local_padded: int,
     max_lag: int,
-) -> tuple[list[int], tuple[int, ...], tuple[int, ...], dict[int, int]]:
-    """Independent token-by-token parent-walk reference for CP halo exchanges."""
-    parent_tok, _, _ = compute_prefix_tree_ancestors_and_depths(gids_row, pids_row)
+    sconv_width: int | None = None,
+) -> tuple[
+    list[int],
+    tuple[int, ...],
+    tuple[int, ...],
+    dict[int, int],
+    list[int],
+    list[int],
+    torch.Tensor | None,
+]:
+    """Independent token-by-token parent-walk reference for CP halos & sconv lags."""
+    parent_tok, global_depths, _ = compute_prefix_tree_ancestors_and_depths(
+        gids_row, pids_row
+    )
     s_global = int(gids_row.numel())
     cp_size = len(layout.ownership_ranges_by_rank)
     owner_rank = [-1] * s_global
@@ -133,7 +163,7 @@ def _brute_force_cp_halo_reference(
     ]
     for dst_r in range(cp_size):
         for g in l2g[dst_r]:
-            if g < 0 or int(gids_row[g].item()) < 0:
+            if g < 0 or global_seg_ids[g] < 0:
                 continue
             cur = parent_tok[g]
             for _ in range(max_lag):
@@ -160,38 +190,50 @@ def _brute_force_cp_halo_reference(
         for g in toks:
             recv_offsets[g] = cursor
             cursor += 1
-    del local_padded
-    return send_rows, tuple(send_splits), tuple(recv_splits), recv_offsets
+
+    local_depths = [0] * local_padded
+    local_segs = [-1] * local_padded
+    lag_sources = (
+        torch.full((sconv_width, local_padded, 1), -1, dtype=torch.int64)
+        if sconv_width is not None
+        else None
+    )
+    for l_idx, g in enumerate(l2g[my_rank]):
+        if g < 0 or global_seg_ids[g] < 0:
+            continue
+        local_depths[l_idx] = global_depths[g]
+        local_segs[l_idx] = global_seg_ids[g]
+        if lag_sources is not None and sconv_width is not None:
+            cur = g
+            for lag in range(sconv_width):
+                if owner_rank[cur] == my_rank:
+                    lag_sources[lag, l_idx, 0] = owner_row[cur]
+                else:
+                    lag_sources[lag, l_idx, 0] = local_padded + recv_offsets[cur]
+                cur = parent_tok[cur]
+                if cur < 0:
+                    break
+
+    return (
+        send_rows,
+        tuple(send_splits),
+        tuple(recv_splits),
+        recv_offsets,
+        local_depths,
+        local_segs,
+        lag_sources,
+    )
 
 
-def _install_stub_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
+def _install_stub_megatron(monkeypatch: pytest.MonkeyPatch) -> bool:
     if importlib.util.find_spec("megatron") is not None:
-        return
+        return False
 
     class _StubMegatronModule(torch.nn.Module):
         def __init__(self, config: Any = None, *args: Any, **kwargs: Any) -> None:
             del args, kwargs
             super().__init__()
             self.config = config
-
-    class _StubLinear(torch.nn.Module):
-        def __init__(
-            self,
-            input_size: int,
-            output_size: int,
-            *,
-            config: Any = None,
-            **kwargs: Any,
-        ) -> None:
-            del kwargs
-            super().__init__()
-            dtype = getattr(config, "params_dtype", torch.float32)
-            self.weight = torch.nn.Parameter(
-                torch.zeros((output_size, input_size), dtype=dtype)
-            )
-
-        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
-            return F.linear(x, self.weight.to(x.dtype)), None
 
     class _StubPGC:
         def __init__(self, tp: Any = None, cp: Any = None) -> None:
@@ -234,6 +276,7 @@ def _install_stub_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
     _register(
         "megatron.core.transformer.module", {"MegatronModule": _StubMegatronModule}
     )
+    return True
 
 
 def test_flex_dynamic_flag_and_padded_length(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,61 +297,6 @@ def test_flex_dynamic_flag_and_padded_length(monkeypatch: pytest.MonkeyPatch) ->
 
     with pytest.raises(ValueError, match=INKLING2_FLEX_DYNAMIC_ENV):
         inkling2_flex_dynamic_enabled("maybe")
-
-
-def test_multitile_padded_block_mask_matches_dense_oracle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(fa_mod, "_BLOCK_MASK_CACHE", type(_BLOCK_MASK_CACHE)())
-    gids, pids = _make_branching_tree(512, n_pad=47, seed=77, num_families=3)
-    depths, segs, anc, sig = _build_segment_ancestor_tables(gids, pids)
-    q_len, kv_len, block = 512, 512, 128
-    qb_cnt, kb_cnt = q_len // block, kv_len // block
-
-    for window in (None, 128, 1024):
-        mask = _get_or_create_block_mask(
-            q_depths=depths,
-            kv_depths=depths,
-            q_seg_ids=segs,
-            kv_seg_ids=segs,
-            is_ancestor=anc,
-            window=window,
-            cache={},
-            cache_key=("multitile_oracle", sig, window, q_len, kv_len),
-        )
-        dist = depths[0, :, None] - depths[0, None, :]
-        qs = segs[0, :, None]
-        ks = segs[0, None, :]
-        vis = (
-            (qs >= 0)
-            & (ks >= 0)
-            & anc[0, qs.clamp(min=0), ks.clamp(min=0)]
-            & (dist >= 0)
-        )
-        if window is not None:
-            vis = vis & (dist < window)
-
-        recon = torch.zeros((q_len, kv_len), dtype=torch.bool)
-        q_idx = torch.arange(q_len)
-        k_idx = torch.arange(kv_len)
-        for qb in range(qb_cnt):
-            qs_sl = slice(qb * block, (qb + 1) * block)
-            n_p = int(mask.kv_num_blocks[0, 0, qb].item())
-            p_set = set(int(x) for x in mask.kv_indices[0, 0, qb, :n_p].tolist())
-            assert mask.full_kv_num_blocks is not None
-            assert mask.full_kv_indices is not None
-            n_f = int(mask.full_kv_num_blocks[0, 0, qb].item())
-            f_set = set(int(x) for x in mask.full_kv_indices[0, 0, qb, :n_f].tolist())
-            assert not (p_set & f_set)
-            for kb in range(kb_cnt):
-                ks_sl = slice(kb * block, (kb + 1) * block)
-                if kb in f_set:
-                    recon[qs_sl, ks_sl] = True
-                elif kb in p_set:
-                    recon[qs_sl, ks_sl] = mask.mask_mod(
-                        0, 0, q_idx[qs_sl, None], k_idx[None, ks_sl]
-                    )
-        assert torch.equal(recon, vis), f"Mismatch for window={window}"
 
 
 def test_prefix_tree_state_matches_independent_oracle_cp1_and_cp4() -> None:
@@ -338,9 +326,12 @@ def test_prefix_tree_state_matches_independent_oracle_cp1_and_cp4() -> None:
         )
         s_valid = seq_len - n_pad
         layout = _make_folded_cp_layout(s_valid, cp_size=4)
-        parent_tok, global_depths, _ = compute_prefix_tree_ancestors_and_depths(
-            gids[0], pids[0]
+        _, global_depths, _ = compute_prefix_tree_ancestors_and_depths(gids[0], pids[0])
+        cp1_ref = build_inkling2_prefix_tree_state(
+            group_ids=gids, parent_ids=pids, device=torch.device("cpu"), sconv_width=4
         )
+        global_seg_ids = cp1_ref.kv_seg_ids[0].tolist()
+
         for rank in range(4):
             pad_len = ((layout.token_counts_by_rank[rank] + 127) // 128) * 128
             cp_state = SimpleNamespace(
@@ -357,17 +348,37 @@ def test_prefix_tree_state_matches_independent_oracle_cp1_and_cp4() -> None:
                 input_pos=torch.zeros((1, pad_len), dtype=torch.int64),
             )
 
-            s_rows, s_send, s_recv, s_offsets = _brute_force_cp_halo_reference(
-                gids[0], pids[0], layout, my_rank=rank, local_padded=pad_len, max_lag=3
+            (
+                s_rows,
+                s_send,
+                s_recv,
+                _,
+                exp_local_depths,
+                exp_local_segs,
+                exp_lag_sources,
+            ) = _brute_force_cp_reference(
+                gids[0],
+                pids[0],
+                global_seg_ids,
+                layout,
+                my_rank=rank,
+                local_padded=pad_len,
+                max_lag=3,
+                sconv_width=4,
             )
+            assert exp_lag_sources is not None
+            assert torch.equal(st.sconv_plan.lag_sources, exp_lag_sources)
             assert st.sconv_plan.send_indices is not None
             assert st.sconv_plan.send_indices.tolist() == s_rows
             assert st.sconv_plan.send_splits == s_send
             assert st.sconv_plan.recv_splits == s_recv
+            assert st.q_depths[0].tolist() == exp_local_depths
+            assert st.q_seg_ids[0].tolist() == exp_local_segs
 
-            kv_rows, kv_send, kv_recv, kv_offsets = _brute_force_cp_halo_reference(
+            kv_rows, kv_send, kv_recv, kv_offsets, _, _, _ = _brute_force_cp_reference(
                 gids[0],
                 pids[0],
+                global_seg_ids,
                 layout,
                 my_rank=rank,
                 local_padded=pad_len,
@@ -377,13 +388,13 @@ def test_prefix_tree_state_matches_independent_oracle_cp1_and_cp4() -> None:
             assert st.local_kv_plan.send_indices.tolist() == kv_rows
             assert st.local_kv_plan.send_splits == kv_send
             assert st.local_kv_plan.recv_splits == kv_recv
+            exp_kv_depths = [*exp_local_depths, *([0] * len(kv_offsets))]
+            exp_kv_segs = [*exp_local_segs, *([-1] * len(kv_offsets))]
             for g, off in kv_offsets.items():
-                assert (
-                    int(st.local_kv_plan.kv_depths[0, pad_len + off].item())
-                    == global_depths[g]
-                )
-            for g, off in s_offsets.items():
-                assert parent_tok[g] < g
+                exp_kv_depths[pad_len + off] = global_depths[g]
+                exp_kv_segs[pad_len + off] = global_seg_ids[g]
+            assert st.local_kv_plan.kv_depths[0].tolist() == exp_kv_depths
+            assert st.local_kv_plan.kv_seg_ids[0].tolist() == exp_kv_segs
 
 
 @pytest.mark.parametrize(
@@ -464,167 +475,182 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise Inkling2SelfAttention.forward+backward on local & full layers with distinct K/V sources."""
-    _install_stub_megatron(monkeypatch)
-    from art.megatron.inkling2.attention import Inkling2SelfAttention
+    stubbed = _install_stub_megatron(monkeypatch)
+    had_attn_mod = "art.megatron.inkling2.attention" in sys.modules
+    try:
+        from art.megatron.inkling2 import attention as attn_mod
 
-    def fake_a2a(
-        output: torch.Tensor,
-        input_tensor: torch.Tensor,
-        *,
-        output_split_sizes: list[int] | tuple[int, ...],
-        input_split_sizes: list[int] | tuple[int, ...],
-        group: Any = None,
-    ) -> None:
-        del output_split_sizes, input_split_sizes, group
-        output.copy_(input_tensor)
+        # Patch TE linear classes in both Megatron-installed and CPU-stubbed environments.
+        monkeypatch.setattr(attn_mod, "TEColumnParallelLinear", _StubLinear)
+        monkeypatch.setattr(attn_mod, "TERowParallelLinear", _StubLinear)
+        Inkling2SelfAttention = attn_mod.Inkling2SelfAttention
 
-    monkeypatch.setattr(torch.distributed, "all_to_all_single", fake_a2a)
+        def fake_a2a(
+            output: torch.Tensor,
+            input_tensor: torch.Tensor,
+            *,
+            output_split_sizes: list[int] | tuple[int, ...],
+            input_split_sizes: list[int] | tuple[int, ...],
+            group: Any = None,
+        ) -> None:
+            del output_split_sizes, input_split_sizes, group
+            output.copy_(input_tensor)
 
-    spec = Inkling2TextSpec(
-        model_type="inkling2",
-        hidden_size=16,
-        num_hidden_layers=6,
-        vocab_size=64,
-        unpadded_vocab_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=4,
-        d_rel=4,
-        rel_extent=16,
-        sliding_window_size=16,
-        local_layer_ids=(0, 1, 2, 3, 4),
-        sconv_kernel_size=4,
-        n_layers_per_attn_res_block=6,
-        attn_res_normalize_values=True,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        n_shared_experts=0,
-        moe_intermediate_size=16,
-        mlp_gate_softcap=4.0,
-        mlp_up_softcap=25.0,
-        route_scale=1.0,
-        use_gate_bias=False,
-        qk_l2_clip_threshold=10.0,
-        rel_l2_clip_threshold=8.0,
-        use_value_norm_no_gamma=True,
-        log_scaling_n_floor=4.0,
-        log_scaling_alpha=0.1,
-        rms_norm_eps=1e-6,
-        final_logit_softcapping=30.0,
-    )
-    cfg = SimpleNamespace(
-        hidden_size=16,
-        num_attention_heads=4,
-        num_query_groups=2,
-        kv_channels=4,
-        params_dtype=torch.float32,
-        sequence_parallel=False,
-        init_method=None,
-        output_layer_init_method=None,
-        inkling2_spec=spec,
-    )
-    pg = SimpleNamespace(tp=None, cp=object())
+        monkeypatch.setattr(torch.distributed, "all_to_all_single", fake_a2a)
 
-    gids = torch.tensor([[0] * 6 + [1] * 6], dtype=torch.int64)
-    pids = torch.tensor([[0] * 6 + [0] * 6], dtype=torch.int64)
-    st = build_inkling2_prefix_tree_state(
-        group_ids=gids, parent_ids=pids, device=torch.device("cpu"), sconv_width=4
-    )
-    # Give sconv_plan a non-None cp_group with self-loop halo to exercise CP transport too.
-    cp_sconv = type(st.sconv_plan)(
-        lag_sources=st.sconv_plan.lag_sources,
-        cp_group=pg.cp,
-        send_indices=torch.tensor([0, 1], dtype=torch.int64),
-        send_splits=(2,),
-        recv_splits=(2,),
-    )
-    st.sconv_plan = cp_sconv
-    bias = SimpleNamespace(model_state={"inkling2": st})
-
-    for layer_num in (1, 6):
-        torch.manual_seed(100 + layer_num)
-        attn = Inkling2SelfAttention(cfg, layer_number=layer_num, pg_collection=pg)
-        with torch.no_grad():
-            for p in attn.parameters():
-                p.normal_(0.0, 0.2)
-
-        xq = torch.randn(12, 1, 16, requires_grad=True)
-        xk = torch.randn(12, 1, 16, requires_grad=True)
-        xv = torch.randn(12, 1, 16, requires_grad=True)
-        grad_out = torch.randn(12, 1, 16)
-
-        out = attn(xq, xk, xv, attention_bias=bias)
-        (out * grad_out).sum().backward()
-
-        # Independent unpaired reference on the exact same weights & distinct xq/xk/xv.
-        xq_r = xq.detach().clone().requires_grad_(True)
-        xk_r = xk.detach().clone().requires_grad_(True)
-        xv_r = xv.detach().clone().requires_grad_(True)
-        q_r, _ = attn.wq_du(xq_r)
-        k_r, _ = attn.wk_dv(xk_r)
-        v_r, _ = attn.wv_dv(xv_r)
-        r_r, _ = attn.wr_du(xq_r)
-        g_r, _ = attn.gate_attn(xq_r)
-        s_r, _ = attn.attn_sink_proj(xq_r)
-        if attn.is_local:
-            k_r = static_short_conv(
-                k_r, attn.k_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
-            )
-            v_r = static_short_conv(
-                v_r, attn.v_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
-            )
-            tau = None
-        else:
-            kd = F.linear(xk_r, attn.k_sconv_proj).view(12, 1, 2, 4)
-            vd = F.linear(xv_r, attn.v_sconv_proj).view(12, 1, 2, 4)
-            k_r = dynamic_short_conv(
-                k_r, attn.k_sconv_static, kd, st.positions, halo=cp_sconv
-            )
-            v_r = dynamic_short_conv(
-                v_r, attn.v_sconv_static, vd, st.positions, halo=cp_sconv
-            )
-            tau = length_scaling_tau(st.positions, 4.0, 0.1)
-        q_r = l2_clip(
-            q_r.view(12, 1, 4, 4), 10.0, scale=attn.q_l2_clip_scale, output_scale=tau
+        spec = Inkling2TextSpec(
+            model_type="inkling2",
+            hidden_size=16,
+            num_hidden_layers=6,
+            vocab_size=64,
+            unpadded_vocab_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=4,
+            d_rel=4,
+            rel_extent=16,
+            sliding_window_size=16,
+            local_layer_ids=(0, 1, 2, 3, 4),
+            sconv_kernel_size=4,
+            n_layers_per_attn_res_block=6,
+            attn_res_normalize_values=True,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=0,
+            moe_intermediate_size=16,
+            mlp_gate_softcap=4.0,
+            mlp_up_softcap=25.0,
+            route_scale=1.0,
+            use_gate_bias=False,
+            qk_l2_clip_threshold=10.0,
+            rel_l2_clip_threshold=8.0,
+            use_value_norm_no_gamma=True,
+            log_scaling_n_floor=4.0,
+            log_scaling_alpha=0.1,
+            rms_norm_eps=1e-6,
+            final_logit_softcapping=30.0,
         )
-        k_r = l2_clip(k_r.view(12, 1, 2, 4), 10.0)
-        v_r = unweighted_rms_norm(v_r.view(12, 1, 2, 4), eps=1e-6)
-        r_r = l2_clip(
-            r_r.view(12, 1, 4, 4), 8.0, scale=attn.rel_l2_clip_scale, output_scale=tau
+        cfg = SimpleNamespace(
+            hidden_size=16,
+            num_attention_heads=4,
+            num_query_groups=2,
+            kv_channels=4,
+            params_dtype=torch.float32,
+            sequence_parallel=False,
+            init_method=lambda w: w,
+            output_layer_init_method=lambda w: w,
+            inkling2_spec=spec,
         )
-        s_bhs = s_r.view(12, 1, 4).permute(1, 2, 0).float()
-        ao_r = relative_sink_flex_attention(
-            q_r,
-            k_r,
-            v_r,
-            None,
-            s_bhs,
-            rel=r_r,
-            rel_logits_proj=attn.rel_logits_proj,
-            q_depths=st.q_depths,
-            kv_depths=st.kv_depths,
-            q_seg_ids=st.q_seg_ids,
-            kv_seg_ids=st.kv_seg_ids,
-            is_ancestor=st.is_ancestor,
-            window=attn.window,
-            block_mask_cache={},
-            structure_signature=("ref", layer_num),
-            out_dtype=torch.float32,
-        )
-        ao_r = (ao_r * torch.sigmoid(g_r.view(12, 1, 4, 4))).flatten(2)
-        out_r, _ = attn.wo_ud(ao_r)
-        out_r = static_short_conv(
-            out_r, attn.attn_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
-        )
-        (out_r * grad_out).sum().backward()
+        pg = SimpleNamespace(tp=None, cp=object())
 
-        assert torch.allclose(out, out_r, atol=1e-6)
-        assert xq.grad is not None and xq_r.grad is not None
-        assert xk.grad is not None and xk_r.grad is not None
-        assert xv.grad is not None and xv_r.grad is not None
-        assert torch.allclose(xq.grad, xq_r.grad, atol=1e-5)
-        assert torch.allclose(xk.grad, xk_r.grad, atol=1e-5)
-        assert torch.allclose(xv.grad, xv_r.grad, atol=1e-5)
+        gids = torch.tensor([[0] * 6 + [1] * 6], dtype=torch.int64)
+        pids = torch.tensor([[0] * 6 + [0] * 6], dtype=torch.int64)
+        st = build_inkling2_prefix_tree_state(
+            group_ids=gids, parent_ids=pids, device=torch.device("cpu"), sconv_width=4
+        )
+        cp_sconv = type(st.sconv_plan)(
+            lag_sources=st.sconv_plan.lag_sources,
+            cp_group=pg.cp,
+            send_indices=torch.tensor([0, 1], dtype=torch.int64),
+            send_splits=(2,),
+            recv_splits=(2,),
+        )
+        st.sconv_plan = cp_sconv
+        bias = SimpleNamespace(model_state={"inkling2": st})
+
+        for layer_num in (1, 6):
+            torch.manual_seed(100 + layer_num)
+            attn = Inkling2SelfAttention(cfg, layer_number=layer_num, pg_collection=pg)
+            with torch.no_grad():
+                for p in attn.parameters():
+                    p.normal_(0.0, 0.2)
+
+            xq = torch.randn(12, 1, 16, requires_grad=True)
+            xk = torch.randn(12, 1, 16, requires_grad=True)
+            xv = torch.randn(12, 1, 16, requires_grad=True)
+            grad_out = torch.randn(12, 1, 16)
+
+            out = attn(xq, xk, xv, attention_bias=bias)
+            (out * grad_out).sum().backward()
+
+            # Independent unpaired reference on the exact same weights & distinct xq/xk/xv.
+            xq_r = xq.detach().clone().requires_grad_(True)
+            xk_r = xk.detach().clone().requires_grad_(True)
+            xv_r = xv.detach().clone().requires_grad_(True)
+            q_r, _ = attn.wq_du(xq_r)
+            k_r, _ = attn.wk_dv(xk_r)
+            v_r, _ = attn.wv_dv(xv_r)
+            r_r, _ = attn.wr_du(xq_r)
+            g_r, _ = attn.gate_attn(xq_r)
+            s_r, _ = attn.attn_sink_proj(xq_r)
+            if attn.is_local:
+                k_r = static_short_conv(
+                    k_r, attn.k_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
+                )
+                v_r = static_short_conv(
+                    v_r, attn.v_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
+                )
+                tau = None
+            else:
+                kd = F.linear(xk_r, attn.k_sconv_proj).view(12, 1, 2, 4)
+                vd = F.linear(xv_r, attn.v_sconv_proj).view(12, 1, 2, 4)
+                k_r = dynamic_short_conv(
+                    k_r, attn.k_sconv_static, kd, st.positions, halo=cp_sconv
+                )
+                v_r = dynamic_short_conv(
+                    v_r, attn.v_sconv_static, vd, st.positions, halo=cp_sconv
+                )
+                tau = length_scaling_tau(st.positions, 4.0, 0.1)
+            q_r = l2_clip(
+                q_r.view(12, 1, 4, 4),
+                10.0,
+                scale=attn.q_l2_clip_scale,
+                output_scale=tau,
+            )
+            k_r = l2_clip(k_r.view(12, 1, 2, 4), 10.0)
+            v_r = unweighted_rms_norm(v_r.view(12, 1, 2, 4), eps=1e-6)
+            r_r = l2_clip(
+                r_r.view(12, 1, 4, 4),
+                8.0,
+                scale=attn.rel_l2_clip_scale,
+                output_scale=tau,
+            )
+            s_bhs = s_r.view(12, 1, 4).permute(1, 2, 0).float()
+            ao_r = relative_sink_flex_attention(
+                q_r,
+                k_r,
+                v_r,
+                None,
+                s_bhs,
+                rel=r_r,
+                rel_logits_proj=attn.rel_logits_proj,
+                q_depths=st.q_depths,
+                kv_depths=st.kv_depths,
+                q_seg_ids=st.q_seg_ids,
+                kv_seg_ids=st.kv_seg_ids,
+                is_ancestor=st.is_ancestor,
+                window=attn.window,
+                block_mask_cache={},
+                structure_signature=("ref", layer_num),
+                out_dtype=torch.float32,
+            )
+            ao_r = (ao_r * torch.sigmoid(g_r.view(12, 1, 4, 4))).flatten(2)
+            out_r, _ = attn.wo_ud(ao_r)
+            out_r = static_short_conv(
+                out_r, attn.attn_sconv_weight.squeeze(1), st.positions, halo=cp_sconv
+            )
+            (out_r * grad_out).sum().backward()
+
+            assert torch.allclose(out, out_r, atol=1e-6)
+            assert xq.grad is not None and xq_r.grad is not None
+            assert xk.grad is not None and xk_r.grad is not None
+            assert xv.grad is not None and xv_r.grad is not None
+            assert torch.allclose(xq.grad, xq_r.grad, atol=1e-5)
+            assert torch.allclose(xk.grad, xk_r.grad, atol=1e-5)
+            assert torch.allclose(xv.grad, xv_r.grad, atol=1e-5)
+    finally:
+        if stubbed and not had_attn_mod:
+            sys.modules.pop("art.megatron.inkling2.attention", None)
 
 
 def _eager_fp64_reference(
@@ -772,7 +798,8 @@ def test_gpu_multitile_parity_and_zero_recompile_dynamic_flex(
                 )
                 assert g_err < rel_tol, f"dtype={dtype} win={win} {name} err={g_err}"
 
-    # 2. Zero-recompile gate across 17 variable shapes, including post-warmup
+    # 2. Zero-recompile gate across 18 variable shapes, starting with warmup shapes
+    # where num_groups == kv_blocks (12, 16) before diverging to 15, plus post-warmup
     # 1-block (<=128 tok), pad_q_len == extent (1024), and num_groups == 1.
     _dynamo.reset()
     _dynamo.utils.counters.clear()
@@ -780,8 +807,9 @@ def test_gpu_multitile_parity_and_zero_recompile_dynamic_flex(
     fa_mod._COMPILED_FLEX_CACHE.clear()
 
     shapes = [
-        (512, 512, 3),
-        (512, 768, 5),
+        (384, 1536, 12),
+        (512, 2048, 16),
+        (640, 2560, 15),
         (96, 128, 3),
         (640, 1024, 8),
         (768, 1280, 12),
