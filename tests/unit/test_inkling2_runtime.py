@@ -2129,4 +2129,5 @@ def test_load_frozen_quant_expert_etp_gt1_does_not_overwrite_weight0(
     assert torch.all(linear._weight_q[0] == 11)
     assert torch.all(linear._weight_q[1] == 22)
     assert torch.all(linear._weight_q[2] == 33)
+    assert linear._amax is not None
     assert torch.allclose(linear._amax, torch.tensor([1.5, 2.5, 3.5]))

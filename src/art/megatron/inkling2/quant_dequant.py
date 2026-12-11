@@ -13,6 +13,7 @@ Formats supported (matching Thinking Machines Lab's Inkling 2 checkpoints):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -116,13 +117,45 @@ def dequant_mxfp8_reference(values: Tensor, scale: Tensor) -> Tensor:
 
 _TRITON_KERNELS_LOADED = False
 _nvfp4_3d_kernel: Any = None
+_nvfp4_3d_baseline_kernel: Any = None
 _mxfp8_3d_kernel: Any = None
+_mxfp8_3d_baseline_kernel: Any = None
 
 
-def _ensure_triton_kernels() -> tuple[Any, Any]:
-    global _TRITON_KERNELS_LOADED, _nvfp4_3d_kernel, _mxfp8_3d_kernel
+def _resolve_active_expert_ids(
+    num_experts: int,
+    m_splits: Sequence[int] | None,
+    *,
+    device: torch.device,
+) -> tuple[Tensor | None, int]:
+    """Return ``(active_ids_tensor, num_active)`` for sparse dispatches, or ``(None, num_experts)``.
+
+    When all experts are active (or ``m_splits`` is omitted), returns ``(None, num_experts)``
+    so the kernel launches directly over ``0..num_experts-1`` with zero H2D copy.
+    When a subset is active (for any ``num_experts``, including 192/384 on Small),
+    returns an ``int32`` tensor of active expert indices and launches only active slots.
+    """
+    if m_splits is None or len(m_splits) != num_experts:
+        return None, num_experts
+    active = [idx for idx, count in enumerate(m_splits) if int(count) > 0]
+    if len(active) == num_experts:
+        return None, num_experts
+    if not active:
+        return None, 0
+    return torch.tensor(active, dtype=torch.int32, device=device), len(active)
+
+
+def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
+    global _TRITON_KERNELS_LOADED
+    global _nvfp4_3d_kernel, _nvfp4_3d_baseline_kernel
+    global _mxfp8_3d_kernel, _mxfp8_3d_baseline_kernel
     if _TRITON_KERNELS_LOADED:
-        return _nvfp4_3d_kernel, _mxfp8_3d_kernel
+        return (
+            _nvfp4_3d_kernel,
+            _mxfp8_3d_kernel,
+            _nvfp4_3d_baseline_kernel,
+            _mxfp8_3d_baseline_kernel,
+        )
 
     import triton
     import triton.language as tl
@@ -141,6 +174,53 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
 
     @triton.jit
     def _dequant_nvfp4_3d_kernel(
+        packed_ptr,
+        scale_ptr,
+        amax_ptr,
+        denom_ptr,
+        out_ptr,
+        active_ids_ptr,
+        n_rows_per_expert,
+        k_half,
+        k_scales,
+        expert_pairs,
+        USE_ACTIVE_IDS: tl.constexpr,
+        BLOCK_PAIRS: tl.constexpr,
+        SCALE_SHIFT: tl.constexpr,
+    ):
+        slot = tl.program_id(1)
+        expert_idx = tl.load(active_ids_ptr + slot) if USE_ACTIVE_IDS else slot
+
+        pid_x = tl.program_id(0)
+        e_i64 = expert_idx.to(tl.int64)
+        local_pair_offs = pid_x * BLOCK_PAIRS + tl.arange(0, BLOCK_PAIRS)
+        mask = local_pair_offs < expert_pairs
+
+        col_pair = local_pair_offs % k_half
+        local_row = local_pair_offs // k_half
+        scale_row = e_i64 * n_rows_per_expert + local_row.to(tl.int64)
+        scale_col = (col_pair >> SCALE_SHIFT).to(tl.int64)
+
+        global_pair_offs = e_i64 * expert_pairs + local_pair_offs.to(tl.int64)
+        packed = tl.load(packed_ptr + global_pair_offs, mask=mask, other=0).to(tl.int32)
+        s_val = tl.load(
+            scale_ptr + scale_row * k_scales + scale_col, mask=mask, other=0.0
+        ).to(tl.float32)
+        amax = tl.load(amax_ptr + e_i64).to(tl.float32)
+        denom = tl.load(denom_ptr).to(tl.float32)
+        full_scale = s_val * (amax / denom)
+
+        lo_val = _decode_e2m1_nibble(packed & 0x0F, full_scale).to(tl.bfloat16)
+        hi_val = _decode_e2m1_nibble((packed >> 4) & 0x0F, full_scale).to(tl.bfloat16)
+
+        interleaved = tl.interleave(lo_val, hi_val)
+        local_out_offs = pid_x * (2 * BLOCK_PAIRS) + tl.arange(0, 2 * BLOCK_PAIRS)
+        out_mask = local_out_offs < (expert_pairs * 2)
+        global_out_offs = e_i64 * (expert_pairs * 2) + local_out_offs.to(tl.int64)
+        tl.store(out_ptr + global_out_offs, interleaved, mask=out_mask)
+
+    @triton.jit
+    def _dequant_nvfp4_3d_baseline(
         packed_ptr,
         scale_ptr,
         amax_ptr,
@@ -182,6 +262,41 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
         weight_ptr,
         scale_ptr,
         out_ptr,
+        active_ids_ptr,
+        n_rows_per_expert,
+        k_cols,
+        k_scales,
+        expert_elems,
+        USE_ACTIVE_IDS: tl.constexpr,
+        BLOCK_ELEMS: tl.constexpr,
+        SCALE_SHIFT: tl.constexpr,
+    ):
+        slot = tl.program_id(1)
+        expert_idx = tl.load(active_ids_ptr + slot) if USE_ACTIVE_IDS else slot
+
+        pid_x = tl.program_id(0)
+        e_i64 = expert_idx.to(tl.int64)
+        local_offs = pid_x * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS)
+        mask = local_offs < expert_elems
+
+        col = local_offs % k_cols
+        local_row = local_offs // k_cols
+        scale_row = e_i64 * n_rows_per_expert + local_row.to(tl.int64)
+        scale_col = (col >> SCALE_SHIFT).to(tl.int64)
+
+        global_offs = e_i64 * expert_elems + local_offs.to(tl.int64)
+        val = tl.load(weight_ptr + global_offs, mask=mask, other=0.0).to(tl.float32)
+        raw_scale = tl.load(
+            scale_ptr + scale_row * k_scales + scale_col, mask=mask, other=127
+        ).to(tl.float32)
+        out_val = val * tl.exp2(raw_scale - 127.0)
+        tl.store(out_ptr + global_offs, out_val.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _dequant_mxfp8_3d_baseline(
+        weight_ptr,
+        scale_ptr,
+        out_ptr,
         k_cols,
         k_scales,
         total_elems,
@@ -204,9 +319,16 @@ def _ensure_triton_kernels() -> tuple[Any, Any]:
         tl.store(out_ptr + offs, out_val.to(tl.bfloat16), mask=mask)
 
     _nvfp4_3d_kernel = _dequant_nvfp4_3d_kernel
+    _nvfp4_3d_baseline_kernel = _dequant_nvfp4_3d_baseline
     _mxfp8_3d_kernel = _dequant_mxfp8_3d_kernel
+    _mxfp8_3d_baseline_kernel = _dequant_mxfp8_3d_baseline
     _TRITON_KERNELS_LOADED = True
-    return _nvfp4_3d_kernel, _mxfp8_3d_kernel
+    return (
+        _nvfp4_3d_kernel,
+        _mxfp8_3d_kernel,
+        _nvfp4_3d_baseline_kernel,
+        _mxfp8_3d_baseline_kernel,
+    )
 
 
 def dequant_nvfp4_3d_to_bf16(
@@ -216,6 +338,8 @@ def dequant_nvfp4_3d_to_bf16(
     denominator: Tensor,
     *,
     out: Tensor | None = None,
+    m_splits: Sequence[int] | None = None,
+    coalesced: bool = True,
 ) -> Tensor:
     """Dequantize 3D NVFP4 ``[E, N, K//2]`` -> BF16 ``[E, N, K]`` (Triton on CUDA, ref on CPU)."""
     if packed.ndim != 3:
@@ -233,6 +357,15 @@ def dequant_nvfp4_3d_to_bf16(
         )
 
     if not packed.is_cuda:
+        if coalesced and m_splits is not None and len(m_splits) == e:
+            for idx, count in enumerate(m_splits):
+                if int(count) > 0:
+                    out[idx].copy_(
+                        dequant_nvfp4_reference(
+                            packed[idx], scale[idx], amax[idx], denominator
+                        ).to(torch.bfloat16)
+                    )
+            return out
         out.copy_(
             dequant_nvfp4_reference(packed, scale, amax, denominator).to(torch.bfloat16)
         )
@@ -242,24 +375,52 @@ def dequant_nvfp4_3d_to_bf16(
     scale_c = scale.contiguous()
     amax_c = amax.contiguous()
     denom_c = denominator.contiguous()
-    nvfp4_kernel, _ = _ensure_triton_kernels()
-    total_pairs = e * n_out * k_half
-    block_pairs = 512
-    grid = ((total_pairs + block_pairs - 1) // block_pairs,)
-    nvfp4_kernel[grid](
-        packed_c,
-        scale_c,
-        amax_c,
-        denom_c,
-        out,
-        n_out,
-        k_half,
-        int(scale_c.shape[2]),
-        total_pairs,
-        BLOCK_PAIRS=block_pairs,
-        SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
-        num_warps=4,
-    )
+    nvfp4_kernel, _, nvfp4_baseline, _ = _ensure_triton_kernels()
+    with torch.cuda.device(packed_c.device):
+        if not coalesced:
+            total_pairs = e * n_out * k_half
+            block_pairs = 512
+            grid = ((total_pairs + block_pairs - 1) // block_pairs,)
+            nvfp4_baseline[grid](
+                packed_c,
+                scale_c,
+                amax_c,
+                denom_c,
+                out,
+                n_out,
+                k_half,
+                int(scale_c.shape[2]),
+                total_pairs,
+                BLOCK_PAIRS=block_pairs,
+                SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
+                num_warps=4,
+            )
+            return out
+
+        active_ids, num_active = _resolve_active_expert_ids(
+            e, m_splits, device=packed_c.device
+        )
+        if num_active == 0:
+            return out
+        expert_pairs = n_out * k_half
+        block_pairs = 1024
+        grid_2d = ((expert_pairs + block_pairs - 1) // block_pairs, num_active)
+        nvfp4_kernel[grid_2d](
+            packed_c,
+            scale_c,
+            amax_c,
+            denom_c,
+            out,
+            active_ids if active_ids is not None else packed_c,
+            n_out,
+            k_half,
+            int(scale_c.shape[2]),
+            expert_pairs,
+            USE_ACTIVE_IDS=active_ids is not None,
+            BLOCK_PAIRS=block_pairs,
+            SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
+            num_warps=8,
+        )
     return out
 
 
@@ -268,6 +429,8 @@ def dequant_mxfp8_3d_to_bf16(
     scale: Tensor,
     *,
     out: Tensor | None = None,
+    m_splits: Sequence[int] | None = None,
+    coalesced: bool = True,
 ) -> Tensor:
     """Dequantize 3D MXFP8 ``[E, N, K]`` -> BF16 ``[E, N, K]`` (Triton on CUDA, ref on CPU)."""
     if weight.ndim != 3:
@@ -284,26 +447,61 @@ def dequant_mxfp8_3d_to_bf16(
         )
 
     if not weight.is_cuda:
+        if coalesced and m_splits is not None and len(m_splits) == e:
+            for idx, count in enumerate(m_splits):
+                if int(count) > 0:
+                    out[idx].copy_(
+                        dequant_mxfp8_reference(weight[idx], scale[idx]).to(
+                            torch.bfloat16
+                        )
+                    )
+            return out
         out.copy_(dequant_mxfp8_reference(weight, scale).to(torch.bfloat16))
         return out
 
     weight_c = weight.contiguous()
     scale_c = scale.contiguous()
-    _, mxfp8_kernel = _ensure_triton_kernels()
-    total_elems = e * n_out * k_in
-    block_elems = 1024
-    grid = ((total_elems + block_elems - 1) // block_elems,)
-    mxfp8_kernel[grid](
-        weight_c,
-        scale_c,
-        out,
-        k_in,
-        int(scale_c.shape[2]),
-        total_elems,
-        BLOCK_ELEMS=block_elems,
-        SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
-        num_warps=4,
-    )
+    _, mxfp8_kernel, _, mxfp8_baseline = _ensure_triton_kernels()
+    with torch.cuda.device(weight_c.device):
+        if not coalesced:
+            total_elems = e * n_out * k_in
+            block_elems = 1024
+            grid = ((total_elems + block_elems - 1) // block_elems,)
+            mxfp8_baseline[grid](
+                weight_c,
+                scale_c,
+                out,
+                k_in,
+                int(scale_c.shape[2]),
+                total_elems,
+                BLOCK_ELEMS=block_elems,
+                SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
+                num_warps=4,
+            )
+            return out
+
+        active_ids, num_active = _resolve_active_expert_ids(
+            e, m_splits, device=weight_c.device
+        )
+        if num_active == 0:
+            return out
+        expert_elems = n_out * k_in
+        block_elems = 2048
+        grid_2d = ((expert_elems + block_elems - 1) // block_elems, num_active)
+        mxfp8_kernel[grid_2d](
+            weight_c,
+            scale_c,
+            out,
+            active_ids if active_ids is not None else weight_c,
+            n_out,
+            k_in,
+            int(scale_c.shape[2]),
+            expert_elems,
+            USE_ACTIVE_IDS=active_ids is not None,
+            BLOCK_ELEMS=block_elems,
+            SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
+            num_warps=8,
+        )
     return out
 
 

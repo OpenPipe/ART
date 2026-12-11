@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import copy
 from functools import partial
+import os
 from typing import Any, Literal, cast
 
 from megatron.core.transformer.moe.experts import TEGroupedMLP
@@ -23,6 +24,28 @@ from art.megatron.runtime.te_cutlass_grouped_gemm import (
     grouped_gemm_bf16,
     normalize_m_splits,
 )
+
+INKLING2_QUANT_DEQUANT_MODE_ENV = "ART_INKLING2_QUANT_DEQUANT_MODE"
+QuantDequantMode = Literal["coalesced", "baseline"]
+_VALID_DEQUANT_MODES = frozenset({"coalesced", "baseline"})
+
+
+def resolve_quant_dequant_mode(raw: str | None = None) -> QuantDequantMode:
+    value = (
+        (
+            os.environ.get(INKLING2_QUANT_DEQUANT_MODE_ENV, "coalesced")
+            if raw is None
+            else raw
+        )
+        .strip()
+        .lower()
+    )
+    if value in _VALID_DEQUANT_MODES:
+        return cast(QuantDequantMode, value)
+    raise ValueError(
+        f"{INKLING2_QUANT_DEQUANT_MODE_ENV} must be one of "
+        f"{sorted(_VALID_DEQUANT_MODES)}, got {value!r}."
+    )
 
 
 def _relocate_tensor(
@@ -61,6 +84,8 @@ def _dequant_to_scratch(
     out_features: int,
     in_features: int,
     scratch_pool: StaticScratchPool,
+    m_splits: Sequence[int] | None = None,
+    coalesced: bool = True,
 ) -> Tensor:
     scratch = scratch_pool.get(
         (int(weight_q.shape[0]), out_features, in_features),
@@ -68,8 +93,22 @@ def _dequant_to_scratch(
     )
     if quant_format == "nvfp4":
         assert amax is not None and denom is not None
-        return dequant_nvfp4_3d_to_bf16(weight_q, scale, amax, denom, out=scratch)
-    return dequant_mxfp8_3d_to_bf16(weight_q, scale, out=scratch)
+        return dequant_nvfp4_3d_to_bf16(
+            weight_q,
+            scale,
+            amax,
+            denom,
+            out=scratch,
+            m_splits=m_splits,
+            coalesced=coalesced,
+        )
+    return dequant_mxfp8_3d_to_bf16(
+        weight_q,
+        scale,
+        out=scratch,
+        m_splits=m_splits,
+        coalesced=coalesced,
+    )
 
 
 class _FrozenQuantGroupedGemm(torch.autograd.Function):
@@ -86,12 +125,14 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
         out_features: int,
         m_splits: list[int],
         scratch_pool: StaticScratchPool,
+        coalesced: bool,
     ) -> Tensor:
         ctx.quant_format = quant_format
         ctx.in_features = in_features
         ctx.out_features = out_features
         ctx.m_splits = m_splits
         ctx.scratch_pool = scratch_pool
+        ctx.coalesced = coalesced
         if amax is not None and denom is not None:
             ctx.save_for_backward(weight_q, scale, amax, denom)
         else:
@@ -109,6 +150,8 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
             out_features=out_features,
             in_features=in_features,
             scratch_pool=scratch_pool,
+            m_splits=m_splits,
+            coalesced=coalesced,
         )
         return grouped_gemm_bf16(x, w_bf16, m_splits, trans_w=True, grad=False)
 
@@ -131,6 +174,7 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
         amax, denom = (
             (saved[2], saved[3]) if ctx.quant_format == "nvfp4" else (None, None)
@@ -144,11 +188,25 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
             out_features=out_features,
             in_features=in_features,
             scratch_pool=ctx.scratch_pool,
+            m_splits=ctx.m_splits,
+            coalesced=ctx.coalesced,
         )
         grad_x = grouped_gemm_bf16(
             grad_out.contiguous(), w_bf16, ctx.m_splits, trans_w=False, grad=True
         )
-        return grad_x, None, None, None, None, None, None, None, None, None
+        return (
+            grad_x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class FrozenQuantGroupedLinear(torch.nn.Module):
@@ -343,6 +401,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         )
         if x.dtype != self.compute_dtype:
             x = x.to(self.compute_dtype)
+        coalesced = resolve_quant_dequant_mode() == "coalesced"
         out = _FrozenQuantGroupedGemm.apply(
             x,
             self._weight_q,
@@ -354,6 +413,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
             self.out_features,
             splits,
             self._scratch_pool,
+            coalesced,
         )
         return cast(Tensor, out), None
 
@@ -457,4 +517,7 @@ __all__ = [
     "FrozenQuantGroupedLinear",
     "FrozenQuantRowParallelGroupedLinear",
     "FrozenQuantTEGroupedMLP",
+    "INKLING2_QUANT_DEQUANT_MODE_ENV",
+    "QuantDequantMode",
+    "resolve_quant_dequant_mode",
 ]
