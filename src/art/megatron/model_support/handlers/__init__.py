@@ -104,6 +104,14 @@ _LAZY_EXPORTS = {
         "art.megatron.model_support.handlers.inkling2",
         "Inkling2Handler",
     ),
+    "NEMOTRON_H_HANDLER": (
+        "art.megatron.model_support.handlers.nemotron_h",
+        "NEMOTRON_H_HANDLER",
+    ),
+    "NemotronHHandler": (
+        "art.megatron.model_support.handlers.nemotron_h",
+        "NemotronHHandler",
+    ),
 }
 
 

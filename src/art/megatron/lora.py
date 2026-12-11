@@ -2782,6 +2782,109 @@ def wrap_shared_experts_mlp(
     )
 
 
+class ReplicatedLinearLoRA(torch.nn.Module):
+    """LoRA wrapper for TP-replicated (``parallel_mode='duplicated'``) linear layers.
+
+    Used for Megatron-Core LatentMoE ``fc1_latent_proj`` and ``fc2_latent_proj``
+    projections, which run identically on each TP rank's local tokens (``S/TP``
+    under sequence parallelism, or full ``S`` without SP).
+    """
+
+    def __init__(
+        self,
+        adapter_model_prefix: str,
+        linear: torch.nn.Module,
+        *,
+        inner_attr: str,
+        rank: int,
+        alpha: float,
+        sequence_parallel: bool = False,
+        lora_layout: LoraLayout | None = None,
+    ) -> None:
+        super().__init__()
+        self._inner_attr = inner_attr
+        setattr(self, inner_attr, linear)
+        weight = cast(torch.Tensor, getattr(linear, "weight"))
+        tp_size = _get_shard_world_size("tp")
+        grad_sync_op: GradSyncOp = (
+            GRAD_SYNC_OP_SUM
+            if (tp_size > 1 and sequence_parallel)
+            else GRAD_SYNC_OP_NONE
+        )
+        parallel = LoRAParallelSpec(
+            shard_domain="tp",
+            sharded=False,
+            shard_dim=None,
+            grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
+            grad_sync_op=grad_sync_op,
+        )
+        self.lora = LoRA(
+            adapter_model_prefix=adapter_model_prefix,
+            in_features=int(weight.shape[1]),
+            out_features=int(weight.shape[0]),
+            rank=rank,
+            alpha=alpha,
+            dtype=weight.dtype,
+            device=weight.device,
+            a_parallel_spec=parallel,
+            b_parallel_spec=parallel,
+            allreduce=True,
+            lora_layout=lora_layout,
+        )
+
+    @property
+    def inner_linear(self) -> torch.nn.Module:
+        return cast(torch.nn.Module, getattr(self, self._inner_attr))
+
+    def forward(self, x: torch.Tensor) -> Any:
+        out = self.inner_linear(x)
+        delta = self.lora(x)
+        if isinstance(out, tuple):
+            return out[0] + delta.to(dtype=out[0].dtype), *out[1:]
+        return out + delta.to(dtype=out.dtype)
+
+    def backward_dw(self) -> None:
+        fn = getattr(self.inner_linear, "backward_dw", None)
+        if callable(fn):
+            fn()
+
+
+def wrap_latent_moe_projections(
+    mlp: Any,
+    *,
+    adapter_model_prefix: str,
+    provider: Any,
+    target_modules: set[str],
+    rank: int,
+    alpha: int,
+    module_namespace: str = "mixer",
+    lora_layout: LoraLayout | None = None,
+) -> None:
+    """Wrap LatentMoE ``fc1_latent_proj`` / ``fc2_latent_proj`` when targeted."""
+    sequence_parallel = bool(getattr(provider, "sequence_parallel", False))
+    for attr in ("fc1_latent_proj", "fc2_latent_proj"):
+        if not _targets_include(target_modules, attr):
+            continue
+        linear = getattr(mlp, attr, None)
+        if linear is None:
+            continue
+        if isinstance(linear, ReplicatedLinearLoRA):
+            linear = linear.inner_linear
+        setattr(
+            mlp,
+            attr,
+            ReplicatedLinearLoRA(
+                adapter_model_prefix=f"{adapter_model_prefix}.{module_namespace}.{attr}",
+                linear=linear,
+                inner_attr=attr,
+                rank=rank,
+                alpha=alpha,
+                sequence_parallel=sequence_parallel,
+                lora_layout=lora_layout,
+            ),
+        )
+
+
 def build_lm_head_lora(
     output_layer: Any,
     *,
@@ -2851,6 +2954,10 @@ def apply_lora_adapters(
         alpha=LORA_ALPHA,
         **layout_kwargs,
     )
+    for chunk in model:
+        for module in chunk.modules():
+            if isinstance(module, LoRA):
+                module.lora_layout = layout
     return list(model)
 
 

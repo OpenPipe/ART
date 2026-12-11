@@ -192,7 +192,6 @@ def _routes_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
         and right.device.type == "cpu"
         and left.is_contiguous()
         and right.is_contiguous()
-        and left.dtype not in _NO_CPU_COMPARISON_DTYPES
     ):
         left_np = left.numpy()
         right_np = right.numpy()
@@ -248,6 +247,16 @@ def _has_duplicate_routes(values: torch.Tensor) -> bool:
     topk = values.shape[-1]
     if topk <= 1 or values.numel() == 0:
         return False
+    if values.device.type == "cpu" and values.dtype in _NO_CPU_COMPARISON_DTYPES:
+        arr = values.numpy()
+        if topk == 2:
+            return bool(np.any(arr[..., 0] == arr[..., 1]))
+        if bool(np.all(arr[:1, :, 1:] > arr[:1, :, :-1])) and bool(
+            np.all(arr[..., 1:] > arr[..., :-1])
+        ):
+            return False
+        ordered = np.sort(arr, axis=-1)
+        return bool(np.any(ordered[..., 1:] == ordered[..., :-1]))
     if topk == 2:
         return bool((values[..., 0] == values[..., 1]).any())
     swar_result = _has_duplicate_routes_swar_u8(values)
@@ -256,10 +265,8 @@ def _has_duplicate_routes(values: torch.Tensor) -> bool:
     # Pre-sorted routes (e.g. from sorted router outputs or route caches) are
     # strictly increasing when valid. Probe the first row first so unsorted
     # inputs skip the full scan and go straight to vectorized sort.
-    if (
-        values.dtype not in _NO_CPU_COMPARISON_DTYPES
-        and bool((values[:1, :, 1:] > values[:1, :, :-1]).all())
-        and bool((values[..., 1:] > values[..., :-1]).all())
+    if bool((values[:1, :, 1:] > values[:1, :, :-1]).all()) and bool(
+        (values[..., 1:] > values[..., :-1]).all()
     ):
         return False
     ordered = values.sort(dim=-1).values
@@ -315,6 +322,143 @@ def _router_target_indices(router: Any, layer: int) -> tuple[int, ...]:
     return (int(layer),)
 
 
+def _clean_hybrid_pattern(config: Any) -> str | None:
+    pattern = getattr(config, "hybrid_layer_pattern", None) or getattr(
+        config, "hybrid_override_pattern", None
+    )
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    clean = pattern.split("/", 1)[0].replace("|", "")
+    return clean or None
+
+
+def _inferred_total_layers(bindings, explicit_total: int | None) -> int | None:
+    if explicit_total is not None:
+        return int(explicit_total)
+    for router, _layer in bindings:
+        config = getattr(router, "config", None)
+        if config is None:
+            continue
+        pattern = _clean_hybrid_pattern(config)
+        if pattern is not None:
+            return len(pattern)
+        num_layers = getattr(config, "num_layers", None)
+        if isinstance(num_layers, int) and num_layers > 0:
+            return int(num_layers)
+    return None
+
+
+def _global_moe_layer_indices(bindings, total_layers: int | None) -> tuple[int, ...]:
+    """Return sorted global half-layer indices that contain MoE routers."""
+    for router, _layer in bindings:
+        config = getattr(router, "config", None)
+        if config is None:
+            continue
+        pattern = _clean_hybrid_pattern(config)
+        if pattern is not None and "E" in pattern:
+            if total_layers is None or len(pattern) == total_layers:
+                return tuple(
+                    index for index, symbol in enumerate(pattern) if symbol == "E"
+                )
+        moe_layer_freq = getattr(config, "moe_layer_freq", None)
+        if isinstance(moe_layer_freq, (list, tuple)) and moe_layer_freq:
+            if total_layers is None or len(moe_layer_freq) == total_layers:
+                return tuple(
+                    index for index, flag in enumerate(moe_layer_freq) if bool(flag)
+                )
+
+    bound_indices: set[int] = set()
+    for router, layer in bindings:
+        for target_idx in _router_target_indices(router, layer):
+            normalized = (
+                target_idx
+                if target_idx >= 0 or total_layers is None
+                else total_layers + target_idx
+            )
+            bound_indices.add(int(normalized))
+    return tuple(sorted(bound_indices))
+
+
+def _resolve_route_layer_map(
+    route_layers: int,
+    total_layers: int | None,
+    bindings,
+) -> dict[int, int]:
+    """Map router target layer indices into axis-1 indices of ``routes``.
+
+    Unambiguously accepts both:
+      - Full-layer-indexed routes: ``routes.shape[1] == total_layers``
+        (indexed directly by ``layer_number - 1``).
+      - MoE-only compacted routes: ``routes.shape[1] == len(moe_layers)``
+        (mapped in ascending global half-layer order, e.g. ``23`` for
+        Nemotron-3.5-Lightning and ``40`` for Nemotron-3.5-Super-VL).
+    """
+    inferred_total = _inferred_total_layers(bindings, total_layers)
+    moe_layers = _global_moe_layer_indices(bindings, inferred_total)
+
+    all_targets = [
+        target_idx
+        for router, layer in bindings
+        for target_idx in _router_target_indices(router, layer)
+    ]
+
+    if inferred_total is not None and route_layers == inferred_total:
+        layer_map: dict[int, int] = {}
+        for target_idx in all_targets:
+            normalized = target_idx if target_idx >= 0 else inferred_total + target_idx
+            if not 0 <= normalized < inferred_total:
+                raise IndexError(
+                    f"routed_experts layer index {target_idx} out of range for "
+                    f"{inferred_total} layers"
+                )
+            layer_map[target_idx] = normalized
+        return layer_map
+
+    if moe_layers and route_layers == len(moe_layers):
+        moe_pos = {
+            global_idx: compact_idx for compact_idx, global_idx in enumerate(moe_layers)
+        }
+        layer_map = {}
+        for target_idx in all_targets:
+            normalized = (
+                target_idx
+                if target_idx >= 0 or inferred_total is None
+                else inferred_total + target_idx
+            )
+            compact_idx = moe_pos.get(normalized)
+            if compact_idx is None:
+                raise IndexError(
+                    f"routed_experts layer index {target_idx} is not in compacted "
+                    f"MoE layers {moe_layers}"
+                )
+            layer_map[target_idx] = compact_idx
+        return layer_map
+
+    if inferred_total is None and all_targets:
+        layer_map = {}
+        valid = True
+        for target_idx in all_targets:
+            normalized = target_idx if target_idx >= 0 else route_layers + target_idx
+            if not 0 <= normalized < route_layers:
+                valid = False
+                break
+            layer_map[target_idx] = normalized
+        if valid:
+            return layer_map
+
+    expected_counts = sorted(
+        {
+            count
+            for count in (inferred_total, len(moe_layers) if moe_layers else None)
+            if count is not None
+        }
+    )
+    raise ValueError(
+        "routed_experts must have shape [input_tokens, model_layers, top-k] "
+        f"(accepted layer counts: {expected_counts}, got {route_layers})"
+    )
+
+
 def validate_routes(
     routes: torch.Tensor,
     length: int,
@@ -330,10 +474,12 @@ def validate_routes(
         or routes.is_quantized
     ):
         raise ValueError("routed_experts must contain integer expert IDs")
-    if routes.ndim != 3 or tuple(routes.shape[:2]) != (length, layers):
+    if routes.ndim != 3 or int(routes.shape[0]) != length:
         raise ValueError(
             "routed_experts must have shape [input_tokens, model_layers, top-k]"
         )
+    route_layers = int(routes.shape[1])
+    layer_map = _resolve_route_layer_map(route_layers, layers, bindings)
     # Take a single owned contiguous CPU snapshot in the compact input integer
     # dtype instead of widening uint8/uint16 to int64 and cloning a second time.
     owned = routes.detach().to(
@@ -349,11 +495,7 @@ def validate_routes(
             raise ValueError("routed_experts does not match model expert count/top-k")
         num_experts = int(router.config.num_moe_experts)
         for target_layer in _router_target_indices(router, layer):
-            layer_index = target_layer if target_layer >= 0 else layers + target_layer
-            if not 0 <= layer_index < layers:
-                raise IndexError(
-                    f"routed_experts layer index {target_layer} out of range for {layers} layers"
-                )
+            layer_index = layer_map[target_layer]
             previous = experts_by_layer.get(layer_index)
             experts_by_layer[layer_index] = (
                 num_experts if previous is None else min(previous, num_experts)
@@ -404,7 +546,7 @@ def validate_routes(
 
         if unvalidated.numel() > 0:
             all_bound_layers = sorted(experts_by_layer)
-            bound_values = _select_layers(unvalidated, all_bound_layers, layers)
+            bound_values = _select_layers(unvalidated, all_bound_layers, route_layers)
             if len(layers_by_experts) == 1:
                 ((num_experts, _),) = layers_by_experts.items()
                 if (
@@ -418,7 +560,7 @@ def validate_routes(
                 for num_experts, group_layers in layers_by_experts.items():
                     if num_experts <= dtype_max:
                         group_values = _select_layers(
-                            unvalidated, sorted(group_layers), layers
+                            unvalidated, sorted(group_layers), route_layers
                         )
                         if _tensor_max_int(group_values) >= num_experts:
                             raise ValueError(
@@ -448,6 +590,7 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
     if len({segment.dtype for segment in segments}) > 1:
         segments = [segment.to(dtype=torch.int64) for segment in segments]
     routes = torch.cat(segments, dim=0)
+    layer_map = _resolve_route_layer_map(int(routes.shape[1]), None, bindings)
     uid_sets = _routing_replay_token_uid_sets(
         prepared.token_uids
         if prepared.token_uids is not None
@@ -470,7 +613,7 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
         target_indices = _router_target_indices(router, layer)
         multi_visit = len(target_indices) > 1
         for target_idx in target_indices:
-            layer_routes = routes[:, target_idx]
+            layer_routes = routes[:, layer_map[target_idx]]
             layouts = {}
             for layout, uids in uid_sets.items():
                 assert uids is not None

@@ -13,6 +13,7 @@ from art.megatron.lora import (
     LoRA,
     MLPExpertsLinearFC1LoRA,
     MLPExpertsLinearFC2LoRA,
+    ReplicatedLinearLoRA,
     RowParallelLinearLoRA,
     SelfAttentionLinearProjLoRA,
     SelfAttentionLinearQKVLoRA,
@@ -208,6 +209,11 @@ def build_mamba_stack_adapter_weights(
                     layer_prefix=layer_prefix,
                     experts=module.mlp.experts,
                 )
+                add_latent_moe_adapter_weights(
+                    adapter_weights_by_base,
+                    layer_prefix=layer_prefix,
+                    mlp=module.mlp,
+                )
                 shared_experts = getattr(module.mlp, "shared_experts", None)
                 if shared_experts is not None:
                     add_shared_experts_adapter_weights(
@@ -221,6 +227,7 @@ def build_mamba_stack_adapter_weights(
                     layer_prefix=layer_prefix,
                     self_attention=module.self_attention,
                 )
+    add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
     return adapter_weights_by_base
 
 
@@ -457,6 +464,24 @@ def add_dense_mlp_adapter_weights(
         f"{layer_prefix}.mlp",
         mlp,
     )
+
+
+def add_latent_moe_adapter_weights(
+    adapter_weights_by_base: dict[str, list[Any]],
+    *,
+    layer_prefix: str,
+    mlp: Any,
+) -> None:
+    """Export LatentMoE ``fc1_latent_proj`` / ``fc2_latent_proj`` LoRA weights."""
+    for attr in ("fc1_latent_proj", "fc2_latent_proj"):
+        proj = getattr(mlp, attr, None)
+        if isinstance(proj, ReplicatedLinearLoRA):
+            base_prefix = f"{layer_prefix}.mlp.{attr}"
+            _set_adapter_weights(
+                adapter_weights_by_base,
+                base_prefix,
+                _simple_adapter_weight(base_prefix, proj.lora),
+            )
 
 
 def add_shared_experts_adapter_weights(
