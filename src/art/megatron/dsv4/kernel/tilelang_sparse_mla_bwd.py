@@ -479,6 +479,25 @@ def sparse_mqa_bwd_interface(q, kv, attn_sink, do, topk_idxs, lse, sm_scale=None
 
 _LOG2_E = 1.4426950408889634
 _DKV_SPLITS = 4
+# Cap FP32 `dkv_split` at 512M elements (2.0 GiB, 4x below signed int32 max) so
+# large `B * S_kv` (e.g. layer 20 with S_kv = 2 * S_global) clamps splits cleanly.
+_DKV_SPLIT_MAX_ELEMS = 512 * 1024 * 1024
+
+
+def _select_dkv_splits(
+    batch_size: int,
+    seq_len_kv: int,
+    head_dim: int,
+    *,
+    max_splits: int = _DKV_SPLITS,
+    max_elems: int = _DKV_SPLIT_MAX_ELEMS,
+) -> int:
+    """Choose power-of-2 `dkv_splits` in `[1, max_splits]` bounded by `max_elems`."""
+    splits = max(1, int(max_splits))
+    base_elems = int(batch_size) * int(seq_len_kv) * int(head_dim)
+    while splits > 1 and base_elems * splits > int(max_elems):
+        splits //= 2
+    return splits
 
 
 def _cuda_version_tuple():
@@ -550,8 +569,12 @@ def preprocess_o_do(
     """Compute `Delta = sum_d (O * dO)` in FP32 without re-running Q@KV^T or dO@KV^T."""
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32
-    B = T.dynamic("batch")
-    S = T.dynamic("seq_len")
+    block_ND = min(int(block_ND), int(D))
+    assert block_ND > 0 and D % block_ND == 0, (
+        f"D ({D}) must be a positive multiple of block_ND ({block_ND})"
+    )
+    B = T.dynamic("batch", "int64")
+    S = T.dynamic("seq_len", "int64")
     shape = [B, S, H, D]
 
     @T.prim_func
@@ -605,8 +628,8 @@ def postprocess_split(
     """Fuse split-dKV FP32 reduction across `dkv_splits` with FP32 -> BF16 cast."""
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32
-    B = T.dynamic("batch")
-    S_kv = T.dynamic("seq_len_kv")
+    B = T.dynamic("batch", "int64")
+    S_kv = T.dynamic("seq_len_kv", "int64")
 
     @T.prim_func
     def postprocess_split_kernel(
@@ -670,9 +693,9 @@ def bwd_64h(
     )
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32
-    B = T.dynamic("batch")
-    S = T.dynamic("seq_len")
-    S_kv = T.dynamic("seq_len_kv")
+    B = T.dynamic("batch", "int64")
+    S = T.dynamic("seq_len", "int64")
+    S_kv = T.dynamic("seq_len_kv", "int64")
 
     if sm_scale is None:
         sm_scale = D ** (-0.5)
@@ -732,12 +755,14 @@ def bwd_64h(
             for i_i in T.Pipelined(NS, num_stages=num_stages):
                 for bi_i in T.Parallel(BS):
                     idx = Indices[by, s_i, i_i * BS + bi_i]
-                    is_valid = (idx >= 0) & (idx < S_kv)
+                    is_valid = (idx >= 0) & (T.cast(idx, "int64") < S_kv)
                     valid_shared[bi_i] = T.if_then_else(is_valid, 1, 0)
                     safe_indices[bi_i] = T.if_then_else(is_valid, idx, 0)
 
                 for bi_i, d_i in T.Parallel(BS, D):
-                    KV_shared[bi_i, d_i] = KV[by, safe_indices[bi_i], d_i]
+                    KV_shared[bi_i, d_i] = KV[
+                        by, T.cast(safe_indices[bi_i], "int64"), d_i
+                    ]
 
                 T.gemm(
                     Q_shared,
@@ -809,7 +834,12 @@ def bwd_64h(
                         src_i = bi_i + s * (BS // split_store)
                         if valid_shared[src_i] != 0:
                             T.atomic_addx4(
-                                dKV[by, s_i % dkv_splits, safe_indices[src_i], d_i * 4],
+                                dKV[
+                                    by,
+                                    s_i % dkv_splits,
+                                    T.cast(safe_indices[src_i], "int64"),
+                                    d_i * 4,
+                                ],
                                 acc_dkv_shared[bi_i, d_i * 4],
                             )
 
@@ -833,6 +863,9 @@ def sparse_mqa_bwd_fast_64h_interface(
     dtype = _tilelang_input_dtype(q.dtype)
     assert kv.dtype == q.dtype and do.dtype == q.dtype and o.dtype == q.dtype
 
+    if topk_idxs.dtype != torch.int32:
+        topk_idxs = topk_idxs.to(torch.int32).contiguous()
+
     block_size = 32
     padded_topk = (topk + block_size - 1) // block_size * block_size
     if padded_topk != topk:
@@ -840,17 +873,15 @@ def sparse_mqa_bwd_fast_64h_interface(
             (B, S, padded_topk - topk),
             -1,
             device=topk_idxs.device,
-            dtype=topk_idxs.dtype,
+            dtype=torch.int32,
         )
         topk_idxs = torch.cat([topk_idxs, pad], dim=-1).contiguous()
         topk = padded_topk
-    elif topk_idxs.dtype != torch.int32:
-        topk_idxs = topk_idxs.to(torch.int32).contiguous()
 
     padded_H = max(tilelang.math.next_power_of_2(H), 16)
     block_H = min(64, padded_H)
     threads = _bwd_threads_for_heads(block_H)
-    dkv_splits = _DKV_SPLITS
+    dkv_splits = _select_dkv_splits(B, S_kv, D)
 
     do_c = do.contiguous()
     dkv_split = torch.zeros(

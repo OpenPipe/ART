@@ -20,6 +20,7 @@ Faithfully matches `dsv41_ref/inference/model.py`:
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
 import os
@@ -417,9 +418,12 @@ def _launch_dsv41_dual_rope_triton(
     B, S, H, D = x4.shape
     half_rope = rope_dim // 2
     nope_dim = D - rope_dim
-    y4 = torch.empty((B, S, H, D), dtype=x4.dtype, device=x4.device)
+    # Allocate directly in `x.shape` and view `y4` into the kernel so the
+    # returned tensor `y` is viewless (`y._base is None`, matching ART#1268).
+    y = torch.empty(x.shape, dtype=x4.dtype, device=x4.device)
     if B == 0 or S == 0 or H == 0:
-        return y4.squeeze(2) if orig_ndim == 3 else y4
+        return y
+    y4 = y.unsqueeze(2) if orig_ndim == 3 else y
 
     c_strides = _cos_sin_3d_strides(cos, B, S, half_rope)
     s_strides = _cos_sin_3d_strides(sin, B, S, half_rope)
@@ -431,36 +435,42 @@ def _launch_dsv41_dual_rope_triton(
     )
     block_h = 4 if H >= 4 else 1
     grid = (B * S, int(_TRITON_CDIV(H, block_h)))
-    _TRITON_DUAL_ROPE_KERNEL[grid](
-        x4,
-        cos,
-        sin,
-        y4,
-        S,
-        H,
-        int(x4.stride(0)),
-        int(x4.stride(1)),
-        int(x4.stride(2)),
-        int(x4.stride(3)),
-        c_strides[0],
-        c_strides[1],
-        c_strides[2],
-        s_strides[0],
-        s_strides[1],
-        s_strides[2],
-        int(y4.stride(0)),
-        int(y4.stride(1)),
-        int(y4.stride(2)),
-        NOPE_DIM=nope_dim,
-        HALF_ROPE=half_rope,
-        BLOCK_NOPE=block_nope,
-        BLOCK_HALF=block_half,
-        BLOCK_H=block_h,
-        INVERSE=inverse,
-        USE_IEEE_RN=bool(getattr(_TRITON_DUAL_ROPE_KERNEL, "_use_ieee_rn", False)),
-        num_warps=4,
+    device_ctx = (
+        torch.cuda.device(x4.device)
+        if x4.device.type == "cuda"
+        else contextlib.nullcontext()
     )
-    return y4.squeeze(2) if orig_ndim == 3 else y4
+    with device_ctx:
+        _TRITON_DUAL_ROPE_KERNEL[grid](
+            x4,
+            cos,
+            sin,
+            y4,
+            S,
+            H,
+            int(x4.stride(0)),
+            int(x4.stride(1)),
+            int(x4.stride(2)),
+            int(x4.stride(3)),
+            c_strides[0],
+            c_strides[1],
+            c_strides[2],
+            s_strides[0],
+            s_strides[1],
+            s_strides[2],
+            int(y4.stride(0)),
+            int(y4.stride(1)),
+            int(y4.stride(2)),
+            NOPE_DIM=nope_dim,
+            HALF_ROPE=half_rope,
+            BLOCK_NOPE=block_nope,
+            BLOCK_HALF=block_half,
+            BLOCK_H=block_h,
+            INVERSE=inverse,
+            USE_IEEE_RN=bool(getattr(_TRITON_DUAL_ROPE_KERNEL, "_use_ieee_rn", False)),
+            num_warps=4,
+        )
+    return y
 
 
 def _can_use_triton_dual_rope(

@@ -612,9 +612,9 @@ class _MockCudnnDSA:
         out: Tensor,
         grad_out: Tensor,
         lse: Tensor,
-        attn_sink: Tensor,
         indices: Tensor,
         *,
+        attn_sink: Tensor,
         softmax_scale: float,
         topk_length: Tensor,
     ) -> dict[str, Tensor]:
@@ -749,8 +749,12 @@ def test_cudnn_dsa_wrapper_parity_with_sink_padding_and_fallback(
     assert is_cudnn_sparse_attention_available(q_cu.device, head_dim=D, num_heads=H)
 
     out_cu = sparse_mqa_attention(q_cu, kv_cu, sink_cu, topk, sm_scale, plan=plan)
+    assert out_cu._base is None
     (out_cu * grad_out).sum().backward()
     assert q_cu.grad is not None and kv_cu.grad is not None and sink_cu.grad is not None
+    assert q_cu.grad._base is None
+    assert kv_cu.grad._base is None
+    assert sink_cu.grad._base is None
 
     assert mock_dsa.fwd_calls == 1 and mock_dsa.bwd_calls == 1
     assert nonzero_calls == 0
@@ -824,10 +828,14 @@ def test_cudnn_dsa_wrapper_parity_with_sink_padding_and_fallback(
     out_e = cudnn_sparse_mqa_attention(
         q_e, kv_e, sink_e, empty_plan.topk_idxs, sm_scale, plan=empty_plan
     )
+    assert out_e._base is None
     out_e.sum().backward()
     assert mock_dsa.fwd_calls == 1 and mock_dsa.bwd_calls == 1
     assert torch.equal(out_e, torch.zeros_like(out_e))
     assert q_e.grad is not None and torch.equal(q_e.grad, torch.zeros_like(q_e))
+    assert q_e.grad._base is None
+    assert kv_e.grad is not None and kv_e.grad._base is None
+    assert sink_e.grad is not None and sink_e.grad._base is None
 
 
 def test_tilelang_64h_bwd_dispatch_and_dsv4_compat(
@@ -1457,3 +1465,515 @@ def test_cp4_cp8_zigzag_packed_prefix_tree_parity_and_zero_leakage(
     assert (
         grad_cp_pert[:, :len_a, :] - grad_cp[:, :len_a, :]
     ).abs().max().item() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #1266 Review Regression Tests (cudnn probe, wo_a save, bwd_64h, viewless, OOB)
+# ---------------------------------------------------------------------------
+
+
+def test_cudnn_dsa_probe_requires_explicit_attn_sink_and_skips_cudnn_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_probe_cudnn_dsa` / `_cudnn_forward_kind` reject upstream `cudnn.DSA`
+    wrappers lacking an explicit `attn_sink` parameter (including `**kwargs`-only
+    signatures) and fall back cleanly to TileLang without building cuDNN plans.
+    """
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_PROBED", True)
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_SPARSE_FWD", None)
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_SUPPORTS_SINK", False)
+    monkeypatch.setattr(dsv41_attn_mod, "_device_capability", lambda dev: (10, 0))
+    monkeypatch.setenv(DSV41_ATTN_BACKEND_ENV, "auto")
+
+    class _UpstreamNoSinkDSA:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def sparse_attention_forward_wrapper(
+            self, q: Tensor, kv: Tensor, indices: Tensor, softmax_scale: float = 1.0
+        ) -> dict[str, Tensor]:
+            self.calls += 1
+            raise AssertionError("must not be called without attn_sink support")
+
+        def sparse_attention_backward_wrapper(
+            self,
+            q: Tensor,
+            kv: Tensor,
+            out: Tensor,
+            grad_out: Tensor,
+            lse: Tensor,
+            indices: Tensor,
+            softmax_scale: float = 1.0,
+        ) -> dict[str, Tensor]:
+            self.calls += 1
+            raise AssertionError("must not be called without attn_sink support")
+
+    class _KwargsOnlyDSA:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def sparse_attention_forward_wrapper(
+            self, q: Tensor, kv: Tensor, indices: Tensor, **kwargs: Any
+        ) -> dict[str, Tensor]:
+            self.calls += 1
+            raise AssertionError("must not treat **kwargs alone as attn_sink support")
+
+        def sparse_attention_backward_wrapper(
+            self,
+            q: Tensor,
+            kv: Tensor,
+            out: Tensor,
+            grad_out: Tensor,
+            lse: Tensor,
+            indices: Tensor,
+            **kwargs: Any,
+        ) -> dict[str, Tensor]:
+            self.calls += 1
+            raise AssertionError("must not treat **kwargs alone as attn_sink support")
+
+    class _BwdOnlySinkDSA:
+        def sparse_attention_forward_wrapper(
+            self, q: Tensor, kv: Tensor, indices: Tensor, **kwargs: Any
+        ) -> dict[str, Tensor]:
+            raise AssertionError("fwd lacks explicit attn_sink")
+
+        def sparse_attention_backward_wrapper(
+            self,
+            q: Tensor,
+            kv: Tensor,
+            out: Tensor,
+            grad_out: Tensor,
+            lse: Tensor,
+            indices: Tensor,
+            *,
+            attn_sink: Tensor,
+            **kwargs: Any,
+        ) -> dict[str, Tensor]:
+            raise AssertionError("must not be called when fwd lacks attn_sink")
+
+    orig_import = dsv41_attn_mod.importlib.import_module
+    dev = torch.device("cpu")
+    B, S, S_kv, H, D = 1, 4, 8, 64, 512
+
+    for dsa_impl in (_UpstreamNoSinkDSA(), _KwargsOnlyDSA(), _BwdOnlySinkDSA()):
+
+        class _FakeCudnnMod:
+            DSA = dsa_impl
+
+        def _fake_import(
+            name: str, *args: Any, _mod: Any = _FakeCudnnMod, **kwargs: Any
+        ) -> Any:
+            if name == "cudnn":
+                return _mod
+            return orig_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA_PROBED", False)
+        monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA", None)
+        monkeypatch.setattr(dsv41_attn_mod.importlib, "import_module", _fake_import)
+
+        assert not is_cudnn_sparse_attention_available(dev, head_dim=D, num_heads=H)
+        resolved = dsv41_attn_mod._resolve_sparse_attn_backend(
+            dev, dtype=torch.bfloat16, head_dim=D, num_heads=H
+        )
+        assert resolved == "tilelang"
+
+        # Building a sparse index plan with the resolved backend skips cuDNN 512-aligned plans.
+        win_idxs = (
+            torch.arange(S_kv, dtype=torch.int32).view(1, 1, S_kv).expand(B, S, -1)
+        )
+        plan = build_dsv41_sparse_index_plan(
+            win_idxs, None, key_count=S_kv, win_kv_len=S_kv, backend=resolved
+        )
+        assert plan.backend == "tilelang"
+        assert plan.cudnn_indices is None
+        assert plan.topk_length is None
+
+        # Calling sparse_mqa_attention must not touch mock cuDNN DSA and matches ref.
+        torch.manual_seed(17)
+        q = torch.randn(B, S, H, D, dtype=torch.bfloat16)
+        kv = torch.randn(B, S_kv, D, dtype=torch.bfloat16)
+        sink = torch.randn(H, dtype=torch.float32)
+        out = sparse_mqa_attention(q, kv, sink, plan.topk_idxs, D**-0.5, plan=plan)
+        ref = _sparse_attn_reference(q, kv, sink, plan.topk_idxs, D**-0.5)
+        _assert_parity(out, ref)
+        if hasattr(dsa_impl, "calls"):
+            assert dsa_impl.calls == 0
+
+
+def test_grouped_linear_token_major_conditional_save_for_backward_and_viewless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_GroupedLinearTokenMajorFn` skips saving `x_c` when `w` is frozen
+    (and `w_c` when `x` is frozen), returns viewless tensors (`_base is None`) in
+    forward and backward, and preserves exact parity across all grad modes.
+    """
+    monkeypatch.setenv(DSV41_TOKEN_MAJOR_WO_A_ENV, "1")
+    B, S, G, D_in, D_out = 2, 7, 4, 16, 8
+
+    for seq_len in (S, 0):
+        for req_x, req_w in ((True, False), (False, True), (True, True)):
+            torch.manual_seed(303)
+            x_base = torch.randn(B, seq_len, G, D_in, dtype=torch.bfloat16)
+            w_base = torch.randn(G, D_out, D_in, dtype=torch.bfloat16)
+            grad_out = torch.randn(B, seq_len, G, D_out, dtype=torch.bfloat16)
+
+            x = x_base.clone().requires_grad_(req_x)
+            w = w_base.clone().requires_grad_(req_w)
+
+            saved_shapes: list[tuple[int, ...]] = []
+
+            def _pack(t: Tensor) -> Tensor:
+                saved_shapes.append(tuple(t.shape))
+                return t
+
+            with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+                y = grouped_wo_a_projection(x, w)
+
+            assert y._base is None
+            assert y.is_contiguous()
+
+            # When `w` is frozen (default Tinker LoRA contract), `x_c` must NOT be saved!
+            if not req_w:
+                assert tuple(x.shape) not in saved_shapes
+                assert saved_shapes == [tuple(w.shape)]
+            # When `x` is frozen, `w_c` must NOT be saved!
+            elif not req_x:
+                assert tuple(w.shape) not in saved_shapes
+                assert saved_shapes == [tuple(x.shape)]
+            else:
+                assert sorted(saved_shapes) == sorted([tuple(x.shape), tuple(w.shape)])
+
+            (y * grad_out).sum().backward()
+
+            # Compare against torch.einsum reference.
+            x_ref = x_base.clone().requires_grad_(req_x)
+            w_ref = w_base.clone().requires_grad_(req_w)
+            y_ref = torch.einsum("bsgd,grd->bsgr", x_ref, w_ref)
+            (y_ref * grad_out).sum().backward()
+
+            if seq_len > 0:
+                _assert_parity(y, y_ref)
+            if req_x:
+                assert x.grad is not None and x_ref.grad is not None
+                assert x.grad._base is None
+                if seq_len > 0:
+                    _assert_rel_grad_parity(x.grad, x_ref.grad)
+            else:
+                assert x.grad is None
+            if req_w:
+                assert w.grad is not None and w_ref.grad is not None
+                assert w.grad._base is None
+                if seq_len > 0:
+                    _assert_rel_grad_parity(w.grad, w_ref.grad)
+            else:
+                assert w.grad is None
+
+
+def test_tilelang_bwd_64h_int64_unaligned_topk_dkv_splits_int64_shapes_and_preprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `tilelang_sparse_mla_bwd`:
+    1. `sparse_mqa_bwd_fast_64h_interface` casts `int64` `topk_idxs` to `int32`
+       even when `topk % 32 != 0` (independent `if` before padding).
+    2. `_select_dkv_splits` clamps splits to avoid int32 overflow / >2 GiB OOM.
+    3. `preprocess_o_do`, `postprocess_split`, and `bwd_64h` use 64-bit `T.dynamic`.
+    4. `preprocess_o_do` clamps `block_ND = min(32, D)` for `D < 32` and asserts
+       `D % block_ND == 0`.
+    """
+    import importlib
+    import sys
+    import types
+
+    dynamic_calls: list[tuple[str, str]] = []
+
+    class _FakeT:
+        bfloat16 = "bfloat16"
+        float32 = "float32"
+        int32 = "int32"
+        int64 = "int64"
+
+        @staticmethod
+        def dynamic(name: str, dtype: str = "int32") -> tuple[str, str]:
+            dynamic_calls.append((name, dtype))
+            return (name, dtype)
+
+        @staticmethod
+        def Tensor(shape: Any, dtype: Any) -> Any:
+            return (shape, dtype)
+
+        @staticmethod
+        def prim_func(fn: Any) -> Any:
+            return fn
+
+    class _FakePassConfigKey:
+        TL_DISABLE_TMA_LOWER = "TL_DISABLE_TMA_LOWER"
+        TL_DISABLE_WARP_SPECIALIZED = "TL_DISABLE_WARP_SPECIALIZED"
+        TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE = (
+            "TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE"
+        )
+
+    class _FakeMath:
+        @staticmethod
+        def next_power_of_2(n: int) -> int:
+            return 1 if n <= 1 else 1 << (n - 1).bit_length()
+
+    fake_tl = types.ModuleType("tilelang")
+    setattr(fake_tl, "jit", lambda *a, **kw: lambda fn: fn)
+    setattr(fake_tl, "PassConfigKey", _FakePassConfigKey)
+    setattr(fake_tl, "math", _FakeMath)
+    setattr(fake_tl, "cdiv", lambda a, b: (a + b - 1) // b)
+    fake_tl_lang = types.ModuleType("tilelang.language")
+    for attr in (
+        "bfloat16",
+        "float32",
+        "int32",
+        "int64",
+        "dynamic",
+        "Tensor",
+        "prim_func",
+    ):
+        setattr(fake_tl_lang, attr, getattr(_FakeT, attr))
+
+    mod_name = "art.megatron.dsv4.kernel.tilelang_sparse_mla_bwd"
+    monkeypatch.setitem(sys.modules, "tilelang", fake_tl)
+    monkeypatch.setitem(sys.modules, "tilelang.language", fake_tl_lang)
+    monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    bwd_mod = importlib.import_module(mod_name)
+
+    # 1. Verify 64-bit dynamic shapes in preprocess_o_do, postprocess_split, and bwd_64h.
+    dynamic_calls.clear()
+    bwd_mod.preprocess_o_do(H=64, D=512, dtype="bfloat16")
+    assert dynamic_calls == [("batch", "int64"), ("seq_len", "int64")]
+
+    dynamic_calls.clear()
+    bwd_mod.postprocess_split(D=512, dkv_splits=4, dtype="bfloat16")
+    assert dynamic_calls == [("batch", "int64"), ("seq_len_kv", "int64")]
+
+    dynamic_calls.clear()
+    bwd_mod.bwd_64h(H=64, D=512, topk=64, dkv_splits=4, dtype="bfloat16")
+    assert dynamic_calls == [
+        ("batch", "int64"),
+        ("seq_len", "int64"),
+        ("seq_len_kv", "int64"),
+    ]
+
+    # 2. Verify preprocess_o_do mini-config D < 32 guard and divisibility assert.
+    bwd_mod.preprocess_o_do(H=8, D=16, dtype="bfloat16")
+    with pytest.raises(AssertionError, match="multiple of block_ND"):
+        bwd_mod.preprocess_o_do(H=8, D=48, dtype="bfloat16")
+
+    # 3. Verify `_select_dkv_splits` clamping for large B * S_kv * D.
+    assert bwd_mod._select_dkv_splits(1, 73_728, 512) == 4
+    assert bwd_mod._select_dkv_splits(1, 262_144, 512) == 4
+    assert bwd_mod._select_dkv_splits(1, 524_288, 512) == 2
+    assert bwd_mod._select_dkv_splits(2, 524_288, 512) == 1
+    assert bwd_mod._select_dkv_splits(4, 1_048_576, 512) == 1
+
+    # 4. Verify `sparse_mqa_bwd_fast_64h_interface` casts int64 topk_idxs -> int32
+    #    for BOTH unaligned (`topk % 32 != 0`) and aligned (`topk % 32 == 0`) widths.
+    captured: dict[str, Any] = {}
+
+    def _fake_preprocess(H: int, D: int, dtype: Any = None) -> Any:
+        def _run(o: Tensor, do: Tensor) -> Tensor:
+            return (o.float() * do.float()).sum(dim=-1)
+
+        return _run
+
+    def _fake_bwd_64h(
+        H: int,
+        D: int,
+        topk: int,
+        sm_scale: Any,
+        dkv_splits: int = 4,
+        block_size: int = 32,
+        threads: int = 128,
+        dtype: Any = None,
+    ) -> Any:
+        captured["bwd_topk"] = topk
+        captured["dkv_splits"] = dkv_splits
+
+        def _run(
+            q: Tensor,
+            kv: Tensor,
+            do: Tensor,
+            topk_idxs: Tensor,
+            lse: Tensor,
+            delta: Tensor,
+            dkv_split: Tensor,
+        ) -> Tensor:
+            captured["topk_idxs"] = topk_idxs
+            captured["dkv_split_shape"] = tuple(dkv_split.shape)
+            return torch.zeros_like(q)
+
+        return _run
+
+    def _fake_postprocess_split(D: int, dkv_splits: int = 4, dtype: Any = None) -> Any:
+        def _run(dkv_split: Tensor) -> Tensor:
+            return dkv_split.sum(dim=1).to(torch.bfloat16)
+
+        return _run
+
+    monkeypatch.setattr(bwd_mod, "preprocess_o_do", _fake_preprocess)
+    monkeypatch.setattr(bwd_mod, "bwd_64h", _fake_bwd_64h)
+    monkeypatch.setattr(bwd_mod, "postprocess_split", _fake_postprocess_split)
+    monkeypatch.setattr(bwd_mod, "_needs_sm100_compat", lambda dev=None: False)
+
+    B, S, S_kv, H, D = 2, 4, 64, 16, 32
+    q = torch.randn(B, S, H, D, dtype=torch.bfloat16)
+    kv = torch.randn(B, S_kv, D, dtype=torch.bfloat16)
+    o = torch.randn(B, S, H, D, dtype=torch.bfloat16)
+    do = torch.randn(B, S, H, D, dtype=torch.bfloat16)
+    attn_sink = torch.randn(H, dtype=torch.float32)
+    lse = torch.randn(B, S, H, dtype=torch.float32)
+
+    # Case A: int64 topk_idxs with topk = 37 (37 % 32 != 0)
+    raw_unaligned = torch.randint(0, S_kv, (B, S, 37), dtype=torch.int64)
+    dq, dkv, d_sink = bwd_mod.sparse_mqa_bwd_fast_64h_interface(
+        q, kv, attn_sink, o, do, raw_unaligned, lse
+    )
+    assert captured["bwd_topk"] == 64
+    got_idxs = captured["topk_idxs"]
+    assert got_idxs.dtype == torch.int32
+    assert got_idxs.is_contiguous()
+    assert got_idxs.shape == (B, S, 64)
+    assert torch.equal(got_idxs[..., :37], raw_unaligned.to(torch.int32))
+    assert (got_idxs[..., 37:] == -1).all()
+    assert captured["dkv_splits"] == 4
+    assert captured["dkv_split_shape"] == (B, 4, S_kv, D)
+    assert dq.shape == q.shape and dkv.shape == kv.shape and d_sink.shape == (H,)
+
+    # Case B: int64 topk_idxs with topk = 64 (64 % 32 == 0)
+    raw_aligned = torch.randint(0, S_kv, (B, S, 64), dtype=torch.int64)
+    bwd_mod.sparse_mqa_bwd_fast_64h_interface(q, kv, attn_sink, o, do, raw_aligned, lse)
+    assert captured["topk_idxs"].dtype == torch.int32
+    assert torch.equal(captured["topk_idxs"], raw_aligned.to(torch.int32))
+
+
+def test_dual_rope_triton_launcher_and_cudnn_viewless_and_compile_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_launch_dsv41_dual_rope_triton` returns viewless tensors (`_base is None`)
+    for both 3D and 4D inputs (including empty), and `cudnn_sparse_mqa_attention`
+    is `torch.compile`-safe (`@torch.compiler.disable`) and viewless on all outputs/grads.
+    """
+    seen_y4: list[Tensor] = []
+
+    class _FakeKernel:
+        _use_ieee_rn = True
+
+        def __getitem__(self, grid: tuple[int, int]) -> Any:
+            def _launch(
+                x4: Tensor, cos: Tensor, sin: Tensor, y4: Tensor, *args: Any, **kw: Any
+            ) -> None:
+                seen_y4.append(y4)
+                y4.copy_(x4)
+
+            return _launch
+
+    monkeypatch.setattr(dsv41_idx_mod, "_TRITON_DUAL_ROPE_KERNEL", _FakeKernel())
+    monkeypatch.setattr(
+        dsv41_idx_mod,
+        "_TRITON_NEXT_POW2",
+        lambda n: 1 if n <= 1 else 1 << (n - 1).bit_length(),
+    )
+    monkeypatch.setattr(dsv41_idx_mod, "_TRITON_CDIV", lambda a, b: (a + b - 1) // b)
+
+    B, S, H, D, rope_dim = 2, 5, 4, 32, 8
+    cos = torch.ones(B, S, rope_dim // 2, dtype=torch.float32)
+    sin = torch.zeros(B, S, rope_dim // 2, dtype=torch.float32)
+
+    # 3D input (kv_win, local_compress_kv, index_k, compress_kv_out): must be viewless!
+    x3 = torch.randn(B, S, D, dtype=torch.bfloat16)
+    y3 = dsv41_idx_mod._launch_dsv41_dual_rope_triton(
+        x3, cos, sin, rope_dim=rope_dim, inverse=False
+    )
+    assert y3.shape == x3.shape
+    assert y3._base is None
+    assert seen_y4[-1].ndim == 4 and seen_y4[-1].data_ptr() == y3.data_ptr()
+    assert torch.equal(y3, x3)
+
+    # 3D empty input: also viewless!
+    x3_empty = torch.empty(B, 0, D, dtype=torch.bfloat16)
+    y3_empty = dsv41_idx_mod._launch_dsv41_dual_rope_triton(
+        x3_empty, cos[:, :0], sin[:, :0], rope_dim=rope_dim, inverse=False
+    )
+    assert y3_empty.shape == x3_empty.shape and y3_empty._base is None
+
+    # 4D input: also viewless!
+    x4 = torch.randn(B, S, H, D, dtype=torch.bfloat16)
+    y4_out = dsv41_idx_mod._launch_dsv41_dual_rope_triton(
+        x4, cos, sin, rope_dim=rope_dim, inverse=True
+    )
+    assert y4_out.shape == x4.shape and y4_out._base is None
+    assert torch.equal(y4_out, x4)
+
+    # Verify `cudnn_sparse_mqa_attention` under `torch.compile(dynamic=True)`
+    # with `all_rows_nonempty=True` (`valid_rows is None`) returns viewless outputs & grads.
+    mock_dsa = _MockCudnnDSA()
+    monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA_PROBED", True)
+    monkeypatch.setattr(dsv41_attn_mod, "_CUDNN_DSA", mock_dsa)
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_PROBED", True)
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_SPARSE_FWD", None)
+    monkeypatch.setattr(dsv41_attn_mod, "_FLASH_MLA_SUPPORTS_SINK", False)
+    monkeypatch.setattr(dsv41_attn_mod, "_device_capability", lambda dev: (10, 0))
+    torch._dynamo.reset()
+
+    @torch.compile(dynamic=True)
+    def _compiled_cudnn(
+        q_in: Tensor,
+        kv_in: Tensor,
+        sink_in: Tensor,
+        idxs_in: Tensor,
+        plan_in: Dsv41SparseIndexPlan,
+    ) -> Tensor:
+        return cudnn_sparse_mqa_attention(
+            q_in, kv_in, sink_in, idxs_in, 512**-0.5, plan=plan_in
+        )
+
+    q_c = torch.randn(1, 3, 64, 512, dtype=torch.bfloat16, requires_grad=True)
+    kv_c = torch.randn(1, 6, 512, dtype=torch.bfloat16, requires_grad=True)
+    sink_c = torch.randn(64, dtype=torch.float32, requires_grad=True)
+    idxs_c = torch.tensor(
+        [[[0, 1, 2, -1], [0, 1, 2, 3], [2, 3, 4, 5]]], dtype=torch.int32
+    )
+    nonempty_plan = build_dsv41_sparse_index_plan(
+        idxs_c, None, key_count=6, win_kv_len=6, backend="cudnn"
+    )
+    assert nonempty_plan.all_rows_nonempty is True
+    out_c = _compiled_cudnn(q_c, kv_c, sink_c, idxs_c, nonempty_plan)
+    assert out_c._base is None
+    out_c.sum().backward()
+    assert q_c.grad is not None and q_c.grad._base is None
+    assert kv_c.grad is not None and kv_c.grad._base is None
+    assert sink_c.grad is not None and sink_c.grad._base is None
+    assert mock_dsa.fwd_calls == 1 and mock_dsa.bwd_calls == 1
+
+
+def test_flatten_batch_sparse_indices_masks_oob_across_batches() -> None:
+    """Verify `_flatten_batch_sparse_indices` masks OOB indices (`>= key_count` or `< 0`)
+    so batch `b` cannot alias into batch `b + 1` when `B > 1`.
+    """
+    key_count = 10
+    topk_idxs = torch.tensor(
+        [
+            [[0, 9, 10, 15], [-1, 3, 11, -5]],
+            [[0, 2, 10, 999], [4, 9, -1, 12]],
+        ],
+        dtype=torch.int32,
+    )
+    flat = dsv41_attn_mod._flatten_batch_sparse_indices(topk_idxs, key_count)
+    assert flat.tolist() == [
+        [0, 9, -1, -1],
+        [-1, 3, -1, -1],
+        [10, 12, -1, -1],
+        [14, 19, -1, -1],
+    ]
+    canonical, topk_len = compact_and_sort_sparse_indices(flat, 2 * key_count)
+    assert topk_len.tolist() == [2, 1, 2, 2]
+    assert canonical.tolist() == [
+        [0, 9, -1, -1],
+        [3, -1, -1, -1],
+        [10, 12, -1, -1],
+        [14, 19, -1, -1],
+    ]

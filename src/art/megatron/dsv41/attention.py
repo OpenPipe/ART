@@ -170,13 +170,38 @@ def _device_capability(device: torch.device) -> tuple[int, int]:
     return result
 
 
+def _supports_explicit_attn_sink(fn: Any) -> bool:
+    """Return True iff `fn` is callable and explicitly accepts `attn_sink` by keyword.
+
+    Do NOT treat `**kwargs` alone as sink support: upstream `cudnn.DSA` wrappers
+    may accept `**kwargs` without implementing `attn_sink` / `d_sink`.
+    """
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get("attn_sink")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def _probe_cudnn_dsa() -> Any:
     global _CUDNN_DSA_PROBED, _CUDNN_DSA
     if not _CUDNN_DSA_PROBED:
         _CUDNN_DSA_PROBED = True
         try:
             cudnn_mod = importlib.import_module("cudnn")
-            _CUDNN_DSA = getattr(cudnn_mod, "DSA", None)
+            dsa = getattr(cudnn_mod, "DSA", None)
+            if dsa is not None and _supports_explicit_attn_sink(
+                getattr(dsa, "sparse_attention_backward_wrapper", None)
+            ):
+                _CUDNN_DSA = dsa
+            else:
+                _CUDNN_DSA = None
         except Exception:
             _CUDNN_DSA = None
     return _CUDNN_DSA
@@ -225,7 +250,7 @@ def _cudnn_padded_head_count(num_heads: int, major: int) -> int | None:
 
 def _cudnn_forward_kind(device: torch.device) -> Literal["flash_mla", "cudnn"] | None:
     dsa = _probe_cudnn_dsa()
-    if dsa is None or not callable(
+    if dsa is None or not _supports_explicit_attn_sink(
         getattr(dsa, "sparse_attention_backward_wrapper", None)
     ):
         return None
@@ -235,7 +260,9 @@ def _cudnn_forward_kind(device: torch.device) -> Literal["flash_mla", "cudnn"] |
     flash_fwd, supports_sink = _probe_flash_mla()
     if callable(flash_fwd) and supports_sink:
         return "flash_mla"
-    if major == 10 and callable(getattr(dsa, "sparse_attention_forward_wrapper", None)):
+    if major == 10 and _supports_explicit_attn_sink(
+        getattr(dsa, "sparse_attention_forward_wrapper", None)
+    ):
         return "cudnn"
     return None
 
@@ -318,8 +345,9 @@ def _flatten_batch_sparse_indices(topk_idxs: Tensor, key_count: int) -> Tensor:
     offsets = (
         torch.arange(B, device=topk_idxs.device, dtype=torch.int64) * int(key_count)
     ).view(B, 1, 1)
+    valid = (topk_idxs >= 0) & (topk_idxs < int(key_count))
     flat_idx = torch.where(
-        topk_idxs >= 0,
+        valid,
         topk_idxs.to(torch.int64) + offsets,
         -1,
     )
@@ -503,7 +531,13 @@ class _CudnnSparseMqaFn(torch.autograd.Function):
             )
             out_kernel, lse_kernel = fwd["out"], fwd["lse"]
 
-        out_flat = out_kernel[:, :H].contiguous()
+        # Allocate directly in target 4D shape `(B, S, H, D)` so the returned
+        # tensor is viewless (`out._base is None`, matching ART#1268).
+        out = torch.empty(
+            (B, S, H, D), dtype=out_kernel.dtype, device=out_kernel.device
+        )
+        out_flat = out.view(B * S, H, D)
+        out_flat.copy_(out_kernel[:, :H])
         lse = lse_kernel[:, :H].contiguous()
         if not all_rows_nonempty:
             out_flat.masked_fill_(topk_length.eq(0).view(-1, 1, 1), 0)
@@ -517,14 +551,14 @@ class _CudnnSparseMqaFn(torch.autograd.Function):
         ctx.save_for_backward(
             q_flat,
             kv_flat,
-            out_flat,
+            out,
             lse,
             sink_f32,
             indices_2d.clamp_min(0),
             topk_length,
             cached_valid_rows,
         )
-        return out_flat.view(B, S, H, D)
+        return out
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
@@ -544,13 +578,14 @@ class _CudnnSparseMqaFn(torch.autograd.Function):
         (
             q_flat,
             kv_flat,
-            out_flat,
+            out_saved,
             lse,
             sink_f32,
             indices_2d,
             topk_length,
             cached_valid_rows,
         ) = ctx.saved_tensors
+        out_flat = out_saved.view(B * S, H, D)
         grad_flat = grad_out.to(q_flat.dtype).contiguous().reshape(B * S, H, D)
 
         valid_rows: Tensor | None = None
@@ -608,19 +643,21 @@ class _CudnnSparseMqaFn(torch.autograd.Function):
             out_kernel,
             grad_kernel,
             lse_kernel,
-            sink_kernel,
             idx_in.contiguous(),
+            attn_sink=sink_kernel,
             softmax_scale=ctx.softmax_scale,
             topk_length=len_in.contiguous(),
         )
 
+        # Allocate outputs directly in target shapes so gradients are viewless.
         if valid_rows is None:
-            dq_flat = result["dq"][:, :H].contiguous()
+            dq = torch.empty((B, S, H, D), dtype=q_flat.dtype, device=q_flat.device)
+            dq.view(B * S, H, D).copy_(result["dq"][:, :H])
         else:
-            dq_flat = torch.zeros_like(q_flat)
-            dq_flat.index_copy_(0, valid_rows, result["dq"][:, :H])
-        dq = dq_flat.view(B, S, H, D)
-        dkv = result["dkv"].view(B, S_kv, D).to(ctx.kv_dtype).contiguous()
+            dq = torch.zeros((B, S, H, D), dtype=q_flat.dtype, device=q_flat.device)
+            dq.view(B * S, H, D).index_copy_(0, valid_rows, result["dq"][:, :H])
+        dkv = torch.empty((B, S_kv, D), dtype=ctx.kv_dtype, device=kv_flat.device)
+        dkv.copy_(result["dkv"].view(B, S_kv, D))
         grad_sink: Tensor | None = None
         if ctx.needs_input_grad[2]:
             d_sink = result.get("d_sink") if hasattr(result, "get") else None
@@ -628,10 +665,14 @@ class _CudnnSparseMqaFn(torch.autograd.Function):
                 raise RuntimeError(
                     "cuDNN sparse attention backward did not return `d_sink` for `attn_sink`."
                 )
-            grad_sink = d_sink[:H].to(ctx.attn_sink_dtype).contiguous()
+            grad_sink = torch.empty(
+                (H,), dtype=ctx.attn_sink_dtype, device=q_flat.device
+            )
+            grad_sink.copy_(d_sink[:H])
         return dq, dkv, grad_sink, None, None, None, None, None, None, None, None
 
 
+@torch.compiler.disable
 def cudnn_sparse_mqa_attention(
     q: Tensor,
     kv: Tensor,
@@ -701,11 +742,13 @@ def cudnn_sparse_mqa_attention(
 
 
 class _GroupedLinearTokenMajorFn(torch.autograd.Function):
-    """Contiguous token-major grouped linear `y[t, g, o] = sum_d x[t, g, d] * w[g, o, d]`.
+    """Contiguous token-major grouped linear `y[..., g, o] = sum_d x[..., g, d] * w[g, o, d]`.
 
-    Writes directly into a contiguous `[T, G, D_out]` buffer via strided
-    `torch.bmm(..., out=y.permute(1, 0, 2))` in forward and backward so zero
-    extra permute/contiguous copies are needed and `y.flatten(1)` is a view.
+    Allocates outputs directly in `(*leading, G, D_out)` (viewless, `_base is None`)
+    and writes via strided `torch.bmm(..., out=y.view(T, G, D_out).permute(1, 0, 2))`
+    so zero extra permute/contiguous copies are needed and `y.flatten(-2)` is a view.
+    Saves `x_c` / `w_c` only when the corresponding input requires gradients so frozen
+    `wo_a.weight` (default Tinker LoRA contract) does not retain `x_c` (2.0 GiB/layer).
     """
 
     @staticmethod
@@ -717,16 +760,25 @@ class _GroupedLinearTokenMajorFn(torch.autograd.Function):
             compute_dtype = torch.promote_types(x.dtype, w.dtype)
         x_c = x.to(compute_dtype).contiguous()
         w_c = w.to(compute_dtype).contiguous()
-        T, G, _ = x_c.shape
+        leading = tuple(int(s) for s in x_c.shape[:-2])
+        G = int(x_c.shape[-2])
+        D_in = int(x_c.shape[-1])
         D_out = int(w_c.shape[1])
-        y = x_c.new_empty((T, G, D_out))
+        T = math.prod(leading) if leading else 1
+        y = x_c.new_empty((*leading, G, D_out))
         if T > 0:
             torch.bmm(
-                x_c.permute(1, 0, 2),
+                x_c.view(T, G, D_in).permute(1, 0, 2),
                 w_c.transpose(-1, -2),
-                out=y.permute(1, 0, 2),
+                out=y.view(T, G, D_out).permute(1, 0, 2),
             )
-        ctx.save_for_backward(x_c, w_c)
+        ctx.save_for_backward(
+            x_c if ctx.needs_input_grad[1] else None,
+            w_c if ctx.needs_input_grad[0] else None,
+        )
+        ctx.x_shape = tuple(int(s) for s in x_c.shape)
+        ctx.w_shape = tuple(int(s) for s in w_c.shape)
+        ctx.compute_dtype = compute_dtype
         ctx.x_dtype = x.dtype
         ctx.w_dtype = w.dtype
         return y
@@ -734,24 +786,32 @@ class _GroupedLinearTokenMajorFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, ...]:
         x_c, w_c = ctx.saved_tensors
-        grad_y = grad_outputs[0].to(x_c.dtype).contiguous()
-        T = int(x_c.shape[0])
+        leading = ctx.x_shape[:-2]
+        G, D_in = int(ctx.x_shape[-2]), int(ctx.x_shape[-1])
+        D_out = int(ctx.w_shape[1])
+        T = math.prod(leading) if leading else 1
+        grad_y = grad_outputs[0].to(ctx.compute_dtype).contiguous().view(T, G, D_out)
         grad_x: Tensor | None = None
         grad_w: Tensor | None = None
         if ctx.needs_input_grad[0]:
-            gx = grad_y.new_empty(x_c.shape)
+            assert w_c is not None
+            gx = grad_y.new_empty(ctx.x_shape)
             if T > 0:
                 torch.bmm(
                     grad_y.permute(1, 0, 2),
                     w_c,
-                    out=gx.permute(1, 0, 2),
+                    out=gx.view(T, G, D_in).permute(1, 0, 2),
                 )
             grad_x = gx.to(ctx.x_dtype)
         if ctx.needs_input_grad[1]:
+            assert x_c is not None
             if T > 0:
-                gw = torch.bmm(grad_y.permute(1, 2, 0), x_c.permute(1, 0, 2))
+                gw = torch.bmm(
+                    grad_y.permute(1, 2, 0),
+                    x_c.view(T, G, D_in).permute(1, 0, 2),
+                )
             else:
-                gw = w_c.new_zeros(w_c.shape)
+                gw = grad_y.new_zeros(ctx.w_shape)
             grad_w = gw.to(ctx.w_dtype)
         return grad_x, grad_w
 
@@ -763,11 +823,9 @@ def grouped_wo_a_projection(o_grp: Tensor, wo_a_w: Tensor) -> Tensor:
     with exact `torch.einsum("bsgd,grd->bsgr", o_grp, wo_a_w)` fallback when `0`.
     """
     if dsv41_token_major_wo_a_enabled() and not torch.compiler.is_compiling():
-        B, S, G, D_in = o_grp.shape
-        D_out = int(wo_a_w.shape[1])
-        out = _GroupedLinearTokenMajorFn.apply(o_grp.reshape(-1, G, D_in), wo_a_w)
+        out = _GroupedLinearTokenMajorFn.apply(o_grp, wo_a_w)
         assert isinstance(out, Tensor)
-        return out.view(B, S, G, D_out)
+        return out
     return torch.einsum("bsgd,grd->bsgr", o_grp, wo_a_w)
 
 
@@ -841,10 +899,11 @@ class _ChunkedSparseMqaFn(torch.autograd.Function):
 
         dq = torch.empty_like(q) if ctx.needs_input_grad[0] else None
         dkv_fp32 = (
-            torch.zeros((B * S_kv, D), dtype=torch.float32, device=kv.device)
+            torch.zeros((B, S_kv, D), dtype=torch.float32, device=kv.device)
             if ctx.needs_input_grad[1]
             else None
         )
+        dkv_fp32_2d = dkv_fp32.view(B * S_kv, D) if dkv_fp32 is not None else None
         d_sink = (
             torch.zeros(H, dtype=torch.float32, device=attn_sink.device)
             if ctx.needs_input_grad[2]
@@ -890,7 +949,7 @@ class _ChunkedSparseMqaFn(torch.autograd.Function):
                 dq[:, s0:s1] = (
                     torch.bmm(d_scores_flat, gathered).reshape(B, qc, H, D).to(q.dtype)
                 )
-            if dkv_fp32 is not None:
+            if dkv_fp32_2d is not None:
                 attn_probs_c = attn_probs_f.to(compute_dtype).reshape(B * qc, H, K)
                 d_kv_c = (
                     torch.bmm(attn_probs_c.transpose(1, 2), do_c).float()
@@ -898,9 +957,9 @@ class _ChunkedSparseMqaFn(torch.autograd.Function):
                 )
                 d_kv_c = d_kv_c.view(B, qc, K, D) * valid_c.unsqueeze(-1).float()
                 flat_kv_idx = (safe_c + batch_offsets).reshape(-1)
-                dkv_fp32.index_add_(0, flat_kv_idx, d_kv_c.reshape(-1, D))
+                dkv_fp32_2d.index_add_(0, flat_kv_idx, d_kv_c.reshape(-1, D))
 
-        dkv = dkv_fp32.view(B, S_kv, D).to(kv.dtype) if dkv_fp32 is not None else None
+        dkv = dkv_fp32.to(kv.dtype) if dkv_fp32 is not None else None
         d_sink_out = d_sink.to(attn_sink.dtype) if d_sink is not None else None
         return dq, dkv, d_sink_out, None, None, None
 
