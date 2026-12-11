@@ -18,8 +18,16 @@ Design:
     out-of-bounds memory.
   - Arbitrary `topk` (e.g. Qwen4's `2048 + 3 = 2051`) is padded up to a multiple of
     `block_i` (`64` for forward / `32` for backward -> `2112`) using sentinel `S_kv`.
-  - Backward splits `GradK` / `GradV` across `_DKV_SPLITS = 4` FP32 lanes with
-    `T.atomic_add`, avoiding contention, then reduces `.sum(dim=1)[:, :-1]` to BF16.
+  - Optimized path (`ART_QWEN4_TILELANG_QSA_OPT=1`, default on):
+    * Dynamic per-row valid-block early exit (`RowBlocks[b, q]`) skips trailing all-`-1`
+      blocks in both forward and backward.
+    * Forward uses `block_i=64, num_stages=1` (64 KiB SMEM -> higher Hopper SM occupancy
+      with bit-identical output to baseline `num_stages=2`).
+    * Backward uses `block_i=32, num_stages=1, dkv_splits=1, split_store=4`, reuses a
+      single `grad_kv` register fragment across `dK` and `dV` (cutting 64 live FP32
+      registers/thread), caches `Lse`/`Delta` in shared memory, eliminates the `out_pad`
+      wrapper copy, and cuts peak `GradK + GradV` workspace HBM by 4x (saving >2 GiB
+      per layer at 131K).
 """
 
 from collections.abc import Iterator
@@ -39,6 +47,17 @@ _ENV_KEYS = (
     "TL_COMPOSABLE_KERNEL_PATH",
 )
 _PATH_MARKERS = ("/site-packages/tilelang/", "\\site-packages\\tilelang\\")
+
+
+def _env_flag_enabled(name: str, *, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def tilelang_qsa_opt_enabled() -> bool:
+    return _env_flag_enabled("ART_QWEN4_TILELANG_QSA_OPT", default=True)
 
 
 def _clean(value: str | None) -> str | None:
@@ -155,6 +174,7 @@ _GROUP_BLOCK = 16
 _FWD_BLOCK_I = 64
 _BWD_BLOCK_I = 32
 _DKV_SPLITS = 4
+_OPT_DKV_SPLITS = 1
 _LOG2_E = 1.4426950408889634
 _LN_2 = 0.6931471805599453
 
@@ -283,6 +303,132 @@ def _build_forward(target: Any):
         return main
 
     return _forward
+
+
+def _build_forward_opt(target: Any):
+    @tilelang.jit(
+        target=target,
+        out_idx=[-2, -1],
+        pass_configs={
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        },
+    )
+    def _forward_opt(
+        group_heads,
+        head_dim,
+        topk,
+        scale,
+        block_i=_FWD_BLOCK_I,
+        num_stages=1,
+        threads=128,
+    ):
+        assert topk % block_i == 0
+        assert group_heads % _GROUP_BLOCK == 0
+        batch = T.dynamic("batch")
+        q_tokens = T.dynamic("q_tokens")
+        kv_tokens = T.dynamic("kv_tokens")
+        kv_heads = T.dynamic("kv_heads")
+        scale_log2 = scale * _LOG2_E
+
+        @T.prim_func
+        def main(
+            Q: T.Tensor([batch, q_tokens, kv_heads, group_heads, head_dim], T.bfloat16),  # type: ignore
+            K: T.Tensor([batch, kv_tokens, kv_heads, head_dim], T.bfloat16),  # type: ignore
+            V: T.Tensor([batch, kv_tokens, kv_heads, head_dim], T.bfloat16),  # type: ignore
+            Indices: T.Tensor([batch, q_tokens, topk], T.int32),  # type: ignore
+            RowBlocks: T.Tensor([batch, q_tokens], T.int32),  # type: ignore
+            Output: T.Tensor(
+                [batch, q_tokens, kv_heads, group_heads, head_dim], T.bfloat16
+            ),  # type: ignore
+            Lse: T.Tensor([batch, q_tokens, kv_heads, group_heads], T.float32),  # type: ignore
+        ):
+            with T.Kernel(q_tokens, kv_heads, batch, threads=threads) as (
+                q_i,
+                kv_h,
+                b_i,
+            ):
+                q_shared = T.alloc_shared([group_heads, head_dim], T.bfloat16)
+                k_shared = T.alloc_shared([block_i, head_dim], T.bfloat16)
+                v_shared = T.alloc_shared([block_i, head_dim], T.bfloat16)
+                scores_shared = T.alloc_shared([group_heads, block_i], T.bfloat16)
+                out_shared = T.alloc_shared([group_heads, head_dim], T.bfloat16)
+                valid = T.alloc_fragment([block_i], "bool")
+                scores = T.alloc_fragment([group_heads, block_i], T.float32)
+                output = T.alloc_fragment([group_heads, head_dim], T.float32)
+                row_sum = T.alloc_fragment([group_heads], T.float32)
+                block_sum = T.alloc_fragment([group_heads], T.float32)
+                row_max = T.alloc_fragment([group_heads], T.float32)
+                previous_max = T.alloc_fragment([group_heads], T.float32)
+                alpha = T.alloc_fragment([group_heads], T.float32)
+
+                T.copy(Q[b_i, q_i, kv_h, :, :], q_shared)
+                T.fill(output, 0)
+                T.fill(row_sum, 0)
+                T.fill(row_max, -(2**30))
+
+                for block in T.Pipelined(RowBlocks[b_i, q_i], num_stages=num_stages):
+                    for i in T.Parallel(block_i):
+                        index = Indices[b_i, q_i, block * block_i + i]
+                        valid[i] = (index >= 0) & (index < kv_tokens - 1)
+                    for i, d in T.Parallel(block_i, head_dim):
+                        idx = Indices[b_i, q_i, block * block_i + i]
+                        k_shared[i, d] = K[b_i, idx, kv_h, d]
+                        v_shared[i, d] = V[b_i, idx, kv_h, d]
+                    for h, i in T.Parallel(group_heads, block_i):
+                        scores[h, i] = T.if_then_else(
+                            valid[i], 0, -T.infinity(T.float32)
+                        )
+                    T.gemm(
+                        q_shared,
+                        k_shared,
+                        scores,
+                        transpose_B=True,
+                        policy=T.GemmWarpPolicy.FullRow,
+                    )
+                    T.copy(row_max, previous_max)
+                    T.reduce_max(scores, row_max, dim=1, clear=False)
+                    for h in T.Parallel(group_heads):
+                        row_max[h] = T.max(row_max[h], previous_max[h])
+                        alpha[h] = T.exp2((previous_max[h] - row_max[h]) * scale_log2)
+                    for h, i in T.Parallel(group_heads, block_i):
+                        scores[h, i] = T.if_then_else(
+                            valid[i],
+                            T.exp2((scores[h, i] - row_max[h]) * scale_log2),
+                            0,
+                        )
+                    T.reduce_sum(scores, block_sum, dim=1)
+                    for h in T.Parallel(group_heads):
+                        row_sum[h] = row_sum[h] * alpha[h] + block_sum[h]
+                    for h, d in T.Parallel(group_heads, head_dim):
+                        output[h, d] *= alpha[h]
+                    T.copy(scores, scores_shared)
+                    T.gemm(
+                        scores_shared,
+                        v_shared,
+                        output,
+                        policy=T.GemmWarpPolicy.FullRow,
+                    )
+
+                for h, d in T.Parallel(group_heads, head_dim):
+                    output[h, d] = T.if_then_else(
+                        row_sum[h] > 0,
+                        output[h, d] / T.max(row_sum[h], 1e-20),
+                        0,
+                    )
+                for h in T.Parallel(group_heads):
+                    row_sum[h] = T.if_then_else(
+                        row_sum[h] > 0,
+                        (T.log2(row_sum[h]) + row_max[h] * scale_log2) * _LN_2,
+                        -T.infinity(T.float32),
+                    )
+                T.copy(output, out_shared)
+                T.copy(out_shared, Output[b_i, q_i, kv_h, :, :])
+                T.copy(row_sum, Lse[b_i, q_i, kv_h, :])
+
+        return main
+
+    return _forward_opt
 
 
 def _build_backward(target: Any):
@@ -471,16 +617,204 @@ def _build_backward(target: Any):
     return _backward
 
 
-_KERNELS_BY_TARGET: dict[str, tuple[Any, Any]] = {}
+def _build_backward_opt(target: Any):
+    @tilelang.jit(
+        target=target,
+        out_idx=[-3],
+        pass_configs={
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        },
+    )
+    def _backward_opt(
+        group_heads,
+        head_dim,
+        topk,
+        scale,
+        dkv_splits=_OPT_DKV_SPLITS,
+        block_i=_BWD_BLOCK_I,
+        num_stages=1,
+        threads=128,
+    ):
+        assert topk % block_i == 0
+        assert group_heads % _GROUP_BLOCK == 0
+        batch = T.dynamic("batch")
+        q_tokens = T.dynamic("q_tokens")
+        kv_tokens = T.dynamic("kv_tokens")
+        kv_heads = T.dynamic("kv_heads")
+        split_store = 4
+
+        @T.prim_func
+        def main(
+            Q: T.Tensor([batch, q_tokens, kv_heads, group_heads, head_dim], T.bfloat16),  # type: ignore
+            K: T.Tensor([batch, kv_tokens, kv_heads, head_dim], T.bfloat16),  # type: ignore
+            V: T.Tensor([batch, kv_tokens, kv_heads, head_dim], T.bfloat16),  # type: ignore
+            GradOutput: T.Tensor(
+                [batch, q_tokens, kv_heads, group_heads, head_dim], T.bfloat16
+            ),  # type: ignore
+            Indices: T.Tensor([batch, q_tokens, topk], T.int32),  # type: ignore
+            RowBlocks: T.Tensor([batch, q_tokens], T.int32),  # type: ignore
+            Lse: T.Tensor([batch, q_tokens, kv_heads, group_heads], T.float32),  # type: ignore
+            Delta: T.Tensor([batch, q_tokens, kv_heads, group_heads], T.float32),  # type: ignore
+            GradQ: T.Tensor(
+                [batch, q_tokens, kv_heads, group_heads, head_dim], T.bfloat16
+            ),  # type: ignore
+            GradK: T.Tensor(
+                [batch, dkv_splits, kv_tokens, kv_heads, head_dim], T.float32
+            ),  # type: ignore
+            GradV: T.Tensor(
+                [batch, dkv_splits, kv_tokens, kv_heads, head_dim], T.float32
+            ),  # type: ignore
+        ):
+            with T.Kernel(q_tokens, kv_heads, batch, threads=threads) as (
+                q_i,
+                kv_h,
+                b_i,
+            ):
+                q_shared = T.alloc_shared([group_heads, head_dim], T.bfloat16)
+                k_shared = T.alloc_shared([block_i, head_dim], T.bfloat16)
+                v_shared = T.alloc_shared([block_i, head_dim], T.bfloat16)
+                grad_out_shared = T.alloc_shared([group_heads, head_dim], T.bfloat16)
+                prob_shared = T.alloc_shared([group_heads, block_i], T.bfloat16)
+                grad_scores_shared = T.alloc_shared([group_heads, block_i], T.bfloat16)
+                grad_q_shared = T.alloc_shared([group_heads, head_dim], T.bfloat16)
+                grad_kv_shared = T.alloc_shared(
+                    [block_i // split_store, head_dim], T.float32
+                )
+                lse_shared = T.alloc_shared([group_heads], T.float32)
+                delta_shared = T.alloc_shared([group_heads], T.float32)
+
+                valid = T.alloc_fragment([block_i], "bool")
+                probabilities = T.alloc_fragment([group_heads, block_i], T.float32)
+                grad_probabilities = T.alloc_fragment([group_heads, block_i], T.float32)
+                grad_q = T.alloc_fragment([group_heads, head_dim], T.float32)
+                grad_kv = T.alloc_fragment([block_i, head_dim], T.float32)
+
+                T.copy(Q[b_i, q_i, kv_h, :, :], q_shared)
+                T.copy(GradOutput[b_i, q_i, kv_h, :, :], grad_out_shared)
+                T.copy(Lse[b_i, q_i, kv_h, :], lse_shared)
+                T.copy(Delta[b_i, q_i, kv_h, :], delta_shared)
+                T.clear(grad_q)
+
+                for block in T.Pipelined(RowBlocks[b_i, q_i], num_stages=num_stages):
+                    for i in T.Parallel(block_i):
+                        index = Indices[b_i, q_i, block * block_i + i]
+                        valid[i] = (index >= 0) & (index < kv_tokens - 1)
+                    for i, d in T.Parallel(block_i, head_dim):
+                        idx = Indices[b_i, q_i, block * block_i + i]
+                        k_shared[i, d] = K[b_i, idx, kv_h, d]
+                        v_shared[i, d] = V[b_i, idx, kv_h, d]
+                    for h, i in T.Parallel(group_heads, block_i):
+                        probabilities[h, i] = T.if_then_else(
+                            valid[i], 0, -T.infinity(T.float32)
+                        )
+                    T.gemm(
+                        q_shared,
+                        k_shared,
+                        probabilities,
+                        transpose_B=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                    )
+                    for h, i in T.Parallel(group_heads, block_i):
+                        probabilities[h, i] = T.if_then_else(
+                            valid[i] & (lse_shared[h] > -1e30),
+                            T.exp2(
+                                (probabilities[h, i] * scale - lse_shared[h]) * _LOG2_E
+                            ),
+                            0,
+                        )
+                    T.copy(probabilities, prob_shared)
+                    T.gemm(
+                        grad_out_shared,
+                        v_shared,
+                        grad_probabilities,
+                        transpose_B=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        clear_accum=True,
+                    )
+                    for h, i in T.Parallel(group_heads, block_i):
+                        grad_probabilities[h, i] = (
+                            probabilities[h, i]
+                            * (grad_probabilities[h, i] - delta_shared[h])
+                            * scale
+                        )
+                    T.copy(grad_probabilities, grad_scores_shared)
+
+                    # dQ += dS @ K
+                    T.gemm(
+                        grad_scores_shared,
+                        k_shared,
+                        grad_q,
+                        policy=T.GemmWarpPolicy.FullCol,
+                    )
+                    # dK = dS^T @ Q -> scatter immediately before reusing `grad_kv` for dV
+                    T.gemm(
+                        grad_scores_shared,
+                        q_shared,
+                        grad_kv,
+                        transpose_A=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        clear_accum=True,
+                    )
+                    for split in range(split_store):
+                        for i, d in T.Parallel(block_i, head_dim):
+                            if i < block_i // split_store:
+                                grad_kv_shared[i, d] = grad_kv[
+                                    i + split * (block_i // split_store), d
+                                ]
+                        for i, d in T.Parallel(block_i // split_store, head_dim):
+                            source = i + split * (block_i // split_store)
+                            idx = Indices[b_i, q_i, block * block_i + source]
+                            if (idx >= 0) & (idx < kv_tokens - 1):
+                                T.atomic_add(
+                                    GradK[b_i, q_i % dkv_splits, idx, kv_h, d],
+                                    grad_kv_shared[i, d],
+                                )
+                    # dV = P^T @ dO reusing `grad_kv` fragment
+                    T.gemm(
+                        prob_shared,
+                        grad_out_shared,
+                        grad_kv,
+                        transpose_A=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        clear_accum=True,
+                    )
+                    for split in range(split_store):
+                        for i, d in T.Parallel(block_i, head_dim):
+                            if i < block_i // split_store:
+                                grad_kv_shared[i, d] = grad_kv[
+                                    i + split * (block_i // split_store), d
+                                ]
+                        for i, d in T.Parallel(block_i // split_store, head_dim):
+                            source = i + split * (block_i // split_store)
+                            idx = Indices[b_i, q_i, block * block_i + source]
+                            if (idx >= 0) & (idx < kv_tokens - 1):
+                                T.atomic_add(
+                                    GradV[b_i, q_i % dkv_splits, idx, kv_h, d],
+                                    grad_kv_shared[i, d],
+                                )
+
+                T.copy(grad_q, grad_q_shared)
+                T.copy(grad_q_shared, GradQ[b_i, q_i, kv_h, :, :])
+
+        return main
+
+    return _backward_opt
 
 
-def _get_kernels(device: torch.device) -> tuple[Any, Any]:
+_KERNELS_BY_TARGET: dict[tuple[str, bool], tuple[Any, Any]] = {}
+
+
+def _get_kernels(device: torch.device, *, opt: bool = False) -> tuple[Any, Any]:
     target = _tilelang_target(device)
-    key = repr(target)
+    key = (repr(target), bool(opt))
     kernels = _KERNELS_BY_TARGET.get(key)
     if kernels is None:
         with _preserve_env():
-            kernels = (_build_forward(target), _build_backward(target))
+            if opt:
+                kernels = (_build_forward_opt(target), _build_backward_opt(target))
+            else:
+                kernels = (_build_forward(target), _build_backward(target))
         _KERNELS_BY_TARGET[key] = kernels
     return kernels
 
@@ -516,6 +850,21 @@ def _prepare_indices(
         )
         safe = torch.cat((safe, pad), dim=-1)
     return safe.contiguous()
+
+
+def _compute_row_blocks(
+    safe_idx: torch.Tensor, *, kv_len: int, block_i: int
+) -> torch.Tensor:
+    """Return `[B, S_q]` int32 count of leading blocks covering every valid slot (`0..num_blocks`)."""
+    bsz, q_len, topk = safe_idx.shape
+    num_blocks = int(topk) // int(block_i)
+    has_valid = (
+        (safe_idx < int(kv_len)).view(bsz, q_len, num_blocks, block_i).any(dim=-1)
+    )
+    block_ids = torch.arange(
+        1, num_blocks + 1, device=safe_idx.device, dtype=torch.int32
+    )
+    return (has_valid.to(torch.int32) * block_ids).max(dim=-1).values.contiguous()
 
 
 def _qsa_sparse_gqa_reference(
@@ -598,15 +947,29 @@ def forward_tilelang(
     ).contiguous()
     safe_idx = _prepare_indices(indices, kv_len=kv_len, block_multiple=_FWD_BLOCK_I)
 
-    fwd_fn, _ = _get_kernels(q.device)
+    use_opt = tilelang_qsa_opt_enabled()
+    fwd_fn, _ = _get_kernels(q.device, opt=use_opt)
     with _preserve_env():
-        out_pad, lse_pad = fwd_fn(
-            int(kernel_g),
-            int(head_dim),
-            int(safe_idx.shape[-1]),
-            float(scale),
-        )(q_pad, k_pad, v_pad, safe_idx)
+        if use_opt:
+            row_blocks = _compute_row_blocks(
+                safe_idx, kv_len=kv_len, block_i=_FWD_BLOCK_I
+            )
+            out_pad, lse_pad = fwd_fn(
+                int(kernel_g),
+                int(head_dim),
+                int(safe_idx.shape[-1]),
+                float(scale),
+            )(q_pad, k_pad, v_pad, safe_idx, row_blocks)
+        else:
+            out_pad, lse_pad = fwd_fn(
+                int(kernel_g),
+                int(head_dim),
+                int(safe_idx.shape[-1]),
+                float(scale),
+            )(q_pad, k_pad, v_pad, safe_idx)
     out = out_pad[:, :, :, :orig_g, :].reshape(bsz, q_len, num_q_heads, head_dim)
+    if out._base is not None:
+        out = out.clone()
     lse = lse_pad[:, :, :, :orig_g].contiguous()
     return out, lse, safe_idx
 
@@ -634,12 +997,13 @@ def backward_tilelang(
         q.view(bsz, q_len, num_kv_heads, group_size, head_dim)
     )
     kernel_g = int(q_pad.shape[-2])
-    out_pad, _ = _pad_group_heads(
-        output.view(bsz, q_len, num_kv_heads, group_size, head_dim)
-    )
     grad_out_pad, _ = _pad_group_heads(
         grad_output.view(bsz, q_len, num_kv_heads, group_size, head_dim)
     )
+    delta_unpad = (
+        output.view(bsz, q_len, num_kv_heads, group_size, head_dim).float()
+        * grad_output.view(bsz, q_len, num_kv_heads, group_size, head_dim).float()
+    ).sum(dim=-1)
     if kernel_g != orig_g:
         lse_pad = torch.cat(
             (
@@ -653,51 +1017,95 @@ def backward_tilelang(
             ),
             dim=-1,
         ).contiguous()
+        delta = torch.cat(
+            (
+                delta_unpad,
+                torch.zeros(
+                    (bsz, q_len, num_kv_heads, kernel_g - orig_g),
+                    device=delta_unpad.device,
+                    dtype=torch.float32,
+                ),
+            ),
+            dim=-1,
+        ).contiguous()
     else:
         lse_pad = lse.contiguous()
+        delta = delta_unpad.contiguous()
 
-    delta = (out_pad.float() * grad_out_pad.float()).sum(dim=-1).contiguous()
     k_pad = torch.cat(
         (k.contiguous(), k.new_zeros((bsz, 1, num_kv_heads, head_dim))), dim=1
     ).contiguous()
     v_pad = torch.cat(
         (v.contiguous(), v.new_zeros((bsz, 1, num_kv_heads, head_dim))), dim=1
     ).contiguous()
+
+    use_opt = tilelang_qsa_opt_enabled()
+    splits = _OPT_DKV_SPLITS if use_opt else _DKV_SPLITS
     grad_k = torch.zeros(
-        (bsz, _DKV_SPLITS, kv_len + 1, num_kv_heads, head_dim),
+        (bsz, splits, kv_len + 1, num_kv_heads, head_dim),
         device=k.device,
         dtype=torch.float32,
     )
     grad_v = torch.zeros(
-        (bsz, _DKV_SPLITS, kv_len + 1, num_kv_heads, head_dim),
+        (bsz, splits, kv_len + 1, num_kv_heads, head_dim),
         device=v.device,
         dtype=torch.float32,
     )
 
-    _, bwd_fn = _get_kernels(q.device)
+    _, bwd_fn = _get_kernels(q.device, opt=use_opt)
     with _preserve_env():
-        grad_q_pad = bwd_fn(
-            int(kernel_g),
-            int(head_dim),
-            int(safe_indices.shape[-1]),
-            float(scale),
-        )(
-            q_pad,
-            k_pad,
-            v_pad,
-            grad_out_pad,
-            safe_indices,
-            lse_pad,
-            delta,
-            grad_k,
-            grad_v,
-        )
-    grad_q = grad_q_pad[:, :, :, :orig_g, :].reshape(bsz, q_len, num_q_heads, head_dim)
-    return (
-        grad_q.contiguous(),
-        grad_k.sum(dim=1)[:, :-1].to(k.dtype).contiguous(),
-        grad_v.sum(dim=1)[:, :-1].to(v.dtype).contiguous(),
+        if use_opt:
+            row_blocks = _compute_row_blocks(
+                safe_indices, kv_len=kv_len, block_i=_BWD_BLOCK_I
+            )
+            grad_q_pad = bwd_fn(
+                int(kernel_g),
+                int(head_dim),
+                int(safe_indices.shape[-1]),
+                float(scale),
+            )(
+                q_pad,
+                k_pad,
+                v_pad,
+                grad_out_pad,
+                safe_indices,
+                row_blocks,
+                lse_pad,
+                delta,
+                grad_k,
+                grad_v,
+            )
+        else:
+            grad_q_pad = bwd_fn(
+                int(kernel_g),
+                int(head_dim),
+                int(safe_indices.shape[-1]),
+                float(scale),
+            )(
+                q_pad,
+                k_pad,
+                v_pad,
+                grad_out_pad,
+                safe_indices,
+                lse_pad,
+                delta,
+                grad_k,
+                grad_v,
+            )
+    grad_q = (
+        grad_q_pad[:, :, :, :orig_g, :]
+        .reshape(bsz, q_len, num_q_heads, head_dim)
+        .contiguous()
     )
+    if grad_q._base is not None:
+        grad_q = grad_q.clone()
+    if splits == 1:
+        dk = grad_k[:, 0, :-1].to(k.dtype).contiguous()
+        dv = grad_v[:, 0, :-1].to(v.dtype).contiguous()
+    else:
+        dk = grad_k.sum(dim=1)[:, :-1].to(k.dtype).contiguous()
+        dv = grad_v.sum(dim=1)[:, :-1].to(v.dtype).contiguous()
+    return grad_q, dk, dv
 
 
 class _QsaSparseGqaFn(torch.autograd.Function):
@@ -777,4 +1185,5 @@ __all__ = [
     "forward_tilelang",
     "install_tilelang_sm103_compat",
     "qsa_sparse_gqa",
+    "tilelang_qsa_opt_enabled",
 ]
