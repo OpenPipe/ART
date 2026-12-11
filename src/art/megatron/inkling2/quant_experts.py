@@ -5,7 +5,6 @@ from copy import copy
 from functools import partial
 import os
 from typing import Any, Literal, cast
-import weakref
 
 from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.utils import get_pg_size
@@ -27,78 +26,27 @@ from art.megatron.runtime.te_cutlass_grouped_gemm import (
 )
 
 INKLING2_QUANT_DEQUANT_MODE_ENV = "ART_INKLING2_QUANT_DEQUANT_MODE"
-QuantDequantMode = Literal["auto", "baseline", "coalesced", "cache"]
-_VALID_DEQUANT_MODES = frozenset({"auto", "baseline", "coalesced", "cache"})
-# Minimum HBM headroom to retain AFTER inserting a cached BF16 weight tensor.
-_BF16_CACHE_MIN_HEADROOM_BYTES = 32 * (1024**3)
-_BF16_CACHE_MIN_HEADROOM_FRAC = 0.30
-# Skip populating persistent BF16 cache on tiny memory-planner probe shapes.
-_BF16_CACHE_MIN_DISPATCHED_ROWS = 4096
-_ALL_QUANT_LINEARS: weakref.WeakSet[FrozenQuantGroupedLinear] = weakref.WeakSet()
+QuantDequantMode = Literal["coalesced", "baseline"]
+_VALID_DEQUANT_MODES = frozenset({"auto", "coalesced", "baseline"})
 
 
 def resolve_quant_dequant_mode(raw: str | None = None) -> QuantDequantMode:
     value = (
         (
-            os.environ.get(INKLING2_QUANT_DEQUANT_MODE_ENV, "auto")
+            os.environ.get(INKLING2_QUANT_DEQUANT_MODE_ENV, "coalesced")
             if raw is None
             else raw
         )
         .strip()
         .lower()
     )
-    if value in _VALID_DEQUANT_MODES:
-        return cast(QuantDequantMode, value)
+    if value in ("auto", "coalesced"):
+        return "coalesced"
+    if value == "baseline":
+        return "baseline"
     raise ValueError(
         f"{INKLING2_QUANT_DEQUANT_MODE_ENV} must be one of "
         f"{sorted(_VALID_DEQUANT_MODES)}, got {value!r}."
-    )
-
-
-def _available_cuda_bytes(device: torch.device) -> tuple[int, int]:
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    cached_free = max(
-        0,
-        int(torch.cuda.memory_reserved(device))
-        - int(torch.cuda.memory_allocated(device)),
-    )
-    return int(free_bytes) + cached_free, int(total_bytes)
-
-
-def _can_allocate_bf16_cache(device: torch.device, entry_bytes: int) -> bool:
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return False
-    avail, total = _available_cuda_bytes(device)
-    min_headroom = max(
-        _BF16_CACHE_MIN_HEADROOM_BYTES,
-        int(total * _BF16_CACHE_MIN_HEADROOM_FRAC),
-    )
-    return (avail - entry_bytes) >= min_headroom
-
-
-def clear_inkling2_bf16_weight_cache(device: torch.device | None = None) -> int:
-    """Release all cached dequantized BF16 expert weights (e.g. before 262K contexts)."""
-    freed = 0
-    for mod in list(_ALL_QUANT_LINEARS):
-        freed += mod.clear_bf16_cache(device=device)
-    return freed
-
-
-def _tensor_version_sig(
-    weight_q: Tensor,
-    scale: Tensor,
-    amax: Tensor | None,
-    denom: Tensor | None,
-) -> tuple[int, int, int, int, int, int, int, int]:
-    return (
-        int(weight_q.data_ptr()),
-        int(weight_q._version),
-        int(scale.data_ptr()),
-        int(scale._version),
-        0 if amax is None else int(amax.data_ptr()),
-        0 if amax is None else int(amax._version),
-        0 if denom is None else int(denom.data_ptr()),
-        0 if denom is None else int(denom._version),
     )
 
 
@@ -165,60 +113,6 @@ def _dequant_to_scratch(
     )
 
 
-def _resolve_dequantized_weight(
-    weight_q: Tensor,
-    scale: Tensor,
-    amax: Tensor | None,
-    denom: Tensor | None,
-    *,
-    quant_format: str,
-    out_features: int,
-    in_features: int,
-    m_splits: Sequence[int],
-    scratch_pool: StaticScratchPool,
-    owner: FrozenQuantGroupedLinear | None,
-    mode: QuantDequantMode,
-    dispatched_rows: int,
-) -> Tensor:
-    if mode == "baseline":
-        return _dequant_to_scratch(
-            weight_q,
-            scale,
-            amax,
-            denom,
-            quant_format=quant_format,
-            out_features=out_features,
-            in_features=in_features,
-            scratch_pool=scratch_pool,
-            m_splits=None,
-            coalesced=False,
-        )
-
-    if mode in ("auto", "cache") and owner is not None:
-        cached = owner._get_or_populate_bf16_cache(
-            weight_q,
-            scale,
-            amax,
-            denom,
-            allow_populate=dispatched_rows >= _BF16_CACHE_MIN_DISPATCHED_ROWS,
-        )
-        if cached is not None:
-            return cached
-
-    return _dequant_to_scratch(
-        weight_q,
-        scale,
-        amax,
-        denom,
-        quant_format=quant_format,
-        out_features=out_features,
-        in_features=in_features,
-        scratch_pool=scratch_pool,
-        m_splits=m_splits,
-        coalesced=True,
-    )
-
-
 class _FrozenQuantGroupedGemm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -233,16 +127,14 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
         out_features: int,
         m_splits: list[int],
         scratch_pool: StaticScratchPool,
-        owner: FrozenQuantGroupedLinear | None,
-        mode: QuantDequantMode,
+        coalesced: bool,
     ) -> Tensor:
         ctx.quant_format = quant_format
         ctx.in_features = in_features
         ctx.out_features = out_features
         ctx.m_splits = m_splits
         ctx.scratch_pool = scratch_pool
-        ctx.owner = owner
-        ctx.mode = mode
+        ctx.coalesced = coalesced
         if amax is not None and denom is not None:
             ctx.save_for_backward(weight_q, scale, amax, denom)
         else:
@@ -251,7 +143,7 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
         if x.shape[0] == 0 or not any(m_splits):
             return x.new_zeros((x.shape[0], out_features))
 
-        w_bf16 = _resolve_dequantized_weight(
+        w_bf16 = _dequant_to_scratch(
             weight_q,
             scale,
             amax,
@@ -259,11 +151,9 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
             quant_format=quant_format,
             out_features=out_features,
             in_features=in_features,
-            m_splits=m_splits,
             scratch_pool=scratch_pool,
-            owner=owner,
-            mode=mode,
-            dispatched_rows=int(x.shape[0]),
+            m_splits=m_splits,
+            coalesced=coalesced,
         )
         return grouped_gemm_bf16(x, w_bf16, m_splits, trans_w=True, grad=False)
 
@@ -287,12 +177,11 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
                 None,
                 None,
                 None,
-                None,
             )
         amax, denom = (
             (saved[2], saved[3]) if ctx.quant_format == "nvfp4" else (None, None)
         )
-        w_bf16 = _resolve_dequantized_weight(
+        w_bf16 = _dequant_to_scratch(
             weight_q,
             scale,
             amax,
@@ -300,18 +189,15 @@ class _FrozenQuantGroupedGemm(torch.autograd.Function):
             quant_format=ctx.quant_format,
             out_features=out_features,
             in_features=in_features,
-            m_splits=ctx.m_splits,
             scratch_pool=ctx.scratch_pool,
-            owner=ctx.owner,
-            mode=ctx.mode,
-            dispatched_rows=int(grad_out.shape[0]),
+            m_splits=ctx.m_splits,
+            coalesced=ctx.coalesced,
         )
         grad_x = grouped_gemm_bf16(
             grad_out.contiguous(), w_bf16, ctx.m_splits, trans_w=False, grad=True
         )
         return (
             grad_x,
-            None,
             None,
             None,
             None,
@@ -365,11 +251,6 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         self._scratch_pool = (
             scratch_pool if scratch_pool is not None else _GLOBAL_INKLING2_SCRATCH_POOL
         )
-        self._bf16_cache_tensor: Tensor | None = None
-        self._bf16_cache_sig: tuple[int, int, int, int, int, int, int, int] | None = (
-            None
-        )
-        _ALL_QUANT_LINEARS.add(self)
 
         if quant_format == "nvfp4":
             self._weight_q = torch.empty(
@@ -459,67 +340,12 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
             self._buffers[f"scale{idx}"] = s_view
             self._non_persistent_buffers_set.add(f"scale{idx}")
 
-    def clear_bf16_cache(self, *, device: torch.device | None = None) -> int:
-        cached = self._bf16_cache_tensor
-        if cached is None:
-            return 0
-        if device is not None and cached.device != device:
-            return 0
-        nbytes = int(cached.numel() * cached.element_size())
-        self._bf16_cache_tensor = None
-        self._bf16_cache_sig = None
-        return nbytes
-
-    def _get_or_populate_bf16_cache(
-        self,
-        weight_q: Tensor,
-        scale: Tensor,
-        amax: Tensor | None,
-        denom: Tensor | None,
-        *,
-        allow_populate: bool,
-    ) -> Tensor | None:
-        sig = _tensor_version_sig(weight_q, scale, amax, denom)
-        cached = self._bf16_cache_tensor
-        if cached is not None and self._bf16_cache_sig == sig:
-            return cached
-        if cached is not None:
-            self._bf16_cache_tensor = None
-            self._bf16_cache_sig = None
-        if not allow_populate or not weight_q.is_cuda:
-            return None
-        entry_bytes = self.num_gemms * self.out_features * self.in_features * 2
-        if not _can_allocate_bf16_cache(weight_q.device, entry_bytes):
-            return None
-        try:
-            buf = torch.empty(
-                (self.num_gemms, self.out_features, self.in_features),
-                dtype=torch.bfloat16,
-                device=weight_q.device,
-            )
-            if self.quant_format == "nvfp4":
-                assert amax is not None and denom is not None
-                dequant_nvfp4_3d_to_bf16(
-                    weight_q, scale, amax, denom, out=buf, m_splits=None, coalesced=True
-                )
-            else:
-                dequant_mxfp8_3d_to_bf16(
-                    weight_q, scale, out=buf, m_splits=None, coalesced=True
-                )
-        except torch.cuda.OutOfMemoryError:
-            self.clear_bf16_cache()
-            return None
-        self._bf16_cache_tensor = buf
-        self._bf16_cache_sig = sig
-        return buf
-
     def _relocate_storage(
         self,
         *,
         target_device: torch.device,
         materialize_from_meta: bool,
     ) -> None:
-        self.clear_bf16_cache()
         w_dtype, s_dtype = self._storage_dtypes()
         self._weight_q = _relocate_tensor(
             self._weight_q,
@@ -577,7 +403,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
         )
         if x.dtype != self.compute_dtype:
             x = x.to(self.compute_dtype)
-        mode = resolve_quant_dequant_mode()
+        coalesced = resolve_quant_dequant_mode() == "coalesced"
         out = _FrozenQuantGroupedGemm.apply(
             x,
             self._weight_q,
@@ -589,8 +415,7 @@ class FrozenQuantGroupedLinear(torch.nn.Module):
             self.out_features,
             splits,
             self._scratch_pool,
-            self,
-            mode,
+            coalesced,
         )
         return cast(Tensor, out), None
 
@@ -696,6 +521,5 @@ __all__ = [
     "FrozenQuantTEGroupedMLP",
     "INKLING2_QUANT_DEQUANT_MODE_ENV",
     "QuantDequantMode",
-    "clear_inkling2_bf16_weight_cache",
     "resolve_quant_dequant_mode",
 ]

@@ -122,29 +122,27 @@ _mxfp8_3d_kernel: Any = None
 _mxfp8_3d_baseline_kernel: Any = None
 
 
-def _pack_active_expert_masks(
+def _resolve_active_expert_ids(
     num_experts: int,
     m_splits: Sequence[int] | None,
-) -> tuple[bool, int, int, int, int]:
-    """Pack active expert flags (`m_splits[e] > 0`) into four 32-bit bitmasks.
+    *,
+    device: torch.device,
+) -> tuple[Tensor | None, int]:
+    """Return ``(active_ids_tensor, num_active)`` for sparse dispatches, or ``(None, num_experts)``.
 
-    Returns ``(use_mask, mask0, mask1, mask2, mask3)``. When ``use_mask`` is
-    ``False`` (no splits given, all experts active, or ``num_experts > 128``),
-    every expert is dequantized unconditionally.
+    When all experts are active (or ``m_splits`` is omitted), returns ``(None, num_experts)``
+    so the kernel launches directly over ``0..num_experts-1`` with zero H2D copy.
+    When a subset is active (for any ``num_experts``, including 192/384 on Small),
+    returns an ``int32`` tensor of active expert indices and launches only active slots.
     """
-    if m_splits is None or num_experts > 128 or len(m_splits) != num_experts:
-        return False, -1, -1, -1, -1
-    words = [0, 0, 0, 0]
-    active_count = 0
-    for idx, count in enumerate(m_splits):
-        if int(count) > 0:
-            words[idx >> 5] |= 1 << (idx & 31)
-            active_count += 1
-    if active_count == num_experts:
-        return False, -1, -1, -1, -1
-    # Convert to signed 32-bit ints for Triton tl.int32 scalar args.
-    signed = [w - (1 << 32) if w >= (1 << 31) else w for w in words]
-    return True, signed[0], signed[1], signed[2], signed[3]
+    if m_splits is None or len(m_splits) != num_experts:
+        return None, num_experts
+    active = [idx for idx, count in enumerate(m_splits) if int(count) > 0]
+    if len(active) == num_experts:
+        return None, num_experts
+    if not active:
+        return torch.empty((0,), dtype=torch.int32, device=device), 0
+    return torch.tensor(active, dtype=torch.int32, device=device), len(active)
 
 
 def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
@@ -181,29 +179,17 @@ def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
         amax_ptr,
         denom_ptr,
         out_ptr,
+        active_ids_ptr,
         n_rows_per_expert,
         k_half,
         k_scales,
         expert_pairs,
-        mask0,
-        mask1,
-        mask2,
-        mask3,
-        USE_ACTIVE_MASK: tl.constexpr,
+        USE_ACTIVE_IDS: tl.constexpr,
         BLOCK_PAIRS: tl.constexpr,
         SCALE_SHIFT: tl.constexpr,
     ):
-        expert_idx = tl.program_id(1)
-        if USE_ACTIVE_MASK:
-            word_idx = expert_idx >> 5
-            bit_idx = expert_idx & 31
-            word = tl.where(
-                word_idx == 0,
-                mask0,
-                tl.where(word_idx == 1, mask1, tl.where(word_idx == 2, mask2, mask3)),
-            )
-            if ((word >> bit_idx) & 1) == 0:
-                return
+        slot = tl.program_id(1)
+        expert_idx = tl.load(active_ids_ptr + slot) if USE_ACTIVE_IDS else slot
 
         pid_x = tl.program_id(0)
         e_i64 = expert_idx.to(tl.int64)
@@ -229,9 +215,8 @@ def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
 
         interleaved = tl.interleave(lo_val, hi_val)
         local_out_offs = pid_x * (2 * BLOCK_PAIRS) + tl.arange(0, 2 * BLOCK_PAIRS)
-        expert_pairs_i64 = expert_pairs.to(tl.int64)
-        out_mask = local_out_offs.to(tl.int64) < (expert_pairs_i64 * 2)
-        global_out_offs = e_i64 * (expert_pairs_i64 * 2) + local_out_offs.to(tl.int64)
+        out_mask = local_out_offs < (expert_pairs * 2)
+        global_out_offs = e_i64 * (expert_pairs * 2) + local_out_offs.to(tl.int64)
         tl.store(out_ptr + global_out_offs, interleaved, mask=out_mask)
 
     @triton.jit
@@ -277,29 +262,17 @@ def _ensure_triton_kernels() -> tuple[Any, Any, Any, Any]:
         weight_ptr,
         scale_ptr,
         out_ptr,
+        active_ids_ptr,
         n_rows_per_expert,
         k_cols,
         k_scales,
         expert_elems,
-        mask0,
-        mask1,
-        mask2,
-        mask3,
-        USE_ACTIVE_MASK: tl.constexpr,
+        USE_ACTIVE_IDS: tl.constexpr,
         BLOCK_ELEMS: tl.constexpr,
         SCALE_SHIFT: tl.constexpr,
     ):
-        expert_idx = tl.program_id(1)
-        if USE_ACTIVE_MASK:
-            word_idx = expert_idx >> 5
-            bit_idx = expert_idx & 31
-            word = tl.where(
-                word_idx == 0,
-                mask0,
-                tl.where(word_idx == 1, mask1, tl.where(word_idx == 2, mask2, mask3)),
-            )
-            if ((word >> bit_idx) & 1) == 0:
-                return
+        slot = tl.program_id(1)
+        expert_idx = tl.load(active_ids_ptr + slot) if USE_ACTIVE_IDS else slot
 
         pid_x = tl.program_id(0)
         e_i64 = expert_idx.to(tl.int64)
@@ -424,25 +397,26 @@ def dequant_nvfp4_3d_to_bf16(
             )
             return out
 
-        use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
+        active_ids, num_active = _resolve_active_expert_ids(
+            e, m_splits, device=packed_c.device
+        )
+        if num_active == 0:
+            return out
         expert_pairs = n_out * k_half
         block_pairs = 1024
-        grid_2d = ((expert_pairs + block_pairs - 1) // block_pairs, e)
+        grid_2d = ((expert_pairs + block_pairs - 1) // block_pairs, num_active)
         nvfp4_kernel[grid_2d](
             packed_c,
             scale_c,
             amax_c,
             denom_c,
             out,
+            active_ids if active_ids is not None else packed_c,
             n_out,
             k_half,
             int(scale_c.shape[2]),
             expert_pairs,
-            mask0,
-            mask1,
-            mask2,
-            mask3,
-            USE_ACTIVE_MASK=use_mask,
+            USE_ACTIVE_IDS=active_ids is not None,
             BLOCK_PAIRS=block_pairs,
             SCALE_SHIFT=_NVFP4_PAIRS_PER_BLOCK_SHIFT,
             num_warps=8,
@@ -506,23 +480,24 @@ def dequant_mxfp8_3d_to_bf16(
             )
             return out
 
-        use_mask, mask0, mask1, mask2, mask3 = _pack_active_expert_masks(e, m_splits)
+        active_ids, num_active = _resolve_active_expert_ids(
+            e, m_splits, device=weight_c.device
+        )
+        if num_active == 0:
+            return out
         expert_elems = n_out * k_in
         block_elems = 2048
-        grid_2d = ((expert_elems + block_elems - 1) // block_elems, e)
+        grid_2d = ((expert_elems + block_elems - 1) // block_elems, num_active)
         mxfp8_kernel[grid_2d](
             weight_c,
             scale_c,
             out,
+            active_ids if active_ids is not None else weight_c,
             n_out,
             k_in,
             int(scale_c.shape[2]),
             expert_elems,
-            mask0,
-            mask1,
-            mask2,
-            mask3,
-            USE_ACTIVE_MASK=use_mask,
+            USE_ACTIVE_IDS=active_ids is not None,
             BLOCK_ELEMS=block_elems,
             SCALE_SHIFT=_MXFP8_BLOCK_SHIFT,
             num_warps=8,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-import inspect
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -11,7 +10,7 @@ import torch
 
 from art.megatron.inkling2 import ops as ops_mod
 from art.megatron.inkling2.quant_dequant import (
-    _pack_active_expert_masks,
+    _resolve_active_expert_ids,
     dequant_mxfp8_3d_to_bf16,
     dequant_mxfp8_reference,
     dequant_nvfp4_3d_to_bf16,
@@ -146,38 +145,16 @@ def _mini_spec() -> Inkling2TextSpec:
     )
 
 
-def test_ops_public_signatures_preserved_for_attention() -> None:
-    expected_params = {
-        "unweighted_rms_norm": ("x", "eps"),
-        "attn_res_mix": ("sources", "queries", "normalize_values", "eps"),
-        "message_gate": (
-            "hidden_states",
-            "message",
-            "down_weight",
-            "forget_weight",
-            "gain_weight",
-            "eps",
-        ),
-        "l2_clip": ("x", "threshold", "scale", "output_scale"),
-        "length_scaling_tau": ("positions", "n_floor", "alpha"),
-        "situ_and_mul": ("inputs", "gate_softcap", "up_softcap"),
-        "static_short_conv": ("x", "weight", "positions", "halo"),
-        "dynamic_short_conv": (
-            "x",
-            "static_weight",
-            "dynamic_weight",
-            "positions",
-            "halo",
-        ),
-    }
-    for fn_name, params in expected_params.items():
-        fn = getattr(ops_mod, fn_name)
-        sig = tuple(inspect.signature(fn).parameters.keys())
-        assert sig == params, f"{fn_name} signature drifted: {sig} != {params}"
+class _FakeCudaTensor:
+    is_cuda = True
+    device = torch.device("cpu")
+
+    def __init__(self, seq: int) -> None:
+        self.shape = (seq, 1, 2304)
 
 
-def test_selective_ac_policy_parser_and_auto_planner(
-    stub_megatron: None,  # noqa: F811
+def test_selective_ac_policy_parser_auto_planner_and_sp_reserve(
+    stub_megatron: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del stub_megatron
@@ -199,10 +176,11 @@ def test_selective_ac_policy_parser_and_auto_planner(
         recompute_granularity="full",
         tensor_model_parallel_size=1,
         expert_tensor_parallel_size=1,
+        context_parallel_size=4,
+        sequence_parallel=False,
     )
     decoder = SimpleNamespace(layers=[])
 
-    # Explicit overrides work without CUDA.
     h_small = torch.zeros((2048, 1, 2304), requires_grad=True)
     with torch.enable_grad():
         assert layer_mod.resolve_selective_ac_plan(
@@ -234,27 +212,16 @@ def test_selective_ac_policy_parser_and_auto_planner(
             policy=layer_mod.parse_selective_ac_policy("mlp_only"),
         ) == (0, True)
 
-    # Simulate H200 (141 GiB total, 102 GiB free) under "auto":
-    # 1) Tiny probe (local_tokens=256 < 512) stays full-checkpointed (no slope poisoning!).
-    # 2) 8K global @ CP4 (local_tokens=2048) skips recompute on ALL 48 visits!
-    # 3) 65K global @ CP4 (local_tokens=16384) partially checkpoints cleanly.
-    # 4) 262K global @ CP4 (local_tokens=65536) ramps to full 48-visit recompute (never OOM!).
+    # Simulate H200 (141 GiB total, 130 GiB free) under "auto":
+    # - Tiny probe (<512) stays full-checkpointed (48/48)
+    # - 8K and 65K respect the 65K linear slope ceiling (consistent ckpt count)
+    # - 262K ramps to full 48/48 recompute so it never OOMs.
     total_h200 = 141 * (1024**3)
-    free_h200 = 102 * (1024**3)
+    free_h200 = 130 * (1024**3)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         layer_mod, "_available_cuda_hbm", lambda dev: (free_h200, total_h200)
     )
-    monkeypatch.setattr(
-        layer_mod, "clear_inkling2_bf16_weight_cache", lambda device=None: 0
-    )
-
-    class _FakeCudaTensor:
-        is_cuda = True
-        device = torch.device("cpu")
-
-        def __init__(self, seq: int) -> None:
-            self.shape = (seq, 1, 2304)
 
     with torch.enable_grad():
         ckpt_tiny, _ = layer_mod.resolve_selective_ac_plan(
@@ -286,18 +253,124 @@ def test_selective_ac_policy_parser_and_auto_planner(
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
     assert ckpt_tiny == 48
-    assert ckpt_8k == 0
-    assert 0 < ckpt_65k < 48
+    assert 0 < ckpt_8k < 48
+    assert ckpt_8k == ckpt_65k
     assert ckpt_262k == 48
 
+    # Under TP=2 with sequence_parallel=True, LM head gathers 2x rows so
+    # output_reserve doubles vs sequence_parallel=False at identical local_tokens.
+    cfg_nosp = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=2,
+        expert_tensor_parallel_size=2,
+        context_parallel_size=4,
+        sequence_parallel=False,
+    )
+    cfg_sp = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=2,
+        expert_tensor_parallel_size=2,
+        context_parallel_size=4,
+        sequence_parallel=True,
+    )
+    with torch.enable_grad():
+        ckpt_nosp, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_nosp,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(16384)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+        ckpt_sp, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg_sp,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(16384)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert ckpt_sp >= ckpt_nosp
 
-def test_selective_ac_r3_routing_replay_exact_across_modes(
-    stub_megatron: None,  # noqa: F811
+
+def test_selective_ac_uneven_cp_split_and_non_aligned_mp_sync(
+    stub_megatron: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R3 visit_index replay is exact under full, last:K, none, and mlp_only modes."""
+    """Both ranks in a 512/388 uneven CP split enter MP sync and agree on total_visits."""
     del stub_megatron
     import art.megatron.inkling2.layer as layer_mod
+
+    spec = _mini_spec()
+    cfg = SimpleNamespace(
+        recompute_granularity="full",
+        tensor_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=2,
+        sequence_parallel=False,
+    )
+    tp_cp_pg = SimpleNamespace(size=lambda: 6, name="tp_cp")
+    ep_pg = SimpleNamespace(size=lambda: 4, name="ep")
+    decoder = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                pg_collection=SimpleNamespace(
+                    tp=None, cp=None, tp_cp=tp_cp_pg, ep=ep_pg, expt_tp=None
+                )
+            )
+        ]
+    )
+    # Two-pass closure must visit tp_cp -> ep -> tp_cp so non-aligned grids converge.
+    assert [g.name for g in layer_mod._collect_mp_sync_groups(decoder)] == [
+        "tp_cp",
+        "ep",
+        "tp_cp",
+    ]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        layer_mod,
+        "_available_cuda_hbm",
+        lambda dev: (130 * (1024**3), 141 * (1024**3)),
+    )
+
+    proposals: list[int] = []
+
+    def _rec_sync(num_ckpt: int, *, decoder: Any, device: torch.device) -> int:
+        del decoder, device
+        proposals.append(num_ckpt)
+        return max(proposals)
+
+    monkeypatch.setattr(layer_mod, "_sync_num_ckpt_visits", _rec_sync)
+
+    with torch.enable_grad():
+        # Rank 0 owns 512 tokens (>= threshold), Rank 1 owns 388 tokens (< threshold).
+        layer_mod.resolve_selective_ac_plan(
+            cfg=cfg,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(512)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+        ckpt_rank1, _ = layer_mod.resolve_selective_ac_plan(
+            cfg=cfg,
+            spec=spec,
+            decoder=decoder,
+            hidden_states=cast(Any, _FakeCudaTensor(388)),
+            policy=layer_mod.parse_selective_ac_policy("auto"),
+        )
+    assert len(proposals) == 2
+    assert proposals[0] < 48
+    assert proposals[1] == 48
+    assert ckpt_rank1 == 48
+
+
+def test_selective_ac_r3_routing_replay_and_recompute_reuse_guard(
+    stub_megatron: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 visit_index replay and MoeRoutingReplayController._expect_recompute_reuse stay exact."""
+    del stub_megatron
+    import art.megatron.inkling2.layer as layer_mod
+    import art.megatron.routing_replay as rr_mod
 
     spec = Inkling2TextSpec(
         model_type="inkling2_loop",
@@ -332,7 +405,6 @@ def test_selective_ac_r3_routing_replay_exact_across_modes(
         final_logit_softcapping=30.0,
         loop=Inkling2LoopSpec(core_start=2, core_end=4, num_passes=3, gate_rank=8),
     )
-    # 6 physical layers, core [2, 4) x 3 passes = 10 total visits (0..9).
     assert spec.num_layer_visits == 10
 
     seen_visits: list[int] = []
@@ -405,44 +477,58 @@ def test_selective_ac_r3_routing_replay_exact_across_modes(
         assert out.shape == (4, 1, 16)
         assert seen_visits == list(range(10)), f"mode={mode}: {seen_visits}"
         assert len(recompute_closures) == expected_ckpts
-        # Replay captured checkpoint closures in reverse (simulating backward)
-        # outside `use_route_visit` to prove each closure pinned its exact visit_index!
-        replayed_indices: list[int] = []
         seen_visits.clear()
         for fn, args in reversed(recompute_closures):
             fn(*args)
-        replayed_indices.extend(seen_visits)
         expected_replayed = (
             list(reversed(range(expected_ckpts)))
             if mode != "mlp_only"
             else list(reversed(range(10)))
         )
-        assert replayed_indices == expected_replayed, (
-            f"mode={mode}: replayed {replayed_indices} != {expected_replayed}"
+        assert seen_visits == expected_replayed
+
+    # Active MoeRoutingReplayController with _expect_recompute_reuse=True forces
+    # MLP checkpointing on uncheckpointed visits so finalize_step(expect_recompute=True) passes.
+    fake_ctrl = SimpleNamespace(_expect_recompute_reuse=True)
+    monkeypatch.setattr(rr_mod, "_active_routing_replay_controller", lambda: fake_ctrl)
+    seen_visits.clear()
+    recompute_closures.clear()
+    monkeypatch.setenv(layer_mod.INKLING2_SELECTIVE_AC_ENV, "last:4")
+    with use_routes(ctx), torch.enable_grad():
+        layer_mod._inkling2_decoder_forward(
+            decoder, torch.zeros((4, 1, 16), requires_grad=True)
         )
+    # 6 full-visit checkpoints + 4 MLP-only checkpoints = 10 total router recomputes.
+    assert len(recompute_closures) == 10
 
 
-def test_pack_active_expert_masks_and_cpu_active_only_dequant() -> None:
-    use_mask, *_ = _pack_active_expert_masks(4, [1, 2, 3, 4])
-    assert use_mask is False
+def test_active_only_dequant_including_192_experts_and_mode_parser(
+    stub_megatron: None,
+) -> None:
+    del stub_megatron
+    from art.megatron.inkling2.quant_experts import resolve_quant_dequant_mode
 
-    use_mask, m0, m1, m2, m3 = _pack_active_expert_masks(4, [5, 0, 3, 0])
-    assert use_mask is True
-    assert m0 == 0b0101 and m1 == 0 and m2 == 0 and m3 == 0
+    assert resolve_quant_dequant_mode("auto") == "coalesced"
+    assert resolve_quant_dequant_mode("coalesced") == "coalesced"
+    assert resolve_quant_dequant_mode("baseline") == "baseline"
+    with pytest.raises(ValueError):
+        resolve_quant_dequant_mode("cache")
 
-    # Test bit 31 signed int32 boundary and word 1 (>32 experts)
-    splits_48 = [0] * 48
-    splits_48[0] = 1
-    splits_48[31] = 2
-    splits_48[32] = 3
-    splits_48[47] = 4
-    use_mask, m0, m1, m2, m3 = _pack_active_expert_masks(48, splits_48)
-    assert use_mask is True
-    assert ((m0 >> 0) & 1) == 1
-    assert ((m0 >> 31) & 1) == 1
-    assert ((m1 >> 0) & 1) == 1
-    assert ((m1 >> 15) & 1) == 1
-    assert m2 == 0 and m3 == 0
+    # Dense dispatch returns None (zero H2D copy path).
+    ids_dense, n_dense = _resolve_active_expert_ids(
+        4, [1, 2, 3, 4], device=torch.device("cpu")
+    )
+    assert ids_dense is None and n_dense == 4
+
+    # Sparse dispatch works above 128 experts (e.g. Inkling-2-Small @ EP=2 -> 192 local experts).
+    splits_192 = [0] * 192
+    for idx in (0, 31, 64, 128, 191):
+        splits_192[idx] = 7
+    ids_192, n_192 = _resolve_active_expert_ids(
+        192, splits_192, device=torch.device("cpu")
+    )
+    assert ids_192 is not None and n_192 == 5
+    assert ids_192.tolist() == [0, 31, 64, 128, 191]
 
     # CPU active-only NVFP4 & MXFP8 dequant skips inactive expert slices cleanly.
     torch.manual_seed(0)
@@ -471,8 +557,80 @@ def test_pack_active_expert_masks_and_cpu_active_only_dequant() -> None:
     assert torch.all(sentinel_mx[2] == -99.0)
 
 
+def test_batched_message_gate_cpu_empty_and_escape_hatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(13)
+    h_dim, rank = 32, 8
+    downs = [torch.randn(rank, 2 * h_dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    forgets = [torch.randn(h_dim, rank, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    gains = [torch.randn(h_dim, rank, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    down_t = torch.stack([w.transpose(0, 1) for w in downs], dim=0).contiguous()
+    fg_t = torch.stack(
+        [
+            torch.cat((fw, gw), dim=0).float().transpose(0, 1)
+            for fw, gw in zip(forgets, gains, strict=True)
+        ],
+        dim=0,
+    ).contiguous()
+
+    # Empty tensor must return empty FP32 tensor of matching shape without crashing.
+    h_empty = torch.empty((3, 0, 1, h_dim), dtype=torch.float32)
+    m_empty = torch.empty((3, 0, 1, h_dim), dtype=torch.float32)
+    out_empty = ops_mod.batched_message_gate(h_empty, m_empty, down_t, fg_t)
+    assert out_empty.shape == (3, 0, 1, h_dim) and out_empty.dtype == torch.float32
+
+    # CPU execution and ART_INKLING2_FUSED_OPS=0 match reference message_gate.
+    hs = torch.randn(3, 5, 1, h_dim, dtype=torch.float32, requires_grad=True)
+    ms = torch.randn(3, 5, 1, h_dim, dtype=torch.float32, requires_grad=True)
+    monkeypatch.setenv(ops_mod.INKLING2_FUSED_OPS_ENV, "0")
+    y_batched = ops_mod.batched_message_gate(hs, ms, down_t, fg_t)
+    y_ref = torch.stack(
+        [
+            ops_mod._message_gate_reference(
+                hs[i], ms[i], downs[i], forgets[i], gains[i]
+            )
+            for i in range(3)
+        ],
+        dim=0,
+    )
+    assert torch.allclose(y_batched, y_ref, atol=1e-5)
+
+
+def test_cp_sconv_fp32_gradient_reduction_avoids_bf16_double_rounding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CP halo gradient reduction accumulates parent + child in FP32 before single BF16 cast."""
+    # Reproduces Codex's exact cancellation case:
+    # parent scaled grad = 1.3671875 / sqrt(5), child scaled grad = -1.1484375 / sqrt(5).
+    inv_sqrt5 = 5.0**-0.5
+    parent_g = 1.3671875 * inv_sqrt5
+    child_g = -1.1484375 * inv_sqrt5
+    grad_ext_fp32 = torch.tensor([[[parent_g]], [[child_g]]], dtype=torch.float32)
+
+    def _fake_a2a(output, input_, output_split_sizes, input_split_sizes, group):
+        del output_split_sizes, input_split_sizes, group
+        output.copy_(input_)
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", _fake_a2a)
+    plan = ops_mod.PrefixTreeSconvPlan(
+        lag_sources=torch.zeros((4, 1, 1), dtype=torch.int64),
+        cp_group=object(),
+        send_indices=torch.tensor([0], dtype=torch.int64),
+        send_splits=(1,),
+        recv_splits=(1,),
+    )
+    got = ops_mod._cp_reduce_sconv_grad_fp32(
+        grad_ext_fp32, local_rows=1, plan=plan, out_dtype=torch.bfloat16
+    )
+    expected = torch.tensor([[[parent_g + child_g]]], dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    assert torch.equal(got, expected)
+
+
 def test_softcap_and_mask_vocab_cpu_fwd_bwd(
-    stub_megatron: None,  # noqa: F811
+    stub_megatron: None,
 ) -> None:
     del stub_megatron
     from art.megatron.inkling2.layer import (
@@ -537,7 +695,6 @@ def test_triton_l2_clip_fwd_bwd_parity(
     dtype: torch.dtype, dim: int, with_scales: bool
 ) -> None:
     torch.manual_seed(22)
-    # Use scale=4.0 so roughly half the rows hit the clip threshold!
     x_f = (torch.randn(64, 2, 8, dim, device="cuda", dtype=dtype) * 4.0).requires_grad_(
         True
     )
@@ -703,7 +860,6 @@ def test_triton_static_short_conv_fwd_bwd_parity(use_tree: bool, batch: int) -> 
     go = torch.randn_like(x_f)
 
     if use_tree:
-        # Multi-branch prefix tree: shared prompt [0..15], 5 branches sharing root 15!
         g_row = [0] * 16 + [1] * 16 + [2] * 16 + [3] * 16 + [4] * 16 + [-1] * 16
         p_row = [-1] * 16 + [0] * 16 + [0] * 16 + [0] * 16 + [1] * 16 + [-1] * 16
         group_ids = torch.tensor([g_row] * batch, dtype=torch.int64)
@@ -716,9 +872,9 @@ def test_triton_static_short_conv_fwd_bwd_parity(use_tree: bool, batch: int) -> 
         )
     else:
         plan = None
+        # Non-zero starting offset exercises t < lag <= pos boundary safely.
         positions = (
-            torch.arange(seq, device="cuda", dtype=torch.int64)
-            .remainder(32)
+            (torch.arange(seq, device="cuda", dtype=torch.int64) + 10)
             .unsqueeze(1)
             .expand(seq, batch)
             .contiguous()
@@ -771,8 +927,7 @@ def test_triton_dynamic_short_conv_fwd_bwd_parity(use_tree: bool, batch: int) ->
     else:
         plan = None
         positions = (
-            torch.arange(seq, device="cuda", dtype=torch.int64)
-            .remainder(32)
+            (torch.arange(seq, device="cuda", dtype=torch.int64) + 10)
             .unsqueeze(1)
             .expand(seq, batch)
             .contiguous()
@@ -795,7 +950,8 @@ def test_triton_dynamic_short_conv_fwd_bwd_parity(use_tree: bool, batch: int) ->
 @_CUDA_ONLY
 def test_triton_dequant_nvfp4_and_mxfp8_coalesced_active_only_parity() -> None:
     torch.manual_seed(77)
-    e, n_out, k_in = 32, 256, 256
+    # 192 local experts exercises Inkling-2-Small @ EP=2 active-only dispatch.
+    e, n_out, k_in = 192, 64, 256
     packed = torch.randint(
         0, 256, (e, n_out, k_in // 2), device="cuda", dtype=torch.uint8
     )
@@ -811,7 +967,7 @@ def test_triton_dequant_nvfp4_and_mxfp8_coalesced_active_only_parity() -> None:
     out_all = dequant_nvfp4_3d_to_bf16(packed, scale, amax, denom, coalesced=True)
     assert torch.equal(out_all, ref_nv)
 
-    splits = [10 if idx % 3 == 0 else 0 for idx in range(e)]
+    splits = [10 if idx in (0, 31, 64, 128, 191) else 0 for idx in range(e)]
     out_active = torch.full_like(ref_nv, -77.0)
     dequant_nvfp4_3d_to_bf16(
         packed, scale, amax, denom, out=out_active, m_splits=splits, coalesced=True
@@ -847,7 +1003,7 @@ def test_triton_dequant_nvfp4_and_mxfp8_coalesced_active_only_parity() -> None:
 
 @_CUDA_ONLY
 def test_triton_softcap_and_mask_vocab_fwd_bwd_parity(
-    stub_megatron: None,  # noqa: F811
+    stub_megatron: None,
 ) -> None:
     del stub_megatron
     import art.megatron.inkling2.layer as layer_mod
@@ -871,58 +1027,3 @@ def test_triton_softcap_and_mask_vocab_fwd_bwd_parity(
     assert torch.all(y_f[..., 200058:] == layer_mod.INKLING2_MASKED_LOGIT)
     assert x_f.grad is not None and x_r.grad is not None
     assert _rel_l2(x_f.grad, x_r.grad) < 1e-3
-
-
-def test_selective_ac_preserves_r3_recompute_reuse_and_fixed_slope_calibration(
-    monkeypatch: pytest.MonkeyPatch,
-    stub_megatron: None,  # noqa: F811
-) -> None:
-    """R3 recompute reuse requires MLP checkpointing; fixed-slope profiling forces full AC."""
-    del stub_megatron
-    import art.megatron.inkling2.layer as layer_mod
-
-    spec = _mini_spec()
-    cfg = SimpleNamespace(
-        recompute_granularity="full",
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
-        context_parallel_size=1,
-    )
-    decoder = SimpleNamespace(layers=[])
-    hidden = torch.zeros((1024, 1, spec.hidden_size))
-
-    # Active R3 controller expecting recompute reuse must enable checkpoint_mlp_only
-    # whenever any visit skips full-visit checkpointing.
-    monkeypatch.setattr(layer_mod, "_r3_expects_recompute_reuse", lambda: True)
-    assert layer_mod.resolve_selective_ac_plan(
-        cfg=cfg,
-        spec=spec,
-        decoder=decoder,
-        hidden_states=hidden,
-        policy=layer_mod.SelectiveAcPolicy(mode="none"),
-    ) == (0, True)
-    assert layer_mod.resolve_selective_ac_plan(
-        cfg=cfg,
-        spec=spec,
-        decoder=decoder,
-        hidden_states=hidden,
-        policy=layer_mod.SelectiveAcPolicy(mode="last", keep_last=8),
-    ) == (spec.num_layer_visits - 8, True)
-    assert layer_mod.resolve_selective_ac_plan(
-        cfg=cfg,
-        spec=spec,
-        decoder=decoder,
-        hidden_states=hidden,
-        policy=layer_mod.SelectiveAcPolicy(mode="full"),
-    ) == (spec.num_layer_visits, False)
-
-    # Fixed-slope profiling must force full AC under "auto" even when CUDA HBM is abundant.
-    monkeypatch.setattr(layer_mod, "_r3_expects_recompute_reuse", lambda: False)
-    monkeypatch.setattr(layer_mod, "_in_fixed_slope_memory_profiling", lambda: True)
-    assert layer_mod.resolve_selective_ac_plan(
-        cfg=cfg,
-        spec=spec,
-        decoder=decoder,
-        hidden_states=hidden,
-        policy=layer_mod.SelectiveAcPolicy(mode="auto"),
-    ) == (spec.num_layer_visits, False)

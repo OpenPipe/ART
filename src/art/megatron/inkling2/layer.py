@@ -20,11 +20,8 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_layer import TransformerLayer
 import torch
 from torch import Tensor, nn
-import torch.nn.functional as F
 
 from art.megatron.inkling2.ops import (
-    _FusedMessageGateBlend,
-    _FusedPairRmsNormCat,
     attn_res_mix,
     batched_message_gate,
     inkling2_fused_ops_enabled,
@@ -33,7 +30,6 @@ from art.megatron.inkling2.ops import (
     static_short_conv,
 )
 from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
-from art.megatron.inkling2.quant_experts import clear_inkling2_bf16_weight_cache
 from art.megatron.inkling2.spec import (
     Inkling2TextSpec,
     require_inkling2_spec,
@@ -48,8 +44,12 @@ INKLING2_MASKED_LOGIT = -1e30
 INKLING2_SELECTIVE_AC_ENV = "ART_INKLING2_SELECTIVE_AC"
 INKLING2_FUSED_SOFTCAP_ENV = "ART_INKLING2_FUSED_SOFTCAP"
 # Minimum local tokens before "auto" selective AC skips recompute (guards tiny
-# memory-planner probe shapes against activation-slope inflation).
+# ladder probes against fixed-cost slope inflation).
 _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS = 512
+# Target local-token horizon (65K global @ CP4) used to cap per-token activation
+# slope so TrainerRank's linear memory model never over-predicts OOM on 65K packs.
+_SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS = 16384
+_SELECTIVE_AC_FULL_RECOMPUTE_BASE_BYTES_PER_TOK = 1_200_000
 _SELECTIVE_AC_MIN_SAFETY_BYTES = 16 * (1024**3)
 _SELECTIVE_AC_SAFETY_FRAC = 0.15
 
@@ -118,9 +118,8 @@ def _available_cuda_hbm(device: torch.device) -> tuple[int, int]:
     return int(free_bytes) + cached_free, int(total_bytes)
 
 
-def _estimate_visit_activation_bytes(
+def _estimate_visit_activation_bytes_per_tok(
     *,
-    local_tokens: int,
     spec: Inkling2TextSpec,
     tp_size: int,
     etp_size: int,
@@ -128,68 +127,68 @@ def _estimate_visit_activation_bytes(
     fused_ops: bool = True,
     mlp_checkpointed: bool = False,
 ) -> int:
-    """Calibrated per-visit uncheckpointed activation footprint in bytes.
-
-    Calibrated against live 4xH200 Inkling-2-Mini (CP=4, EP=4, T=65536) where
-    each uncheckpointed visit averages ~6.5 GiB (fused ops) / ~9.2 GiB (eager).
-    """
+    """Calibrated per-visit uncheckpointed activation footprint per local token."""
     h = int(spec.hidden_size)
     hq_local = max(1, int(spec.num_attention_heads) // max(1, tp_size))
     hkv_local = max(1, int(spec.num_key_value_heads) // max(1, tp_size))
     d = int(spec.head_dim)
     inter_local = max(1, int(spec.moe_intermediate_size) // max(1, etp_size))
     topk = int(spec.num_experts_per_tok)
-    # Attention + norms + AttnRes + sconv + CP KV gather buffers.
-    attn_bytes_per_tok = (
+    attn_bytes = (
         28 * h + 14 * hq_local * d + (8 + 2 * max(1, cp_size)) * hkv_local * d
     ) * 2
-    # MoE MLP (HybridEP dispatch/combine, SiTU inputs, grouped LoRA saved tensors).
-    moe_bytes_per_tok = 0 if mlp_checkpointed else topk * (4 * h + 4 * inter_local) * 2
-    loop_extra_per_tok = (8 * h * 2) if spec.is_looped else 0
-    bytes_per_tok = attn_bytes_per_tok + moe_bytes_per_tok + loop_extra_per_tok
+    moe_bytes = 0 if mlp_checkpointed else topk * (4 * h + 4 * inter_local) * 2
+    loop_extra = (8 * h * 2) if spec.is_looped else 0
+    bytes_per_tok = attn_bytes + moe_bytes + loop_extra
     if not fused_ops:
         bytes_per_tok = int(bytes_per_tok * 1.45)
-    return int(local_tokens) * bytes_per_tok
+    return bytes_per_tok
 
 
 def _r3_expects_recompute_reuse() -> bool:
-    """Return True when active MoeRoutingReplayController enforces recompute reuse."""
-    try:
-        from art.megatron.routing_replay import _active_routing_replay_controller
-    except Exception:
-        return False
+    """Return True when an active MoeRoutingReplayController enforces recompute reuse."""
+    from art.megatron.routing_replay import _active_routing_replay_controller
+
     ctrl = _active_routing_replay_controller()
     return ctrl is not None and bool(getattr(ctrl, "_expect_recompute_reuse", False))
 
 
-def _in_fixed_slope_memory_profiling() -> bool:
-    """Return True when TrainerRank is collecting fixed-slope memory profiles."""
-    try:
-        from art.trainer_rank._memory import _FIXED_SLOPE_PROFILES
-    except Exception:
-        return False
-    return bool(_FIXED_SLOPE_PROFILES.get())
-
-
-def _collect_mp_groups(decoder: Any) -> tuple[Any, ...]:
+def _collect_mp_sync_groups(decoder: Any) -> tuple[Any, ...]:
+    """Return ordered model-parallel groups whose transitive MAX covers TP/CP/EP/ETP."""
     layers = getattr(decoder, "layers", ())
     if not layers:
         return ()
     pg_collection = getattr(layers[0], "pg_collection", None)
     if pg_collection is None:
         return ()
-    seen: set[int] = set()
-    groups: list[Any] = []
-    for attr in ("tp", "cp", "ep", "expt_tp"):
+
+    def _active(attr: str) -> Any | None:
         pg = getattr(pg_collection, attr, None)
-        if pg is not None and id(pg) not in seen:
-            try:
-                if int(pg.size()) > 1:
-                    seen.add(id(pg))
-                    groups.append(pg)
-            except Exception:
-                continue
-    return tuple(groups)
+        if pg is not None and hasattr(pg, "size") and int(pg.size()) > 1:
+            return pg
+        return None
+
+    tp_cp_pg = _active("tp_cp")
+    primary: list[Any] = []
+    if tp_cp_pg is not None:
+        primary.append(tp_cp_pg)
+    else:
+        for attr in ("tp", "cp"):
+            pg = _active(attr)
+            if pg is not None and all(id(pg) != id(g) for g in primary):
+                primary.append(pg)
+
+    ep_groups: list[Any] = []
+    for attr in ("ep", "expt_tp"):
+        pg = _active(attr)
+        if pg is not None and all(id(pg) != id(g) for g in (*primary, *ep_groups)):
+            ep_groups.append(pg)
+
+    if not ep_groups:
+        return tuple(primary)
+    # Two-pass closure (primary -> ep -> primary) spreads MAX across non-aligned
+    # TPxCP vs EP grids so every collective partner gets the identical count.
+    return (*primary, *ep_groups, *primary)
 
 
 def _sync_num_ckpt_visits(
@@ -200,7 +199,7 @@ def _sync_num_ckpt_visits(
 ) -> int:
     if not torch.distributed.is_initialized():
         return num_ckpt
-    groups = _collect_mp_groups(decoder)
+    groups = _collect_mp_sync_groups(decoder)
     if not groups:
         return num_ckpt
     val = torch.tensor([num_ckpt], dtype=torch.int64, device=device)
@@ -231,43 +230,7 @@ def resolve_selective_ac_plan(
         return 0, False
 
     pol = parse_selective_ac_policy() if policy is None else policy
-    local_tokens = int(hidden_states.shape[0]) * int(hidden_states.shape[1])
-    tp_size = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
-    etp_size = max(
-        1, int(getattr(cfg, "expert_tensor_parallel_size", None) or tp_size or 1)
-    )
-    cp_size = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
     r3_recompute = _r3_expects_recompute_reuse()
-
-    # Evict persistent BF16 expert cache when HBM is tight under ANY AC policy
-    # (including explicit "full") so long-context 262K steps never OOM.
-    avail_bytes = 0
-    total_bytes = 0
-    safety_margin = 0
-    output_reserve = 0
-    bytes_per_visit = 1
-    if hidden_states.is_cuda and torch.cuda.is_available():
-        device = hidden_states.device
-        bytes_per_visit = _estimate_visit_activation_bytes(
-            local_tokens=local_tokens,
-            spec=spec,
-            tp_size=tp_size,
-            etp_size=etp_size,
-            cp_size=cp_size,
-            fused_ops=inkling2_fused_ops_enabled(),
-            mlp_checkpointed=r3_recompute,
-        )
-        avail_bytes, total_bytes = _available_cuda_hbm(device)
-        safety_margin = max(
-            _SELECTIVE_AC_MIN_SAFETY_BYTES,
-            int(total_bytes * _SELECTIVE_AC_SAFETY_FRAC),
-        )
-        local_vocab = max(1, int(spec.vocab_size) // tp_size)
-        output_reserve = local_tokens * local_vocab * 4
-        if avail_bytes < safety_margin + output_reserve + 2 * bytes_per_visit:
-            freed = clear_inkling2_bf16_weight_cache(device=device)
-            if freed > 0:
-                avail_bytes, total_bytes = _available_cuda_hbm(device)
 
     if pol.mode == "full":
         return total_visits, False
@@ -280,21 +243,59 @@ def resolve_selective_ac_plan(
         return 0, True
 
     # mode == "auto"
-    if (
-        local_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS
-        or _in_fixed_slope_memory_profiling()
-        or not hidden_states.is_cuda
-        or not torch.cuda.is_available()
-    ):
+    if not hidden_states.is_cuda or not torch.cuda.is_available():
         return total_visits, False
 
-    # Reserve 1 extra visit for backward recompute scratch when any visit is ckpt'd.
-    budget = max(0, avail_bytes - safety_margin - output_reserve - bytes_per_visit)
-    keep_uncheckpointed = min(total_visits, int(budget // max(1, bytes_per_visit)))
-    num_ckpt = total_visits - keep_uncheckpointed
-    synced_ckpt = _sync_num_ckpt_visits(
-        num_ckpt, decoder=decoder, device=hidden_states.device
-    )
+    device = hidden_states.device
+    local_tokens = int(hidden_states.shape[0]) * int(hidden_states.shape[1])
+    if local_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS:
+        # Propose full recompute on tiny shapes but still participate in MP sync
+        # so ranks with uneven CP/DP splits never deadlock on collective mismatch.
+        local_num_ckpt = total_visits
+    else:
+        tp_size = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
+        etp_size = max(
+            1, int(getattr(cfg, "expert_tensor_parallel_size", None) or tp_size or 1)
+        )
+        cp_size = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
+        sp = bool(getattr(cfg, "sequence_parallel", False))
+        bytes_per_visit_per_tok = _estimate_visit_activation_bytes_per_tok(
+            spec=spec,
+            tp_size=tp_size,
+            etp_size=etp_size,
+            cp_size=cp_size,
+            fused_ops=inkling2_fused_ops_enabled(),
+            mlp_checkpointed=r3_recompute,
+        )
+        bytes_per_visit = max(1, local_tokens * bytes_per_visit_per_tok)
+        avail_bytes, total_bytes = _available_cuda_hbm(device)
+        safety_margin = max(
+            _SELECTIVE_AC_MIN_SAFETY_BYTES,
+            int(total_bytes * _SELECTIVE_AC_SAFETY_FRAC),
+        )
+        local_vocab = max(1, int(spec.vocab_size) // tp_size)
+        lm_head_tokens = local_tokens * tp_size if sp else local_tokens
+        output_reserve = lm_head_tokens * local_vocab * 4
+
+        # Reserve 1 extra visit for backward recompute scratch when any visit is ckpt'd.
+        budget = max(0, avail_bytes - safety_margin - output_reserve - bytes_per_visit)
+        keep_by_hbm = int(budget // bytes_per_visit)
+
+        # Cap per-token slope to fit a 65K-packed horizon (16K local tokens @ CP4)
+        # so TrainerRank's linear memory model never over-predicts OOM at 65K.
+        usable_hbm = max(0, avail_bytes - safety_margin)
+        lm_head_per_tok = (tp_size if sp else 1) * local_vocab * 4
+        max_extra_per_tok = max(
+            0.0,
+            usable_hbm / _SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS
+            - _SELECTIVE_AC_FULL_RECOMPUTE_BASE_BYTES_PER_TOK
+            - lm_head_per_tok,
+        )
+        keep_by_slope = int(max_extra_per_tok // max(1, bytes_per_visit_per_tok))
+        keep_uncheckpointed = min(total_visits, keep_by_hbm, keep_by_slope)
+        local_num_ckpt = total_visits - keep_uncheckpointed
+
+    synced_ckpt = _sync_num_ckpt_visits(local_num_ckpt, decoder=decoder, device=device)
     return synced_ckpt, (r3_recompute and synced_ckpt < total_visits)
 
 
@@ -318,27 +319,20 @@ def _ensure_softcap_kernels() -> dict[str, Any]:
     def _softcap_mask_fwd_kernel(
         in_ptr,
         out_ptr,
-        n_rows,
         local_vocab,
         valid_cols,
         softcap,
-        inv_softcap,
         mask_value,
         HAS_SOFTCAP: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
-        if row >= n_rows:
-            return
         cols = pid_v * BLOCK_V + tl.arange(0, BLOCK_V).to(tl.int64)
         in_bounds = cols < local_vocab
         row_off = row * local_vocab + cols
         x = tl.load(in_ptr + row_off, mask=in_bounds, other=0.0).to(tl.float32)
-        if HAS_SOFTCAP:
-            y = softcap * libdevice.tanh(tl.div_rn(x, softcap))
-        else:
-            y = x
+        y = softcap * libdevice.tanh(tl.div_rn(x, softcap)) if HAS_SOFTCAP else x
         y = tl.where(cols < valid_cols, y, mask_value)
         tl.store(out_ptr + row_off, y, mask=in_bounds)
 
@@ -347,7 +341,6 @@ def _ensure_softcap_kernels() -> dict[str, Any]:
         in_ptr,
         grad_out_ptr,
         grad_in_ptr,
-        n_rows,
         local_vocab,
         valid_cols,
         softcap,
@@ -356,8 +349,6 @@ def _ensure_softcap_kernels() -> dict[str, Any]:
     ):
         row = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
-        if row >= n_rows:
-            return
         cols = pid_v * BLOCK_V + tl.arange(0, BLOCK_V).to(tl.int64)
         in_bounds = cols < local_vocab
         row_off = row * local_vocab + cols
@@ -370,7 +361,9 @@ def _ensure_softcap_kernels() -> dict[str, Any]:
             dx = dout
         dx = tl.where(cols < valid_cols, dx, 0.0)
         tl.store(
-            grad_in_ptr + row_off, dx.to(grad_in_ptr.dtype.element_ty), mask=in_bounds
+            grad_in_ptr + row_off,
+            dx.to(grad_in_ptr.dtype.element_ty),
+            mask=in_bounds,
         )
 
     _SOFTCAP_KERNELS = {
@@ -403,11 +396,9 @@ class _FusedSoftcapAndMaskVocab(torch.autograd.Function):
             kernels["fwd"][grid](
                 inp,
                 out,
-                n_rows,
                 local_vocab,
                 int(valid_cols),
                 float(softcap),
-                1.0 / float(softcap) if has_softcap else 0.0,
                 float(mask_value),
                 HAS_SOFTCAP=has_softcap,
                 BLOCK_V=block_v,
@@ -438,7 +429,6 @@ class _FusedSoftcapAndMaskVocab(torch.autograd.Function):
                 inp,
                 go,
                 grad_in,
-                n_rows,
                 local_vocab,
                 ctx.valid_cols,
                 ctx.softcap,
@@ -513,49 +503,8 @@ class Inkling2MessageGate(nn.Module):
         )
         for p in (self.down_weight, self.forget_weight, self.gain_weight):
             setattr(p, "sequence_parallel", True)
-        self._fg_weight_fp32_cache: tuple[tuple[int, int, int, int], Tensor] | None = (
-            None
-        )
-
-    def _get_fg_weight_fp32(self) -> Tensor:
-        if self.forget_weight.requires_grad or self.gain_weight.requires_grad:
-            return torch.cat((self.forget_weight, self.gain_weight), dim=0).float()
-        sig = (
-            int(self.forget_weight.data_ptr()),
-            int(self.forget_weight._version),
-            int(self.gain_weight.data_ptr()),
-            int(self.gain_weight._version),
-        )
-        cached = self._fg_weight_fp32_cache
-        if cached is not None and cached[0] == sig:
-            return cached[1]
-        fg_w = (
-            torch.cat((self.forget_weight, self.gain_weight), dim=0)
-            .float()
-            .contiguous()
-        )
-        self._fg_weight_fp32_cache = (sig, fg_w)
-        return fg_w
 
     def forward(self, hidden_states: Tensor, message: Tensor) -> Tensor:
-        if (
-            inkling2_fused_ops_enabled()
-            and hidden_states.is_cuda
-            and message.is_cuda
-            and hidden_states.numel() > 0
-        ):
-            gate_in = cast(
-                Tensor,
-                _FusedPairRmsNormCat.apply(
-                    hidden_states, message, self.down_weight.dtype, self.eps
-                ),
-            )
-            g_hidden = F.linear(gate_in, self.down_weight).float()
-            fg_logits = F.linear(g_hidden, self._get_fg_weight_fp32())
-            return cast(
-                Tensor,
-                _FusedMessageGateBlend.apply(hidden_states, message, fg_logits),
-            )
         return message_gate(
             hidden_states,
             message,
@@ -693,34 +642,10 @@ class Inkling2TransformerLayer(TransformerLayer):
             self.controller_k = None
             self.controller_v = None
             self.controller_mlp = None
-        self._qkv_ctrl_cache: tuple[tuple[int, ...], Tensor, Tensor] | None = None
 
     def _get_batched_qkv_controller_weights(self) -> tuple[Tensor, Tensor]:
         ctrls = (self.controller_attn, self.controller_k, self.controller_v)
         assert ctrls[0] is not None and ctrls[1] is not None and ctrls[2] is not None
-        params = tuple(
-            p for c in ctrls for p in (c.down_weight, c.forget_weight, c.gain_weight)
-        )
-        any_grad = any(p.requires_grad for p in params)
-        if not any_grad:
-            sig = tuple(v for p in params for v in (int(p.data_ptr()), int(p._version)))
-            cached = self._qkv_ctrl_cache
-            if cached is not None and cached[0] == sig:
-                return cached[1], cached[2]
-            down_t = torch.stack(
-                [c.down_weight.transpose(0, 1) for c in ctrls], dim=0
-            ).contiguous()
-            fg_t = torch.stack(
-                [
-                    torch.cat((c.forget_weight, c.gain_weight), dim=0)
-                    .float()
-                    .transpose(0, 1)
-                    for c in ctrls
-                ],
-                dim=0,
-            ).contiguous()
-            self._qkv_ctrl_cache = (sig, down_t, fg_t)
-            return down_t, fg_t
         down_t = torch.stack(
             [c.down_weight.transpose(0, 1) for c in ctrls], dim=0
         ).contiguous()
@@ -831,7 +756,11 @@ class Inkling2TransformerLayer(TransformerLayer):
                 and self.controller_v is not None
                 and self.controller_mlp is not None
             )
-            if inkling2_fused_ops_enabled() and hidden_states.is_cuda:
+            if (
+                inkling2_fused_ops_enabled()
+                and hidden_states.is_cuda
+                and hidden_states.numel() > 0
+            ):
                 mlp_msg = messages[3]
                 h_streams = (
                     qkv_mix
@@ -972,21 +901,13 @@ def _execute_layer_visit(
             normalize_values=run_cfg.normalize_values,
             eps=run_cfg.attn_res_eps,
         )
-    if checkpoint_mlp_only:
-        return layer.forward_with_bank(
-            curr_h,
-            b_in,
-            messages=msgs,
-            attention_bias=run_cfg.attention_bias,
-            packed_seq_params=run_cfg.packed_seq_params,
-            checkpoint_mlp_only=True,
-        )
     return layer.forward_with_bank(
         curr_h,
         b_in,
         messages=msgs,
         attention_bias=run_cfg.attention_bias,
         packed_seq_params=run_cfg.packed_seq_params,
+        checkpoint_mlp_only=checkpoint_mlp_only,
     )
 
 
