@@ -477,6 +477,9 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
     """Exercise Inkling2SelfAttention.forward+backward on local & full layers with distinct K/V sources."""
     stubbed = _install_stub_megatron(monkeypatch)
     had_attn_mod = "art.megatron.inkling2.attention" in sys.modules
+    import art.megatron.inkling2 as inkling2_pkg
+
+    had_pkg_attr = hasattr(inkling2_pkg, "attention")
     try:
         from art.megatron.inkling2 import attention as attn_mod
 
@@ -484,6 +487,8 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
         monkeypatch.setattr(attn_mod, "TEColumnParallelLinear", _StubLinear)
         monkeypatch.setattr(attn_mod, "TERowParallelLinear", _StubLinear)
         Inkling2SelfAttention = attn_mod.Inkling2SelfAttention
+
+        a2a_calls: list[tuple[int, ...]] = []
 
         def fake_a2a(
             output: torch.Tensor,
@@ -494,6 +499,7 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
             group: Any = None,
         ) -> None:
             del output_split_sizes, input_split_sizes, group
+            a2a_calls.append(tuple(int(d) for d in input_tensor.shape))
             output.copy_(input_tensor)
 
         monkeypatch.setattr(torch.distributed, "all_to_all_single", fake_a2a)
@@ -570,8 +576,11 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
             xv = torch.randn(12, 1, 16, requires_grad=True)
             grad_out = torch.randn(12, 1, 16)
 
+            a2a_calls.clear()
             out = attn(xq, xk, xv, attention_bias=bias)
             (out * grad_out).sum().backward()
+            # 1 fwd + 1 bwd for paired K/V sconv + 1 fwd + 1 bwd for attn_sconv_weight = 4 (not 6).
+            assert len(a2a_calls) == 4
 
             # Independent unpaired reference on the exact same weights & distinct xq/xk/xv.
             xq_r = xq.detach().clone().requires_grad_(True)
@@ -651,6 +660,8 @@ def test_inkling2_self_attention_paired_sconv_and_distinct_kv_sources(
     finally:
         if stubbed and not had_attn_mod:
             sys.modules.pop("art.megatron.inkling2.attention", None)
+        if stubbed and not had_pkg_attr and hasattr(inkling2_pkg, "attention"):
+            delattr(inkling2_pkg, "attention")
 
 
 def _eager_fp64_reference(
@@ -798,22 +809,23 @@ def test_gpu_multitile_parity_and_zero_recompile_dynamic_flex(
                 )
                 assert g_err < rel_tol, f"dtype={dtype} win={win} {name} err={g_err}"
 
-    # 2. Zero-recompile gate across 18 variable shapes, starting with warmup shapes
-    # where num_groups == kv_blocks (12, 16) before diverging to 15, plus post-warmup
-    # 1-block (<=128 tok), pad_q_len == extent (1024), and num_groups == 1.
+    # 2. Zero-recompile gate across 20 variable shapes, starting with equal Q/KV
+    # warmup (no halo) -> unequal Q/KV (halo), num_groups == kv_blocks -> divergent,
+    # pad_q_len == extent (1024), 1-block (<=128 tok), and num_groups == 1.
     _dynamo.reset()
     _dynamo.utils.counters.clear()
     _BLOCK_MASK_CACHE.clear()
     fa_mod._COMPILED_FLEX_CACHE.clear()
 
     shapes = [
+        (384, 384, 3),
+        (640, 640, 5),
+        (768, 1792, 8),
         (384, 1536, 12),
         (512, 2048, 16),
         (640, 2560, 15),
         (96, 128, 3),
-        (640, 1024, 8),
-        (768, 1280, 12),
-        (896, 896, 2),
+        (1024, 1024, 4),
         (1024, 1536, 15),
         (1152, 2048, 20),
         (1280, 1792, 6),
@@ -825,6 +837,7 @@ def test_gpu_multitile_parity_and_zero_recompile_dynamic_flex(
         (2304, 2816, 11),
         (2560, 5120, 1),
         (3072, 4096, 64),
+        (3584, 6144, 80),
     ]
     compiles_after_warmup = 0
     for step, (ql, kl, ng) in enumerate(shapes):

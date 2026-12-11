@@ -52,7 +52,6 @@ class _BlockMaskEntry(NamedTuple):
     mask: Any
     q_depths: Tensor
     kv_depths: Tensor
-    is_ancestor_i32: Tensor
 
 
 def inkling2_flex_dynamic_enabled(raw: str | None = None) -> bool:
@@ -314,7 +313,6 @@ def _get_or_create_block_mask_entry(
         mask=mask,
         q_depths=q_depths_i32,
         kv_depths=kv_depths_i32,
-        is_ancestor_i32=is_ancestor_i32,
     )
     cache[cache_key] = entry
     _BLOCK_MASK_CACHE[cache_key] = entry
@@ -447,9 +445,12 @@ def _make_relative_score_mod(
     extent: int,
     *,
     batch: int,
+    mark_dynamic: bool = False,
 ) -> Any:
     if batch == 1:
         rl_3d = rel_logits[0]
+        if mark_dynamic:
+            torch._dynamo.mark_dynamic(rl_3d, 1)
 
         def score_mod_b1(score, b, h, q_idx, kv_idx):
             dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
@@ -459,6 +460,9 @@ def _make_relative_score_mod(
             )
 
         return score_mod_b1
+
+    if mark_dynamic:
+        torch._dynamo.mark_dynamic(rel_logits, 2)
 
     def score_mod_batched(score, b, h, q_idx, kv_idx):
         dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
@@ -480,7 +484,6 @@ def _run_flex_head_chunk(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
-    is_ancestor_i32: Tensor,
     extent: int,
     batch: int,
     head_dim: int,
@@ -490,13 +493,26 @@ def _run_flex_head_chunk(
 ) -> Tensor:
     from torch.nn.attention.flex_attention import AuxRequest
 
-    if inkling2_flex_dynamic_enabled():
-        # Prevent duck-sizing from unifying is_ancestor_i32's group count with
-        # kv_blocks (e.g. warmup steps where num_groups == kv_len // 128).
-        torch._dynamo.mark_dynamic(is_ancestor_i32, 1)
-        torch._dynamo.mark_dynamic(is_ancestor_i32, 2)
+    from art.megatron.flex_attn.compiled import prepare_sparse_flex_attention
 
-    score_mod = _make_relative_score_mod(q_depths, kv_depths, rl_c, extent, batch=batch)
+    dynamic = inkling2_flex_dynamic_enabled()
+    if dynamic:
+        prepare_sparse_flex_attention(
+            q_c,
+            k_c,
+            v_c,
+            block_mask=block_mask,
+            enable_gqa=True,
+        )
+
+    score_mod = _make_relative_score_mod(
+        q_depths,
+        kv_depths,
+        rl_c,
+        extent,
+        batch=batch,
+        mark_dynamic=dynamic,
+    )
     out_c, aux_c = flex_fn(
         q_c,
         k_c,
@@ -522,7 +538,6 @@ def _run_flex_head_chunk_from_rel(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
-    is_ancestor_i32: Tensor,
     extent: int,
     batch: int,
     head_dim: int,
@@ -538,7 +553,6 @@ def _run_flex_head_chunk_from_rel(
         sink_c,
         q_depths=q_depths,
         kv_depths=kv_depths,
-        is_ancestor_i32=is_ancestor_i32,
         extent=extent,
         batch=batch,
         head_dim=head_dim,
@@ -706,7 +720,6 @@ def relative_sink_flex_attention(
     chunk_kwargs = {
         "q_depths": bm_entry.q_depths,
         "kv_depths": bm_entry.kv_depths,
-        "is_ancestor_i32": bm_entry.is_ancestor_i32,
         "extent": extent,
         "batch": batch,
         "head_dim": head_dim,
