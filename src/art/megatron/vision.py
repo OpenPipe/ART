@@ -753,7 +753,7 @@ def _encode_grid_vision_images(
 
 
 class _FrozenGridVisionSidecar(VisionSidecar):
-    """Shared base for frozen BF16 grid-ViT sidecars."""
+    """Shared base for frozen grid-ViT sidecars."""
 
     _decode_image: Callable[[bytes], Any] = staticmethod(_decode_rgb_image)
     _grid_thw_kwarg: Literal["grid_thw", "image_grid_thw"] = "grid_thw"
@@ -805,7 +805,15 @@ class _FrozenGridVisionSidecar(VisionSidecar):
 
 
 class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
-    """Frozen BF16 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``."""
+    """Frozen IEEE-FP32 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``.
+
+    The 27-layer Qwen3.5/3.6/3.8 vision tower accumulates activations up to
+    ~4,600 (27B) and ~10,400 (35B) in ``blocks[26]`` before the final merger;
+    in BF16 (ULP = 32-64) that produces 8%-37% relative L2 drift across
+    kernels and GPU SKUs. Running the vision tower in IEEE-754 FP32 and casting
+    only the final ``pooler_output`` back to the LM's ``dtype`` (BF16) closes
+    vision drift to <1 BF16 ULP while matching vLLM's FP32 ViT patch.
+    """
 
     uses_mrope = True
 
@@ -818,6 +826,8 @@ class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ) -> Qwen35VisionSidecar:
+        del dtype  # Vision tower runs in IEEE FP32; encode_images casts outputs to caller dtype.
+
         model_type = str(getattr(hf_config, "model_type", "qwen3_5"))
         vision_config = getattr(hf_config, "vision_config", None)
         if vision_config is None:
@@ -844,7 +854,7 @@ class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
             model_name_or_path,
             key_prefixes=("model.visual.", "visual."),
             device=torch.device(device),
-            dtype=dtype,
+            dtype=torch.float32,
         )
         image_processor = _load_qwen2vl_image_processor(model_name_or_path)
         return cls(
@@ -856,6 +866,24 @@ class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
             vision_start_token_id=getattr(hf_config, "vision_start_token_id", None),
             vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
         )
+
+    def encode_images(
+        self,
+        images: Sequence[ImageInput],
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
+        max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+    ) -> dict[str, torch.Tensor]:
+        with _ieee_fp32_compute():
+            return super().encode_images(
+                images,
+                device=device,
+                dtype=dtype,
+                max_chunk_images=max_chunk_images,
+                max_chunk_patches=max_chunk_patches,
+            )
 
 
 class Glm5NextVisionSidecar(_FrozenGridVisionSidecar):

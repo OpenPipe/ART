@@ -136,7 +136,6 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
             (
                 "fwd",
                 {
-                    "use_exp2": kw["use_exp2"],
                     "h0_contig": (
                         kw["initial_state"].is_contiguous()
                         if kw["initial_state"] is not None
@@ -158,7 +157,7 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
             if kw["output_final_state"] and kw["initial_state"] is not None
             else None
         )
-        return kw["g"], o, kw["k"], final_state, kw["initial_state"], None
+        return kw["g"], o, kw["k"], final_state
 
     def _fake_bwd(**kw: Any) -> tuple[Any, ...]:
         recorded.append(
@@ -186,12 +185,13 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
         delegated.append((args, kwargs))
         return args[0], None
 
+    from art.megatron.gdn import fp32_fwd
+
     fake_fla = pytypes.ModuleType("fla")
     fake_fla_ops = pytypes.ModuleType("fla.ops")
     fake_fla_gdr = pytypes.ModuleType("fla.ops.gated_delta_rule")
     setattr(fake_fla_gdr, "chunk_gated_delta_rule", _fake_public_gdr)
     fake_fla_gdr_chunk = pytypes.ModuleType("fla.ops.gated_delta_rule.chunk")
-    setattr(fake_fla_gdr_chunk, "chunk_gated_delta_rule_fwd", _fake_fwd)
     setattr(fake_fla_gdr_chunk, "chunk_gated_delta_rule_bwd", _fake_bwd)
     fake_fla_ops_utils = pytypes.ModuleType("fla.ops.utils")
     setattr(fake_fla_ops_utils, "prepare_chunk_indices", lambda *a, **kw: None)
@@ -204,6 +204,7 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
         "fla.ops.utils": fake_fla_ops_utils,
     }.items():
         monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(fp32_fwd, "fp32_chunk_gated_delta_rule_fwd", _fake_fwd)
     monkeypatch.setattr(operator, "ensure_blackwell_fwd_h_configs", lambda: None)
 
     q = torch.randn(2, 4, 2, 8, requires_grad=True)
@@ -237,7 +238,7 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
     (out.sum() + h_final.sum()).backward()
     assert not segmented_gdn._ACTIVE.get()
     assert recorded == [
-        ("fwd", {"use_exp2": False, "h0_contig": True, "active": True}),
+        ("fwd", {"h0_contig": True, "active": True}),
         ("bwd", {"use_exp2": False, "active": True}),
     ]
     assert h0_base.grad is not None
@@ -254,39 +255,34 @@ def test_local_chunk_gated_delta_rule_uses_use_exp2_false_and_segmented_scope(
 def test_native_cp_forward_uses_fused_fwd_intra_and_use_exp2_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from art.megatron.gdn import fp32_fwd
+
     recorded: list[tuple[str, dict[str, Any]]] = []
 
     def _fake_fwd_intra(**kw: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        recorded.append(("fwd_intra", {"use_exp2": kw["use_exp2"]}))
+        recorded.append(("fwd_intra", {"cu_seqlens": kw["cu_seqlens"]}))
         return kw["k"], kw["v"], kw["k"]
 
-    def _fake_fwd_h(**kw: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _fake_fwd_h(
+        **kw: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         recorded.append(
             (
                 "fwd_h",
                 {
-                    "use_exp2": kw["use_exp2"],
                     "h0_contig": kw["initial_state"].is_contiguous(),
                     "h0_stride0": kw["initial_state"].stride(0),
                 },
             )
         )
-        return kw["initial_state"], kw["u"], kw["initial_state"]
+        return kw["initial_state"], kw["u"], kw["initial_state"], torch.empty(0)
 
     def _fake_fwd_o(**kw: Any) -> torch.Tensor:
-        recorded.append(("fwd_o", {"use_exp2": kw["use_exp2"]}))
-        return kw["q"] + kw["v"]
+        recorded.append(("fwd_o", {"out_dtype": kw["out_dtype"]}))
+        return kw["q"] + kw["v_new"]
 
     fake_fla = pytypes.ModuleType("fla")
     fake_fla_ops = pytypes.ModuleType("fla.ops")
-    fake_fla_common = pytypes.ModuleType("fla.ops.common")
-    fake_fla_delta_h = pytypes.ModuleType("fla.ops.common.chunk_delta_h")
-    setattr(fake_fla_delta_h, "chunk_gated_delta_rule_fwd_h", _fake_fwd_h)
-    fake_fla_chunk_o = pytypes.ModuleType("fla.ops.common.chunk_o")
-    setattr(fake_fla_chunk_o, "chunk_fwd_o", _fake_fwd_o)
-    fake_fla_gdr = pytypes.ModuleType("fla.ops.gated_delta_rule")
-    fake_fla_gdr_fwd = pytypes.ModuleType("fla.ops.gated_delta_rule.chunk_fwd")
-    setattr(fake_fla_gdr_fwd, "chunk_gated_delta_rule_fwd_intra", _fake_fwd_intra)
     fake_fla_ops_utils = pytypes.ModuleType("fla.ops.utils")
     setattr(fake_fla_ops_utils, "chunk_local_cumsum", lambda g, **kw: g)
     setattr(fake_fla_ops_utils, "prepare_chunk_indices", lambda *a, **kw: None)
@@ -294,19 +290,22 @@ def test_native_cp_forward_uses_fused_fwd_intra_and_use_exp2_false(
     for name, mod in {
         "fla": fake_fla,
         "fla.ops": fake_fla_ops,
-        "fla.ops.common": fake_fla_common,
-        "fla.ops.common.chunk_delta_h": fake_fla_delta_h,
-        "fla.ops.common.chunk_o": fake_fla_chunk_o,
-        "fla.ops.gated_delta_rule": fake_fla_gdr,
-        "fla.ops.gated_delta_rule.chunk_fwd": fake_fla_gdr_fwd,
         "fla.ops.utils": fake_fla_ops_utils,
     }.items():
         monkeypatch.setitem(sys.modules, name, mod)
 
+    monkeypatch.setattr(fp32_fwd, "fp32_chunk_fwd_intra", _fake_fwd_intra)
+    monkeypatch.setattr(fp32_fwd, "fp32_chunk_fwd_h", _fake_fwd_h)
+    monkeypatch.setattr(fp32_fwd, "fp32_chunk_fwd_o", _fake_fwd_o)
     monkeypatch.setattr(fla_cp, "ensure_blackwell_fwd_h_configs", lambda: None)
     monkeypatch.setattr(fla_cp, "_fwd_summary", lambda **kw: kw["k"])
     monkeypatch.setattr(fla_cp, "_prefix_summary_exclusive", lambda s, g: None)
     monkeypatch.setattr(fla_cp, "_broadcast_chain_final_state", lambda s, g: s)
+    monkeypatch.setattr(
+        fla_cp,
+        "dist",
+        pytypes.SimpleNamespace(get_rank=lambda _g: 0, get_world_size=lambda _g: 1),
+    )
 
     q = torch.randn(1, 8, 2, 4)
     k = torch.randn(1, 8, 2, 4)
@@ -323,9 +322,9 @@ def test_native_cp_forward_uses_fused_fwd_intra_and_use_exp2_false(
     assert out.shape == q.shape
     assert final_state is not None and final_state.shape == h0_stride0.shape
     assert recorded == [
-        ("fwd_intra", {"use_exp2": False}),
-        ("fwd_h", {"use_exp2": False, "h0_contig": True, "h0_stride0": 32}),
-        ("fwd_o", {"use_exp2": False}),
+        ("fwd_intra", {"cu_seqlens": None}),
+        ("fwd_h", {"h0_contig": True, "h0_stride0": 32}),
+        ("fwd_o", {"out_dtype": v.dtype}),
     ]
 
 
