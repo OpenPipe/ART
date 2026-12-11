@@ -396,67 +396,52 @@ def _nemotron_to_vllm_lora_tensors(
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
-        raw_w1_a = _unpack_packed_3d_or_2d(
-            entries[("up_proj", "lora_A")],
-            key=f"{prefix}.up_proj.lora_A.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=True,
-        )
-        raw_w2_a = _unpack_packed_3d_or_2d(
-            entries[("down_proj", "lora_A")],
-            key=f"{prefix}.down_proj.lora_A.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=True,
-        )
-        raw_w1_b = _unpack_packed_3d_or_2d(
-            entries[("up_proj", "lora_B")],
-            key=f"{prefix}.up_proj.lora_B.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=False,
-        )
-        raw_w2_b = _unpack_packed_3d_or_2d(
-            entries[("down_proj", "lora_B")],
-            key=f"{prefix}.down_proj.lora_B.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=False,
-        )
-        w1_b = _trim_expert_intermediate(
-            raw_w1_b, dim=1, logical=logical, internal=internal
-        )
-        w2_a = _trim_expert_intermediate(
-            raw_w2_a, dim=2, logical=logical, internal=internal
-        )
+        unpacked = {
+            (proj, factor): _unpack_packed_3d_or_2d(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}.weight",
+                experts=experts,
+                rank=rank,
+                is_lora_a=factor == "lora_A",
+            )
+            for (proj, factor), tensor in entries.items()
+        }
+        outer = {("up_proj", "lora_A"), ("down_proj", "lora_B")}
         is_packed_shared_outer = shared_outer or (
-            experts > 1 and (int(raw_w1_a.shape[0]) == 1 or int(raw_w2_b.shape[0]) == 1)
+            experts > 1
+            and any(
+                key in outer and tensor.shape[0] == 1
+                for key, tensor in unpacked.items()
+            )
         )
-        if is_packed_shared_outer:
-            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = _maybe_fold_shared_outer(
-                raw_w1_a, shared_outer=True
+        if is_packed_shared_outer and len(unpacked) != 4:
+            raise ValueError(
+                f"{prefix}: shared_outer requires both up_proj and down_proj"
             )
-            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
-            transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
-            transformed[f"{vllm_prefix}.w2.lora_B.weight"] = _maybe_fold_shared_outer(
-                raw_w2_b, shared_outer=True
-            )
-            emitted_3d = True
-        else:
-            for expert in range(int(w1_b.shape[0])):
-                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_A.weight"] = raw_w1_a[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_B.weight"] = w1_b[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_A.weight"] = w2_a[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                    raw_w2_b[expert].contiguous()
-                )
+        for proj, slot in (("up_proj", "w1"), ("down_proj", "w2")):
+            if (proj, "lora_A") not in unpacked and (proj, "lora_B") not in unpacked:
+                continue
+            if (proj, "lora_A") not in unpacked or (proj, "lora_B") not in unpacked:
+                raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
+            for factor in ("lora_A", "lora_B"):
+                value = unpacked[proj, factor]
+                if (proj, factor) not in outer:
+                    value = _trim_expert_intermediate(
+                        value,
+                        dim=1 if proj == "up_proj" else 2,
+                        logical=logical,
+                        internal=internal,
+                    )
+                elif is_packed_shared_outer:
+                    value = _maybe_fold_shared_outer(value, shared_outer=True)
+                if is_packed_shared_outer:
+                    transformed[f"{vllm_prefix}.{slot}.{factor}.weight"] = value
+                    emitted_3d = True
+                else:
+                    for expert, matrix in enumerate(value.unbind(0)):
+                        transformed[
+                            f"{vllm_prefix}.{expert}.{proj}.{factor}.weight"
+                        ] = matrix.contiguous()
 
     # 3. Per-expert ART keys: `.mixer.experts.{e}.{up_proj,down_proj}.lora_{A,B}.weight`
     per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
@@ -1389,6 +1374,15 @@ class NemotronHHandler(DefaultMoeHandler):
         alpha: int,
         lora_layout: LoraLayout | None = None,
     ) -> None:
+        # The shared_outer wire format requires both w1 and w2. Fail before training.
+        if (
+            lora_layout is not None
+            and lora_layout.expert == "shared_outer"
+            and "experts" not in target_modules
+            and ("up_proj" in target_modules) != ("down_proj" in target_modules)
+        ):
+            raise ValueError("shared_outer requires both up_proj and down_proj")
+
         from megatron.core.ssm.mamba_layer import MambaLayer
         from megatron.core.transformer.transformer_layer import (
             MoETransformerLayer,

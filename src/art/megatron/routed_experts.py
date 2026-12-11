@@ -334,23 +334,7 @@ def _clean_hybrid_pattern(config: Any) -> str | None:
     return clean or None
 
 
-def _inferred_total_layers(bindings, explicit_total: int | None) -> int | None:
-    if explicit_total is not None:
-        return int(explicit_total)
-    for router, _layer in bindings:
-        config = getattr(router, "config", None)
-        if config is None:
-            continue
-        pattern = _clean_hybrid_pattern(config)
-        if pattern is not None:
-            return len(pattern)
-        num_layers = getattr(config, "num_layers", None)
-        if isinstance(num_layers, int) and num_layers > 0:
-            return int(num_layers)
-    return None
-
-
-def _global_moe_layer_indices(bindings, total_layers: int | None) -> tuple[int, ...]:
+def _global_moe_layer_indices(bindings, total_layers: int) -> tuple[int, ...]:
     """Return sorted global half-layer indices that contain MoE routers."""
     for router, _layer in bindings:
         config = getattr(router, "config", None)
@@ -358,13 +342,13 @@ def _global_moe_layer_indices(bindings, total_layers: int | None) -> tuple[int, 
             continue
         pattern = _clean_hybrid_pattern(config)
         if pattern is not None and "E" in pattern:
-            if total_layers is None or len(pattern) == total_layers:
+            if len(pattern) == total_layers:
                 return tuple(
                     index for index, symbol in enumerate(pattern) if symbol == "E"
                 )
         moe_layer_freq = getattr(config, "moe_layer_freq", None)
         if isinstance(moe_layer_freq, (list, tuple)) and moe_layer_freq:
-            if total_layers is None or len(moe_layer_freq) == total_layers:
+            if len(moe_layer_freq) == total_layers:
                 return tuple(
                     index for index, flag in enumerate(moe_layer_freq) if bool(flag)
                 )
@@ -372,18 +356,14 @@ def _global_moe_layer_indices(bindings, total_layers: int | None) -> tuple[int, 
     bound_indices: set[int] = set()
     for router, layer in bindings:
         for target_idx in _router_target_indices(router, layer):
-            normalized = (
-                target_idx
-                if target_idx >= 0 or total_layers is None
-                else total_layers + target_idx
-            )
+            normalized = target_idx if target_idx >= 0 else total_layers + target_idx
             bound_indices.add(int(normalized))
     return tuple(sorted(bound_indices))
 
 
 def _resolve_route_layer_map(
     route_layers: int,
-    total_layers: int | None,
+    total_layers: int,
     bindings,
 ) -> dict[int, int]:
     """Map router target layer indices into axis-1 indices of ``routes``.
@@ -395,8 +375,7 @@ def _resolve_route_layer_map(
         (mapped in ascending global half-layer order, e.g. ``23`` for
         Nemotron-3.5-Lightning and ``40`` for Nemotron-3.5-Super-VL).
     """
-    inferred_total = _inferred_total_layers(bindings, total_layers)
-    moe_layers = _global_moe_layer_indices(bindings, inferred_total)
+    moe_layers = _global_moe_layer_indices(bindings, total_layers)
 
     all_targets = [
         target_idx
@@ -404,14 +383,14 @@ def _resolve_route_layer_map(
         for target_idx in _router_target_indices(router, layer)
     ]
 
-    if inferred_total is not None and route_layers == inferred_total:
+    if route_layers == total_layers:
         layer_map: dict[int, int] = {}
         for target_idx in all_targets:
-            normalized = target_idx if target_idx >= 0 else inferred_total + target_idx
-            if not 0 <= normalized < inferred_total:
+            normalized = target_idx if target_idx >= 0 else total_layers + target_idx
+            if not 0 <= normalized < total_layers:
                 raise IndexError(
                     f"routed_experts layer index {target_idx} out of range for "
-                    f"{inferred_total} layers"
+                    f"{total_layers} layers"
                 )
             layer_map[target_idx] = normalized
         return layer_map
@@ -422,11 +401,7 @@ def _resolve_route_layer_map(
         }
         layer_map = {}
         for target_idx in all_targets:
-            normalized = (
-                target_idx
-                if target_idx >= 0 or inferred_total is None
-                else inferred_total + target_idx
-            )
+            normalized = target_idx if target_idx >= 0 else total_layers + target_idx
             compact_idx = moe_pos.get(normalized)
             if compact_idx is None:
                 raise IndexError(
@@ -436,22 +411,10 @@ def _resolve_route_layer_map(
             layer_map[target_idx] = compact_idx
         return layer_map
 
-    if inferred_total is None and all_targets:
-        layer_map = {}
-        valid = True
-        for target_idx in all_targets:
-            normalized = target_idx if target_idx >= 0 else route_layers + target_idx
-            if not 0 <= normalized < route_layers:
-                valid = False
-                break
-            layer_map[target_idx] = normalized
-        if valid:
-            return layer_map
-
     expected_counts = sorted(
         {
             count
-            for count in (inferred_total, len(moe_layers) if moe_layers else None)
+            for count in (total_layers, len(moe_layers) if moe_layers else None)
             if count is not None
         }
     )
@@ -577,9 +540,9 @@ def validate_routes(
     return owned
 
 
-def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext | None:
-    if not items or items[0].routed_experts is None:
-        return None
+def prepare_routes(
+    items, packed, prepared, bindings, device, *, total_layers: int
+) -> RoutingContext:
     from .routing_replay import MoeRoutingReplayController
     from .training.trace import _routing_replay_token_uid_sets
 
@@ -592,7 +555,7 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
     if len({segment.dtype for segment in segments}) > 1:
         segments = [segment.to(dtype=torch.int64) for segment in segments]
     routes = torch.cat(segments, dim=0)
-    layer_map = _resolve_route_layer_map(int(routes.shape[1]), None, bindings)
+    layer_map = _resolve_route_layer_map(int(routes.shape[1]), total_layers, bindings)
     uid_sets = _routing_replay_token_uid_sets(
         prepared.token_uids
         if prepared.token_uids is not None

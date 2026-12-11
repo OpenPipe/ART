@@ -602,6 +602,48 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
     )
 
 
+@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
+def test_partial_shared_outer_rejected_before_training(projection: str) -> None:
+    with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+        NEMOTRON_H_HANDLER.apply_lora_adapters(
+            [],
+            None,
+            target_modules=[projection],
+            rank=4,
+            alpha=8,
+            lora_layout=cast(Any, SimpleNamespace(expert="shared_outer")),
+        )
+
+
+@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
+def test_partial_packed_expert_export(tmp_path: Path, projection: str) -> None:
+    payload = _lightning_config_payload()
+    payload["n_routed_experts"] = 2
+    config = {
+        "base_model_name_or_path": _write_config_dir(tmp_path, "partial", payload),
+        "r": 4,
+        "target_modules": [projection],
+    }
+    prefix = "base_model.model.backbone.layers.1.mixer.experts"
+    in_dim, out_dim = (16, 1920) if projection == "up_proj" else (1920, 16)
+    factors = {
+        "lora_A": torch.randn(2, 4, in_dim),
+        "lora_B": torch.randn(2, out_dim, 4),
+    }
+    packed = {
+        f"{prefix}.{projection}.{name}.weight": value for name, value in factors.items()
+    }
+    exported, cfg = NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config=config
+    )
+    assert cfg["target_modules"] == [projection]
+    assert len(exported) == 4
+    for name, value in factors.items():
+        for expert in range(2):
+            key = f"base_model.model.model.layers.1.mixer.experts.{expert}.{projection}.{name}.weight"
+            assert torch.equal(exported[key], value[expert, :1856, :1856])
+
+
 def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
     tmp_path: Path,
 ) -> None:
@@ -862,6 +904,7 @@ def test_validate_and_prepare_routes_both_compacted_and_full_layer(
             prepared,
             bindings,
             torch.device("cpu"),
+            total_layers=total_layers,
         )
         ctx_full = prepare_routes(
             [SimpleNamespace(routed_experts=v_full)],
@@ -869,6 +912,7 @@ def test_validate_and_prepare_routes_both_compacted_and_full_layer(
             prepared,
             bindings,
             torch.device("cpu"),
+            total_layers=total_layers,
         )
         assert ctx_compact is not None and ctx_full is not None
         for router, _layer in bindings:
