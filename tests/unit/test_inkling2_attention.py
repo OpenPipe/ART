@@ -419,25 +419,46 @@ def test_uneven_cp_state_sizing_and_full_kv_all_to_all_plan() -> None:
         )
 
 
-def test_sparse_block_mask_matches_dense_oracle() -> None:
-    kv_len, q_len = 640, 384
-    group_ids = torch.tensor(
-        [[0] * 160 + [1] * 160 + [2] * 160 + [3] * 160], dtype=torch.int64
-    )
-    parent_ids = torch.tensor(
-        [[0] * 160 + [0] * 160 + [0] * 160 + [3] * 160], dtype=torch.int64
-    )
+@pytest.mark.parametrize(
+    "case", ["branching_unpadded", "branching_padded", "single_group_padded"]
+)
+def test_sparse_block_mask_matches_dense_oracle(case: str) -> None:
+    if case == "branching_unpadded":
+        kv_len, q_len = 640, 384
+        group_ids = torch.tensor(
+            [[0] * 160 + [1] * 160 + [2] * 160 + [3] * 160], dtype=torch.int64
+        )
+        parent_ids = torch.tensor(
+            [[0] * 160 + [0] * 160 + [0] * 160 + [3] * 160], dtype=torch.int64
+        )
+        q_slice = torch.cat((torch.arange(64, 256), torch.arange(384, 576)))
+    elif case == "branching_padded":
+        kv_len, q_len = 512, 512
+        group_ids = torch.tensor(
+            [[0] * 140 + [1] * 120 + [2] * 110 + [3] * 95 + [-1] * 47],
+            dtype=torch.int64,
+        )
+        parent_ids = torch.tensor(
+            [[0] * 140 + [0] * 120 + [1] * 110 + [3] * 95 + [-1] * 47],
+            dtype=torch.int64,
+        )
+        q_slice = torch.arange(q_len)
+    else:
+        kv_len, q_len = 512, 512
+        group_ids = torch.tensor([[0] * 465 + [-1] * 47], dtype=torch.int64)
+        parent_ids = torch.tensor([[0] * 465 + [-1] * 47], dtype=torch.int64)
+        q_slice = torch.arange(q_len)
+
     depths, seg_ids, is_ancestor, sig = _build_segment_ancestor_tables(
         group_ids, parent_ids
     )
-    q_slice = torch.cat((torch.arange(64, 256), torch.arange(384, 576)))
     assert int(q_slice.numel()) == q_len
     q_depths = depths[:, q_slice]
     q_seg_ids = seg_ids[:, q_slice]
 
     block = 128
     qb_cnt, kb_cnt = q_len // block, kv_len // block
-    for window in (None, 128, 256):
+    for window in (None, 128, 256, 1024):
         mask = _get_or_create_block_mask(
             q_depths=q_depths,
             kv_depths=depths,
@@ -446,11 +467,13 @@ def test_sparse_block_mask_matches_dense_oracle() -> None:
             is_ancestor=is_ancestor,
             window=window,
             cache={},
-            cache_key=(sig, window, q_len, kv_len),
+            cache_key=(case, sig, window, q_len, kv_len),
         )
         dist = q_depths[0, :, None] - depths[0, None, :]
-        anc = is_ancestor[0, q_seg_ids[0, :, None], seg_ids[0, None, :]]
-        vis = anc & (dist >= 0)
+        qs = q_seg_ids[0, :, None]
+        ks = seg_ids[0, None, :]
+        anc = is_ancestor[0, qs.clamp(min=0), ks.clamp(min=0)]
+        vis = (qs >= 0) & (ks >= 0) & anc & (dist >= 0)
         if window is not None:
             vis = vis & (dist < window)
         vis_blocks = vis.view(qb_cnt, block, kb_cnt, block)

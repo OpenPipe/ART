@@ -1,18 +1,42 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, cast
+import os
+from typing import Any, NamedTuple, cast
 
 import torch
 from torch import Tensor
 import torch.nn.functional as F
 
+INKLING2_FLEX_DYNAMIC_ENV = "ART_INKLING2_FLEX_DYNAMIC"
+
 _FLEX_BLOCK = 128
 _FLEX_BUCKET = 1024
+_FULL_WINDOW_LIMIT = 1 << 30
 _RECOMPILE_LIMIT = 512
 _ACCUMULATED_RECOMPILE_LIMIT = 8192
-_BLOCK_MASK_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-_COMPILED_FLEX_ATTENTION: Any = None
+_BLOCK_MASK_CACHE: OrderedDict[tuple[Any, ...], _BlockMaskEntry] = OrderedDict()
+_COMPILED_FLEX_CACHE: dict[tuple[bool, bool], Any] = {}
+
+# Hopper (sm90) has a 232,448-byte shared-memory ceiling; Inductor's default
+# num_stages=3 FlexAttention backward kernel requires 265,216 bytes when
+# capturing int32 is_ancestor and fails to compile.
+_HOPPER_FP32_KERNEL_OPTIONS: dict[str, Any] = {
+    "bwd_BLOCK_M1": 32,
+    "bwd_BLOCK_N1": 128,
+    "bwd_BLOCK_M2": 128,
+    "bwd_BLOCK_N2": 32,
+    "bwd_num_warps": 8,
+    "bwd_num_stages": 2,
+}
+
+_HOPPER_BF16_KERNEL_OPTIONS: dict[str, Any] = {
+    "BLOCK_M": 64,
+    "BLOCK_N": 128,
+    "num_warps": 4,
+    "num_stages": 2,
+    **_HOPPER_FP32_KERNEL_OPTIONS,
+}
 
 _BLACKWELL_BACKWARD_KERNEL_OPTIONS: dict[str, Any] = {
     "bwd_BLOCK_M1": 32,
@@ -22,6 +46,27 @@ _BLACKWELL_BACKWARD_KERNEL_OPTIONS: dict[str, Any] = {
     "bwd_num_warps": 4,
     "bwd_num_stages": 3,
 }
+
+
+class _BlockMaskEntry(NamedTuple):
+    mask: Any
+    q_depths: Tensor
+    kv_depths: Tensor
+
+
+def inkling2_flex_dynamic_enabled(raw: str | None = None) -> bool:
+    value = (
+        (os.environ.get(INKLING2_FLEX_DYNAMIC_ENV, "1") if raw is None else raw)
+        .strip()
+        .lower()
+    )
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(
+        f"{INKLING2_FLEX_DYNAMIC_ENV} must be a boolean ('1'/'0'), got {value!r}."
+    )
 
 
 def raise_recompile_limits() -> None:
@@ -44,32 +89,82 @@ def raise_recompile_limits() -> None:
 
 
 def flex_padded_length(seq_len: int) -> int:
+    if inkling2_flex_dynamic_enabled():
+        # Pad dynamic paths to at least 2 blocks (256 tokens) so BlockMask
+        # block-table dimensions are always >= 2 and never trigger Dynamo
+        # size-1 specialization on short inputs.
+        if seq_len <= 2 * _FLEX_BLOCK:
+            return 2 * _FLEX_BLOCK
+        return -(-seq_len // _FLEX_BLOCK) * _FLEX_BLOCK
     if seq_len <= 0:
         return _FLEX_BLOCK
     step = _FLEX_BLOCK if seq_len <= _FLEX_BUCKET else _FLEX_BUCKET
     return -(-seq_len // step) * step
 
 
-def _get_compiled_flex_attention() -> Any:
-    global _COMPILED_FLEX_ATTENTION
-    if _COMPILED_FLEX_ATTENTION is None:
-        from torch.nn.attention.flex_attention import flex_attention
+# Separate wrapper functions give local-SWA and full-attention layers isolated
+# TorchDynamo frame caches so their window constants never contend.
+def _flex_attention_local(*args: Any, **kwargs: Any) -> Any:
+    from torch.nn.attention.flex_attention import flex_attention
 
+    return flex_attention(*args, **kwargs)
+
+
+def _flex_attention_full(*args: Any, **kwargs: Any) -> Any:
+    from torch.nn.attention.flex_attention import flex_attention
+
+    return flex_attention(*args, **kwargs)
+
+
+def _get_compiled_flex_attention(*, has_window: bool) -> Any:
+    dynamic = inkling2_flex_dynamic_enabled()
+    key = (dynamic, has_window)
+    compiled = _COMPILED_FLEX_CACHE.get(key)
+    if compiled is None:
         raise_recompile_limits()
-        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=False)
-    return _COMPILED_FLEX_ATTENTION
+        target = _flex_attention_local if has_window else _flex_attention_full
+        compiled = torch.compile(target, dynamic=dynamic)
+        _COMPILED_FLEX_CACHE[key] = compiled
+    return compiled
 
 
-def _flex_kernel_options(device: torch.device, head_dim: int) -> dict[str, Any] | None:
+def _flex_kernel_options(
+    device: torch.device, head_dim: int, dtype: torch.dtype
+) -> dict[str, Any] | None:
     if device.type != "cuda":
         return None
     major, _minor = torch.cuda.get_device_capability(device)
     if major == 10 and head_dim <= 128:
         return dict(_BLACKWELL_BACKWARD_KERNEL_OPTIONS)
+    if major == 9 and head_dim <= 128:
+        if dtype in (torch.bfloat16, torch.float16):
+            return dict(_HOPPER_BF16_KERNEL_OPTIONS)
+        return dict(_HOPPER_FP32_KERNEL_OPTIONS)
     return None
 
 
-def _get_or_create_block_mask(
+def _make_mask_mod(
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    q_seg_ids: Tensor,
+    kv_seg_ids: Tensor,
+    is_ancestor_i32: Tensor,
+    window: int | None,
+) -> Any:
+    window_limit = _FULL_WINDOW_LIMIT if window is None else int(window)
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        del h
+        qs = q_seg_ids[b, q_idx]
+        ks = kv_seg_ids[b, kv_idx]
+        anc = is_ancestor_i32[b, qs.clamp(min=0), ks.clamp(min=0)] != 0
+        dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
+        return (qs >= 0) & (ks >= 0) & anc & (dist >= 0) & (dist < window_limit)
+
+    return mask_mod
+
+
+def _get_or_create_block_mask_entry(
     *,
     q_depths: Tensor,
     kv_depths: Tensor,
@@ -79,10 +174,10 @@ def _get_or_create_block_mask(
     window: int | None,
     cache: dict[tuple[Any, ...], Any],
     cache_key: tuple[Any, ...],
-) -> Any:
+) -> _BlockMaskEntry:
     cached = cache.get(cache_key)
     if cached is not None:
-        return cached
+        return cast(_BlockMaskEntry, cached)
     global_cached = _BLOCK_MASK_CACHE.get(cache_key)
     if global_cached is not None:
         _BLOCK_MASK_CACHE.move_to_end(cache_key)
@@ -96,16 +191,27 @@ def _get_or_create_block_mask(
     kv_len = int(kv_depths.shape[1])
     device = q_depths.device
 
-    def mask_mod(b, h, q_idx, kv_idx):
-        del h
-        qs = q_seg_ids[b, q_idx]
-        ks = kv_seg_ids[b, kv_idx]
-        anc = is_ancestor[b, qs.clamp(min=0), ks.clamp(min=0)]
-        dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
-        visible = (qs >= 0) & (ks >= 0) & anc & (dist >= 0)
-        if window is not None:
-            visible = visible & (dist < window)
-        return visible
+    # Pass int32 (not bool/int64) into Triton mask_mod & score_mod: avoids
+    # multi-tile bool-load codegen defects (whitecircle/halo#172), halves index
+    # bandwidth/registers, and pads single-group tables to >=2 so TorchDynamo
+    # never triggers a size-1 specialization on num_groups.
+    q_depths_i32 = q_depths.to(dtype=torch.int32).contiguous()
+    kv_depths_i32 = kv_depths.to(dtype=torch.int32).contiguous()
+    q_seg_ids_i32 = q_seg_ids.to(dtype=torch.int32).contiguous()
+    kv_seg_ids_i32 = kv_seg_ids.to(dtype=torch.int32).contiguous()
+    is_ancestor_i32 = is_ancestor.to(dtype=torch.int32)
+    if int(is_ancestor_i32.shape[1]) < 2:
+        is_ancestor_i32 = F.pad(is_ancestor_i32, (0, 1, 0, 1), value=0)
+    is_ancestor_i32 = is_ancestor_i32.contiguous()
+
+    mask_mod = _make_mask_mod(
+        q_depths_i32,
+        kv_depths_i32,
+        q_seg_ids_i32,
+        kv_seg_ids_i32,
+        is_ancestor_i32,
+        window,
+    )
 
     # Build sparse block tables directly at block granularity (128x128) so 262K
     # contexts never materialize a dense [Q_LEN, KV_LEN] boolean matrix (~128 GiB).
@@ -203,11 +309,39 @@ def _get_or_create_block_mask(
         mask_mod=mask_mod,
         seq_lengths=(q_len, kv_len),
     )
-    cache[cache_key] = mask
-    _BLOCK_MASK_CACHE[cache_key] = mask
+    entry = _BlockMaskEntry(
+        mask=mask,
+        q_depths=q_depths_i32,
+        kv_depths=kv_depths_i32,
+    )
+    cache[cache_key] = entry
+    _BLOCK_MASK_CACHE[cache_key] = entry
     while len(_BLOCK_MASK_CACHE) > 16:
         _BLOCK_MASK_CACHE.popitem(last=False)
-    return mask
+    return entry
+
+
+def _get_or_create_block_mask(
+    *,
+    q_depths: Tensor,
+    kv_depths: Tensor,
+    q_seg_ids: Tensor,
+    kv_seg_ids: Tensor,
+    is_ancestor: Tensor,
+    window: int | None,
+    cache: dict[tuple[Any, ...], Any],
+    cache_key: tuple[Any, ...],
+) -> Any:
+    return _get_or_create_block_mask_entry(
+        q_depths=q_depths,
+        kv_depths=kv_depths,
+        q_seg_ids=q_seg_ids,
+        kv_seg_ids=kv_seg_ids,
+        is_ancestor=is_ancestor,
+        window=window,
+        cache=cache,
+        cache_key=cache_key,
+    ).mask
 
 
 def _eager_relative_sink_attention(
@@ -311,9 +445,12 @@ def _make_relative_score_mod(
     extent: int,
     *,
     batch: int,
+    mark_dynamic: bool = False,
 ) -> Any:
     if batch == 1:
         rl_3d = rel_logits[0]
+        if mark_dynamic:
+            torch._dynamo.mark_dynamic(rl_3d, 1)
 
         def score_mod_b1(score, b, h, q_idx, kv_idx):
             dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
@@ -323,6 +460,9 @@ def _make_relative_score_mod(
             )
 
         return score_mod_b1
+
+    if mark_dynamic:
+        torch._dynamo.mark_dynamic(rel_logits, 2)
 
     def score_mod_batched(score, b, h, q_idx, kv_idx):
         dist = q_depths[b, q_idx] - kv_depths[b, kv_idx]
@@ -334,6 +474,7 @@ def _make_relative_score_mod(
     return score_mod_batched
 
 
+@torch.compiler.disable
 def _run_flex_head_chunk(
     q_c: Tensor,
     k_c: Tensor,
@@ -350,8 +491,29 @@ def _run_flex_head_chunk(
     kernel_opts: dict[str, Any] | None,
     flex_fn: Any,
 ) -> Tensor:
-    score_mod = _make_relative_score_mod(q_depths, kv_depths, rl_c, extent, batch=batch)
-    out_c, lse_c = flex_fn(
+    from torch.nn.attention.flex_attention import AuxRequest
+
+    from art.megatron.flex_attn.compiled import prepare_sparse_flex_attention
+
+    dynamic = inkling2_flex_dynamic_enabled()
+    if dynamic:
+        prepare_sparse_flex_attention(
+            q_c,
+            k_c,
+            v_c,
+            block_mask=block_mask,
+            enable_gqa=True,
+        )
+
+    score_mod = _make_relative_score_mod(
+        q_depths,
+        kv_depths,
+        rl_c,
+        extent,
+        batch=batch,
+        mark_dynamic=dynamic,
+    )
+    out_c, aux_c = flex_fn(
         q_c,
         k_c,
         v_c,
@@ -359,10 +521,10 @@ def _run_flex_head_chunk(
         block_mask=block_mask,
         enable_gqa=True,
         scale=head_dim**-0.5,
-        return_lse=True,
+        return_aux=AuxRequest(lse=True),
         kernel_options=kernel_opts,
     )
-    sink_scale = torch.sigmoid(lse_c.float() - sink_c.float()).unsqueeze(-1)
+    sink_scale = torch.sigmoid(aux_c.lse.float() - sink_c.float()).unsqueeze(-1)
     return out_c.float() * sink_scale
 
 
@@ -534,7 +696,7 @@ def relative_sink_flex_attention(
         kv_pad=pad_kv_len - kv_len,
     )
 
-    block_mask = _get_or_create_block_mask(
+    bm_entry = _get_or_create_block_mask_entry(
         q_depths=q_depths,
         kv_depths=kv_depths,
         q_seg_ids=q_seg_ids,
@@ -556,14 +718,14 @@ def relative_sink_flex_attention(
     v_bhkd = value.permute(1, 2, 0, 3).contiguous()
     rel_bhqd = rel.permute(1, 2, 0, 3).contiguous() if rel is not None else None
     chunk_kwargs = {
-        "q_depths": q_depths,
-        "kv_depths": kv_depths,
+        "q_depths": bm_entry.q_depths,
+        "kv_depths": bm_entry.kv_depths,
         "extent": extent,
         "batch": batch,
         "head_dim": head_dim,
-        "block_mask": block_mask,
-        "kernel_opts": _flex_kernel_options(q_bhqd.device, head_dim),
-        "flex_fn": _get_compiled_flex_attention(),
+        "block_mask": bm_entry.mask,
+        "kernel_opts": _flex_kernel_options(q_bhqd.device, head_dim, q_bhqd.dtype),
+        "flex_fn": _get_compiled_flex_attention(has_window=window is not None),
     }
 
     chunks = _plan_flex_head_chunks(
@@ -626,11 +788,13 @@ def relative_sink_flex_attention(
 
 
 __all__ = [
+    "INKLING2_FLEX_DYNAMIC_ENV",
     "_BLACKWELL_BACKWARD_KERNEL_OPTIONS",
     "_eager_relative_sink_attention",
     "_get_or_create_block_mask",
     "_plan_flex_head_chunks",
     "flex_padded_length",
+    "inkling2_flex_dynamic_enabled",
     "raise_recompile_limits",
     "relative_sink_flex_attention",
 ]
