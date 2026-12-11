@@ -241,6 +241,7 @@ def _apply_dsv41_partial_rope_torch(
 
 _triton: Any = None
 _tl: Any = None
+_libdevice: Any = None
 _TRITON_DUAL_ROPE_KERNEL: Any = None
 _TRITON_NEXT_POW2: Any = None
 _TRITON_CDIV: Any = None
@@ -252,6 +253,7 @@ def _ensure_triton_dual_rope() -> bool:
     """Lazily compile/load the fused Triton Dual-RoPE kernel when Triton is installed."""
     global _triton
     global _tl
+    global _libdevice
     global _TRITON_DUAL_ROPE_KERNEL
     global _TRITON_NEXT_POW2
     global _TRITON_CDIV
@@ -266,6 +268,24 @@ def _ensure_triton_dual_rope() -> bool:
     except Exception:
         _TRITON_DUAL_ROPE_AVAILABLE = False
         return False
+    lib_cand: Any = None
+    for mod_name in (
+        "triton.language.extra.cuda.libdevice",
+        "triton.language.extra.libdevice",
+    ):
+        try:
+            cand: Any = importlib.import_module(mod_name)
+            if (
+                hasattr(cand, "mul_rn")
+                and hasattr(cand, "add_rn")
+                and hasattr(cand, "sub_rn")
+            ):
+                lib_cand = cand
+                break
+        except Exception:
+            continue
+    _libdevice = lib_cand
+    use_ieee_rn = lib_cand is not None
 
     @_triton.jit
     def _dsv41_dual_rope_kernel(
@@ -294,6 +314,7 @@ def _ensure_triton_dual_rope() -> bool:
         BLOCK_HALF: _tl.constexpr,
         BLOCK_H: _tl.constexpr,
         INVERSE: _tl.constexpr,
+        USE_IEEE_RN: _tl.constexpr,
     ):
         pid_bs = _tl.program_id(0).to(_tl.int64)
         pid_h_blk = _tl.program_id(1).to(_tl.int64)
@@ -311,8 +332,6 @@ def _ensure_triton_dual_rope() -> bool:
         sn = _tl.load(sin_ptr + s_base + p_i64 * ss_p, mask=p_mask, other=0.0).to(
             _tl.float32
         )
-        if INVERSE:
-            sn = -sn
 
         rope_offs = _tl.arange(0, 2 * BLOCK_HALF)
         rope_mask = rope_offs < (2 * HALF_ROPE)
@@ -334,8 +353,27 @@ def _ensure_triton_dual_rope() -> bool:
                     x_ptr + x_row + rope_idx * sx_d, mask=rope_mask, other=0.0
                 ).to(_tl.float32)
                 x_even, x_odd = _tl.split(_tl.reshape(x_pair, (BLOCK_HALF, 2)))
-                out_even = (x_even * c - x_odd * sn).to(y_ptr.dtype.element_ty)
-                out_odd = (x_even * sn + x_odd * c).to(y_ptr.dtype.element_ty)
+                if USE_IEEE_RN:
+                    # Explicit non-FMA IEEE round-to-nearest matches PyTorch's
+                    # separate FP32 mul + add/sub bit-for-bit, avoiding 1-ULP
+                    # midpoint tie flips across 40 MoE/sparse-index layers.
+                    t1 = _libdevice.mul_rn(x_even, c)
+                    t2 = _libdevice.mul_rn(x_odd, sn)
+                    t3 = _libdevice.mul_rn(x_even, sn)
+                    t4 = _libdevice.mul_rn(x_odd, c)
+                    if INVERSE:
+                        out_even = _libdevice.add_rn(t1, t2).to(y_ptr.dtype.element_ty)
+                        out_odd = _libdevice.sub_rn(t4, t3).to(y_ptr.dtype.element_ty)
+                    else:
+                        out_even = _libdevice.sub_rn(t1, t2).to(y_ptr.dtype.element_ty)
+                        out_odd = _libdevice.add_rn(t3, t4).to(y_ptr.dtype.element_ty)
+                else:
+                    if INVERSE:
+                        out_even = (x_even * c + x_odd * sn).to(y_ptr.dtype.element_ty)
+                        out_odd = (x_odd * c - x_even * sn).to(y_ptr.dtype.element_ty)
+                    else:
+                        out_even = (x_even * c - x_odd * sn).to(y_ptr.dtype.element_ty)
+                        out_odd = (x_even * sn + x_odd * c).to(y_ptr.dtype.element_ty)
                 out_pair = _tl.reshape(_tl.join(out_even, out_odd), (2 * BLOCK_HALF,))
                 _tl.store(y_ptr + y_row + rope_idx, out_pair, mask=rope_mask)
 
@@ -343,6 +381,7 @@ def _ensure_triton_dual_rope() -> bool:
     _TRITON_NEXT_POW2 = _triton.next_power_of_2
     _TRITON_CDIV = _triton.cdiv
     _TRITON_DUAL_ROPE_AVAILABLE = True
+    _dsv41_dual_rope_kernel._use_ieee_rn = use_ieee_rn
     return True
 
 
@@ -418,6 +457,7 @@ def _launch_dsv41_dual_rope_triton(
         BLOCK_HALF=block_half,
         BLOCK_H=block_h,
         INVERSE=inverse,
+        USE_IEEE_RN=bool(getattr(_TRITON_DUAL_ROPE_KERNEL, "_use_ieee_rn", False)),
         num_warps=4,
     )
     return y4.squeeze(2) if orig_ndim == 3 else y4
