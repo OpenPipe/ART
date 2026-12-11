@@ -166,13 +166,25 @@ def collect_local_packed_expert_entries(
                 continue
             group_prefix, slot = slot_match
             key = f"{group_prefix}.{slot.output_suffix}"
-            tensor = torch.stack(
-                [
-                    lora_factor_view(param.data, index).T
-                    for index, expert in enumerate(module.expert_ids)
-                    if expert is not None
-                ]
+            is_compact_shared = slot.pack_layout == "compact_expert_3d" and bool(
+                getattr(param, "lora_shared_expert", False)
             )
+            if is_compact_shared:
+                if expert_start != 0:
+                    continue
+                tensor = param.data[0].T.unsqueeze(0)
+                entry_expert_start = 0
+                entry_expert_count = 1
+            else:
+                tensor = torch.stack(
+                    [
+                        lora_factor_view(param.data, index).T
+                        for index, expert in enumerate(module.expert_ids)
+                        if expert is not None
+                    ]
+                )
+                entry_expert_start = expert_start
+                entry_expert_count = expert_count
             source_keys = module._expected_weight_keys(suffix.removesuffix(".weight"))
             target_dtype = (
                 adapter_dtypes[source_keys[0]]
@@ -190,8 +202,8 @@ def collect_local_packed_expert_entries(
                     shape=tuple(int(dim) for dim in tensor.shape),
                     dtype_name=_dtype_name(tensor.dtype),
                     manifest=module._manifest_for_param(param),
-                    expert_start=expert_start,
-                    expert_count=expert_count,
+                    expert_start=entry_expert_start,
+                    expert_count=entry_expert_count,
                     pack_layout=slot.pack_layout,
                 )
             )
@@ -465,6 +477,10 @@ def _pack_merged_expert_blocks(
         next_expert += meta.expert_count
 
     joined = torch.cat(ordered_blocks, dim=0)
+    if first_layout == "compact_expert_3d":
+        if joined.ndim != 3:
+            raise RuntimeError(f"{key}: compact_expert_3d layout requires 3D blocks")
+        return joined.contiguous()
     if first_layout == "expert_rows":
         if joined.ndim != 3:
             raise RuntimeError(f"{key}: expert_rows layout requires 3D blocks")

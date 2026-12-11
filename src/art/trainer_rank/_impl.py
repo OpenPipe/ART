@@ -5242,6 +5242,60 @@ class TrainerRank:
             dict[str, object] | None,
             forward_kwargs.pop("extra_block_kwargs", None),
         )
+        decoder_attention_mask = forward_kwargs.get("attention_mask", attention_mask)
+        decoder_packed_seq_params = forward_kwargs.get(
+            "packed_seq_params", prepared.packed_seq_params
+        )
+        if not hasattr(model, "_preprocess"):
+            if getattr(model, "rotary_pos_emb", None) is not None:
+                raise NotImplementedError(
+                    f"{type(model).__name__} defines rotary_pos_emb without "
+                    "_preprocess(); RoPE HybridModel forward is not supported "
+                    "in _decoder_hidden"
+                )
+            embed_pos = (
+                prepared.position_ids
+                if getattr(
+                    getattr(model, "embedding", None), "add_position_embedding", False
+                )
+                else None
+            )
+            decoder_input = (
+                model.embedding(
+                    input_ids=prepared.tokens,
+                    position_ids=embed_pos,
+                )
+                if getattr(model, "pre_process", True)
+                else None
+            )
+            if prepared.vision_scatter is not None and decoder_input is not None:
+                scatter = prepared.vision_scatter
+                if int(scatter.dst_rows.numel()) > 0:
+                    vision_rows = (
+                        scatter.packed_embeddings.index_select(0, scatter.src_rows)
+                        .to(dtype=decoder_input.dtype)
+                        .unsqueeze(1)
+                    )
+                    decoder_input = decoder_input.index_copy(
+                        0, scatter.dst_rows, vision_rows
+                    )
+            if (
+                decoder_input is not None
+                and torch.is_grad_enabled()
+                and decoder_input.is_leaf
+                and not decoder_input.requires_grad
+            ):
+                decoder_input.requires_grad_(True)
+            return cast(
+                torch.Tensor,
+                model.decoder(
+                    hidden_states=decoder_input,
+                    attention_mask=decoder_attention_mask,
+                    rotary_pos_emb=None,
+                    packed_seq_params=decoder_packed_seq_params,
+                    **(extra_block_kwargs or {}),
+                ),
+            )
         if prepared.vision_scatter is not None:
             embed_pos = (
                 prepared.position_ids
@@ -5295,12 +5349,12 @@ class TrainerRank:
             torch.Tensor,
             model.decoder(
                 hidden_states=decoder_input,
-                attention_mask=attention_mask,
+                attention_mask=decoder_attention_mask,
                 rotary_pos_emb=rotary_pos_emb,
                 rotary_pos_cos=rotary_pos_cos,
                 rotary_pos_sin=rotary_pos_sin,
                 rotary_pos_cos_sin=rotary_pos_cos_sin,
-                packed_seq_params=prepared.packed_seq_params,
+                packed_seq_params=decoder_packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
                 **(extra_block_kwargs or {}),
@@ -6891,7 +6945,9 @@ def _language_model(model: torch.nn.Module) -> "GPTModel":
     module: object = model
     while hasattr(module, "module"):
         module = getattr(module, "module")
-    if hasattr(module, "_preprocess") and hasattr(module, "decoder"):
+    if (hasattr(module, "_preprocess") or hasattr(module, "embedding")) and hasattr(
+        module, "decoder"
+    ):
         return cast("GPTModel", module)
     language_model = getattr(module, "language_model", None)
     if language_model is not None:

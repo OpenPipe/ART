@@ -53,6 +53,8 @@ def canonical_art_param_name(name: str) -> str:
                     "in_proj",
                     "linear_fc1",
                     "linear_fc2",
+                    "fc1_latent_proj",
+                    "fc2_latent_proj",
                 }
                 and nxt == current
             ):

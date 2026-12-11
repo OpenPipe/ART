@@ -25,6 +25,7 @@ ExpertPackedLoraLayout = Literal[
     "expert_rows",
     "rank_major_expert_cols",
     "interleaved_gate_up_rank_major_expert_cols",
+    "compact_expert_3d",
 ]
 HfWeightSourceKind = Literal["direct", "bridge_materialized"]
 

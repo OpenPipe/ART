@@ -121,9 +121,22 @@ def install_mamba_prefix_tree_hooks(model_chunks: Sequence[Any]) -> None:
                 packed_seq_params_by_layout: Any | None = None,
                 cp_layout_plan: Any | None = None,
                 input_ids: torch.Tensor | None = None,
+                rotary_pos_cos: torch.Tensor | None = None,
+                rotary_pos_sin: torch.Tensor | None = None,
+                rotary_pos_cos_sin: torch.Tensor | None = None,
+                sequence_len_offset: torch.Tensor | None = None,
                 _original=original,
             ) -> torch.Tensor:
                 if not _has_mamba_plan(attention_mask):
+                    extra_kwargs: dict[str, Any] = {}
+                    if rotary_pos_cos is not None:
+                        extra_kwargs["rotary_pos_cos"] = rotary_pos_cos
+                    if rotary_pos_sin is not None:
+                        extra_kwargs["rotary_pos_sin"] = rotary_pos_sin
+                    if rotary_pos_cos_sin is not None:
+                        extra_kwargs["rotary_pos_cos_sin"] = rotary_pos_cos_sin
+                    if sequence_len_offset is not None:
+                        extra_kwargs["sequence_len_offset"] = sequence_len_offset
                     return _original(
                         hidden_states,
                         attention_mask,
@@ -135,6 +148,7 @@ def install_mamba_prefix_tree_hooks(model_chunks: Sequence[Any]) -> None:
                         packed_seq_params_by_layout=packed_seq_params_by_layout,
                         cp_layout_plan=cp_layout_plan,
                         input_ids=input_ids,
+                        **extra_kwargs,
                     )
                 if (
                     packed_seq_params_by_layout is not None

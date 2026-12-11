@@ -1011,12 +1011,30 @@ def _load_inkling2_vision_sidecar(
     )
 
 
+def _load_nemotron_omni_vision_sidecar(
+    model_name_or_path: str,
+    *,
+    hf_config: Any,
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> VisionSidecar:
+    from art.megatron.nemotron_vision import NemotronOmniVisionSidecar
+
+    return NemotronOmniVisionSidecar.from_hf_pretrained(
+        model_name_or_path,
+        hf_config=hf_config,
+        device=device,
+        dtype=dtype,
+    )
+
+
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen4_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("glm5_next", Glm5NextVisionSidecar.from_hf_pretrained)
 register_vision_sidecar("inkling2", _load_inkling2_vision_sidecar)
 register_vision_sidecar("inkling2_loop", _load_inkling2_vision_sidecar)
+register_vision_sidecar("nemotron_h_omni", _load_nemotron_omni_vision_sidecar)
 
 
 def load_vision_sidecar(
@@ -1096,9 +1114,19 @@ def load_vision_sidecar_for_runtime(
     )
 
 
+def __getattr__(name: str) -> Any:
+    if name == "NemotronOmniVisionSidecar":
+        from art.megatron.nemotron_vision import NemotronOmniVisionSidecar
+
+        globals()[name] = NemotronOmniVisionSidecar
+        return NemotronOmniVisionSidecar
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "Glm5NextVisionSidecar",
     "ImageInput",
+    "NemotronOmniVisionSidecar",
     "Qwen35VisionSidecar",
     "VisionSidecar",
     "VisionSidecarFactory",

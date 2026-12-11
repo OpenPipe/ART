@@ -144,6 +144,20 @@ _NEMOTRON_H_TARGET_MODULES = (
     "down_proj",
     "experts",
 )
+_NEMOTRON_35_SUPER_VL_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj",
+    "out_proj",
+    "up_proj",
+    "down_proj",
+    "experts",
+    "fc1_latent_proj",
+    "fc2_latent_proj",
+    "lm_head",
+)
 
 DEFAULT_DENSE_SPEC = ModelSupportSpec(
     key="default_dense",
@@ -378,6 +392,19 @@ NEMOTRON_H_SPEC = ModelSupportSpec(
     ),
 )
 
+NEMOTRON_35_SUPER_VL_SPEC = ModelSupportSpec(
+    key="nemotron_35_super_vl",
+    handler_key=_NEMOTRON_H_HANDLER_KEY,
+    is_moe=True,
+    model_names=("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",),
+    default_target_modules=_NEMOTRON_35_SUPER_VL_TARGET_MODULES,
+    native_vllm_lora_status=_VALIDATED_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(
+        transformers="5.12.1",
+        megatron_bridge="e1a207ac757e5d0ed94d8ffbe1cbd28e81d8c084",
+    ),
+)
+
 INKLING2_SPEC = ModelSupportSpec(
     key="inkling2",
     handler_key=_INKLING2_HANDLER_KEY,
@@ -410,6 +437,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     GPT_OSS_MOE_SPEC,
     INKLING2_SPEC,
     NEMOTRON_H_SPEC,
+    NEMOTRON_35_SUPER_VL_SPEC,
 )
 PROBE_ONLY_MODEL_SUPPORT_SPECS: tuple[ModelSupportSpec, ...] = ()
 _ALL_MODEL_SUPPORT_SPECS = (
@@ -531,6 +559,10 @@ _BRIDGE_REGISTRATION_IMPORTS: dict[str, tuple[str, str]] = {
         "art.megatron.model_support.handlers.inkling2",
         "ensure_inkling2_bridge_registered",
     ),
+    "nemotron_35_super_vl": (
+        "art.megatron.model_support.handlers.nemotron_h",
+        "ensure_nemotron_super_vl_text_only_bridge_registered",
+    ),
 }
 _HANDLERS_BY_KEY: dict[str, ModelSupportHandler] = {}
 _REGISTERED_BRIDGE_KEYS: set[str] = set()
@@ -551,6 +583,7 @@ GLM53_MODELS = frozenset(GLM53_SPEC.model_names)
 GPT_OSS_MOE_MODELS = frozenset(GPT_OSS_MOE_SPEC.model_names)
 INKLING2_MODELS = frozenset(INKLING2_SPEC.model_names)
 NEMOTRON_H_MODELS = frozenset(NEMOTRON_H_SPEC.model_names)
+NEMOTRON_35_SUPER_VL_MODELS = frozenset(NEMOTRON_35_SUPER_VL_SPEC.model_names)
 
 
 class UnsupportedModelArchitectureError(ValueError):
