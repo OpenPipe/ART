@@ -10,6 +10,12 @@ This project uses the `uv` package manager.
 
 - Always run tests before committing. The test command is `uv run prek run --all-files`.
 
+## Megatron model support & shared trainer runtime
+
+- **Preserve existing model contracts on shared handlers**: Handlers like `nemotron_h` and `default_moe` serve multiple models and callers (`per_expert`, partial `target_modules` subsets, stock vLLM / Serverless Inference). Keep existing default `ModelSupportSpec.default_target_modules` and `per_expert` export formats working unless explicitly removing a model; gate new wire formats (e.g. `shared_outer` 3D `w1`/`w2`) on opt-in config or the new model spec.
+- **Audit all callers of shared runtime modules**: Before finalizing edits to `routed_experts.py`, `trainer_rank/_impl.py`, `lora.py`, `lora_publish.py`, `adapter_export.py`, or `vision.py`, grep every caller and check interactions with sibling models — including looped models (`inkling2`, e.g. `art_num_route_layers`), batch grouping keys (`_group_active_request_indices`), and partial PP stages.
+- **Do not rely on `SKIPPED` Megatron tests**: Never open or update a PR when newly added or modified `megatron`-gated unit tests were only skipped locally (e.g. on macOS without `megatron`). Run the affected tests plus cross-model suites (`test_trainer_rank_routed_experts.py`, `test_lora_layouts.py`, `test_trainer_rank_lora_export_config.py`, `test_model_support_import_boundary.py`) inside `megatron_runtime/.venv` before pushing.
+
 ## Releases
 
 - If asked to help with a release, refer to the checklist in CONTRIBUTING.md. Be sure to first share a draft of the release notes with the user before actually publishing the release to GitHub.
