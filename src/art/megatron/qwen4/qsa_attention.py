@@ -10,6 +10,12 @@ of `Qwen/Qwen4-35B-A3B`:
   - `q_norm`, `k_norm`: `Qwen4RMSNorm(256, eps=1e-6)` (`1 + weight`).
   - `indexer`: `Qwen4QSAIndexer` (replicated across TP, `index_qk_proj` + `q_layernorm` + `k_layernorm`).
   - Partial interleaved M-RoPE (`rotary_dim=64`, `mrope_section=[11, 11, 10]`, `rope_theta=1e7`).
+  - Dense causal FlashAttention / FlexAttention / ART CP fast path when every query has
+    `<= token_budget + compress_ratio - 1` (`<= 2051`) visible keys (`ART_QWEN4_QSA_DENSE_SHORTCUT=1`),
+    eliminating indexer + TileLang sparse attention overhead completely on short/medium batches.
+  - Leak-free AC recompute caching of frozen `@torch.no_grad()` `topk_indices`
+    (`ART_QWEN4_CACHE_QSA_INDICES=1`), eliminating the duplicate indexer forward and CP
+    stage exchange during activation recomputation.
   - Sparse attention via `art.megatron.qwen4.tilelang_qsa` (both CP=1 and CP>1 via
     ART's `cp_stage` KV exchange + backward reduction).
   - Sigmoid output gate: `attn_output = attn_output * torch.sigmoid(gate)` -> `o_proj`.
@@ -18,8 +24,11 @@ of `Qwen/Qwen4-35B-A3B`:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import math
-from typing import Any, cast
+import os
+import sys
+from typing import Any, Literal, cast
 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (
@@ -31,8 +40,15 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_size
 import torch
 from torch import Tensor
+import torch.nn.functional as F
 
+from art.megatron.context_parallel.executor import run_context_parallel
 from art.megatron.context_parallel.types import ArtContextParallelState
+from art.megatron.flex_attn.attention import (
+    FlexAttentionWrapper,
+    PrefixTreeAttentionState,
+)
+from art.megatron.flex_attn.compiled import flash_sparse_block_size_for_head_dim
 from art.megatron.glm52.cp_stage import (
     drain_stage_fetches,
     launch_remote_stage_fetches,
@@ -51,6 +67,60 @@ from art.megatron.qwen4.tilelang_qsa import (
     forward_tilelang,
     qsa_sparse_gqa,
 )
+
+_FA4_FUNC: Any = None
+_FA4_VARLEN_FUNC: Any = None
+try:
+    _fa4_mod = importlib.import_module("flash_attn.cute")
+    _FA4_FUNC = getattr(_fa4_mod, "flash_attn_func", None)
+    _FA4_VARLEN_FUNC = getattr(_fa4_mod, "flash_attn_varlen_func", None)
+except Exception:
+    _FA4_FUNC = None
+    _FA4_VARLEN_FUNC = None
+
+
+def _env_flag_enabled(name: str, *, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def qsa_dense_shortcut_enabled() -> bool:
+    return _env_flag_enabled("ART_QWEN4_QSA_DENSE_SHORTCUT", default=True)
+
+
+def qsa_cache_indices_enabled() -> bool:
+    return _env_flag_enabled("ART_QWEN4_CACHE_QSA_INDICES", default=True)
+
+
+def _qsa_checkpoint_phase() -> Literal["none", "save", "recompute"]:
+    """Detect Megatron / TransformerEngine activation checkpointing phase with zero sync."""
+    tp_rand = sys.modules.get("megatron.core.tensor_parallel.random")
+    if tp_rand is not None:
+        is_ckpt_fn = getattr(tp_rand, "is_checkpointing", None)
+        if callable(is_ckpt_fn) and bool(is_ckpt_fn()):
+            return "recompute" if torch.is_grad_enabled() else "save"
+
+    te_base = sys.modules.get("transformer_engine.pytorch.module.base")
+    if te_base is not None:
+        is_fp8_recomp = getattr(te_base, "is_fp8_activation_recompute_enabled", None)
+        in_recomp_phase = getattr(te_base, "in_fp8_activation_recompute_phase", None)
+        if callable(is_fp8_recomp) and bool(is_fp8_recomp()):
+            if callable(in_recomp_phase) and bool(in_recomp_phase()):
+                return "recompute"
+            return "save"
+
+    return "none"
+
+
+def _can_use_fa4_dense(q: Tensor, k: Tensor, v: Tensor) -> bool:
+    if not q.is_cuda or q.dtype is not torch.bfloat16:
+        return False
+    if k.dtype is not torch.bfloat16 or v.dtype is not torch.bfloat16:
+        return False
+    major, _ = torch.cuda.get_device_capability(q.device)
+    return major >= 9
 
 
 @dataclass
@@ -396,6 +466,21 @@ class Qwen4QSAAttention(MegatronModule):
         self.k_lora: Any = None
         self.v_lora: Any = None
 
+        # Lazy dense FlexAttention wrapper (only constructed when branching prefix-tree
+        # dense shortcut triggers) and standalone AC recompute cache for `qwen4_state is None`.
+        self._dense_flex_kernel: FlexAttentionWrapper | None = None
+        self._standalone_topk_cache: dict[
+            tuple[tuple[int, ...], torch.device], Tensor
+        ] = {}
+
+    def _get_dense_flex_kernel(self) -> FlexAttentionWrapper:
+        if self._dense_flex_kernel is None:
+            triton_stages_2 = (self.head_dim,) if self.head_dim >= 256 else ()
+            self._dense_flex_kernel = FlexAttentionWrapper(
+                triton_num_stages_2_head_dims=triton_stages_2
+            )
+        return self._dense_flex_kernel
+
     def _gather_sp(self, x: Tensor) -> Tensor:
         if not self.config.sequence_parallel or self.tp_size == 1:
             return x
@@ -410,69 +495,196 @@ class Qwen4QSAAttention(MegatronModule):
             out = out + lora(x_in)
         return out
 
-    @torch.compiler.disable
-    def forward(
+    def _max_dense_logical_pos(self) -> int:
+        """Maximum 0-indexed logical position where QSA selects 100% of causal keys."""
+        return self.indexer.token_budget + self.indexer.compress_ratio - 2
+
+    def _try_dense_shortcut(
         self,
-        hidden_states: Tensor,  # [S, B, H]
-        attention_mask: Tensor | None = None,
-        rotary_pos_emb: Tensor | None = None,
-        attention_bias: Any = None,
-        packed_seq_params: Any = None,
-        **_kwargs: Any,
-    ) -> tuple[Tensor, Tensor | None]:
-        del attention_mask, packed_seq_params, _kwargs
+        q: Tensor,  # [B, S, H_q, D]
+        k: Tensor,  # [B, S, H_kv, D]
+        v: Tensor,  # [B, S, H_kv, D]
+        *,
+        qwen4_state: Qwen4PrefixTreeState | None,
+        attention_bias: Any,
+    ) -> Tensor | None:
+        """Run exact dense causal attention when every query has <= 2051 visible keys.
 
-        # Project Q+gate, K, V in [S, B, *]
-        q_and_gate = self._apply_col_proj(self.q_proj, self.q_lora, hidden_states)
-        k_proj_out = self._apply_col_proj(self.k_proj, self.k_lora, hidden_states)
-        v_proj_out = self._apply_col_proj(self.v_proj, self.v_lora, hidden_states)
+        Returns `[B, S, H_q, D]` output or `None` if sparse QSA is required.
+        """
+        if not qsa_dense_shortcut_enabled():
+            return None
 
-        seq_len, bsz, _ = q_and_gate.shape
-        # Native HF/vLLM layout: [S, B, local_q_heads, 2 * head_dim] -> chunk(2, dim=-1)
-        q_sbh, gate_sbh = q_and_gate.view(
-            seq_len, bsz, self.local_q_heads, self.head_dim * 2
-        ).chunk(2, dim=-1)
+        bsz, seq_len, _, _ = q.shape
+        max_dense_pos = self._max_dense_logical_pos()
+        enable_gqa = self.local_q_heads != self.local_kv_heads
 
-        # Transpose to [B, S, H, D] for norms, RoPE, indexer, and sparse GQA
-        q = self.q_norm(q_sbh.transpose(0, 1).contiguous())
-        gate = gate_sbh.transpose(0, 1).reshape(
-            bsz, seq_len, self.local_q_heads * self.head_dim
-        )
-        k = self.k_norm(
-            k_proj_out.view(seq_len, bsz, self.local_kv_heads, self.head_dim)
-            .transpose(0, 1)
-            .contiguous()
-        )
-        v = (
-            v_proj_out.view(seq_len, bsz, self.local_kv_heads, self.head_dim)
-            .transpose(0, 1)
-            .contiguous()
-        )
-
-        cos, sin = _rotary_cos_sin(
-            rotary_pos_emb,
-            seq_len=seq_len,
-            bsz=bsz,
-            device=q.device,
-            dtype=q.dtype,
-            rotary_dim=self.rotary_dim,
-            rope_theta=self.rope_theta,
-        )
-        q = apply_qwen4_rope(q, cos.unsqueeze(2), sin.unsqueeze(2))
-        k = apply_qwen4_rope(k, cos.unsqueeze(2), sin.unsqueeze(2))
-
-        # Indexer input (gathered across SP if needed) in [B, S, H]
-        hs_for_idx = (
-            (
-                self._gather_sp(hidden_states).detach()
-                if self.config.sequence_parallel
-                else hidden_states.detach()
+        # Case 1: Contiguous unpadded sequence (`qwen4_state is None`).
+        if qwen4_state is None:
+            if seq_len == 0:
+                return q.new_empty(q.shape)
+            if seq_len - 1 > max_dense_pos:
+                return None
+            if _FA4_FUNC is not None and _can_use_fa4_dense(q, k, v):
+                res = _FA4_FUNC(q, k, v, softmax_scale=self.scaling, causal=True)
+                return res[0] if isinstance(res, tuple) else res
+            out_bhsd = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                is_causal=True,
+                scale=self.scaling,
+                enable_gqa=enable_gqa,
             )
-            .transpose(0, 1)
-            .contiguous()
-        )
+            return out_bhsd.transpose(1, 2)
 
-        qwen4_state = _extract_qwen4_state(attention_bias)
+        # Prefix-tree / CP state: require known `max_logical_pos` within dense budget.
+        state_max_pos = int(qwen4_state.max_logical_pos)
+        if state_max_pos < 0 or state_max_pos > max_dense_pos:
+            return None
+
+        # Case 2: CP > 1 (`ArtContextParallelState`).
+        if qwen4_state.context_parallel_state is not None:
+            if not isinstance(attention_bias, ArtContextParallelState) or bsz != 1:
+                return None
+            # Verify the head-dim-matched block mask variant was prepared uniformly
+            # across all CP ranks (as production `microbatches.py` does) so we never
+            # trigger unprepared-mask errors or rank divergence.
+            required_block_size = flash_sparse_block_size_for_head_dim(
+                head_dim=self.head_dim,
+                head_dim_v=self.head_dim,
+                device=q.device,
+            )
+            prepared_variants = getattr(attention_bias, "block_mask_variants", ())
+            has_prepared_variant = any(
+                v.sliding_window is None
+                and (
+                    tuple(v.block_size)
+                    if isinstance(v.block_size, tuple)
+                    else (int(v.block_size), int(v.block_size))
+                )
+                == tuple(required_block_size)
+                for v in prepared_variants
+            )
+            if not has_prepared_variant:
+                return None
+            q_sbh = q.view(seq_len, 1, self.local_q_heads, self.head_dim)
+            k_sbh = k.view(seq_len, 1, self.local_kv_heads, self.head_dim)
+            v_sbh = v.view(seq_len, 1, self.local_kv_heads, self.head_dim)
+            out_sbh = run_context_parallel(
+                query=q_sbh,
+                key=k_sbh,
+                value=v_sbh,
+                state=attention_bias,
+                scale=self.scaling,
+                enable_gqa=enable_gqa,
+                compile_enabled=True,
+                sliding_window=None,
+                triton_num_stages_2_head_dims=(
+                    (self.head_dim,) if self.head_dim >= 256 else ()
+                ),
+            )
+            return out_sbh.view(1, seq_len, self.local_q_heads, self.head_dim)
+
+        # Case 3: CP = 1 flat non-branching packed varlen sequences (`B = 1`).
+        if bsz == 1 and len(qwen4_state.rows) == 1:
+            row = qwen4_state.rows[0]
+            valid = int(row.valid_tokens)
+            if valid == 0:
+                return q.new_zeros(q.shape)
+            if (
+                row.is_flat_varlen
+                and row.cu_seqlens is not None
+                and _FA4_VARLEN_FUNC is not None
+                and _can_use_fa4_dense(q, k, v)
+            ):
+                q_v = q[0, :valid].contiguous()
+                k_v = k[0, :valid].contiguous()
+                v_v = v[0, :valid].contiguous()
+                res = _FA4_VARLEN_FUNC(
+                    q_v,
+                    k_v,
+                    v_v,
+                    cu_seqlens_q=row.cu_seqlens,
+                    cu_seqlens_k=row.cu_seqlens,
+                    max_seqlen_q=int(row.max_seqlen),
+                    max_seqlen_k=int(row.max_seqlen),
+                    softmax_scale=self.scaling,
+                    causal=True,
+                )
+                out_v = res[0] if isinstance(res, tuple) else res
+                if valid == seq_len:
+                    return out_v.unsqueeze(0)
+                return F.pad(out_v.unsqueeze(0), (0, 0, 0, 0, 0, seq_len - valid))
+
+        # Case 4: CP = 1 branching prefix-tree (or non-FA4 fallback) via FlexAttention.
+        if isinstance(attention_bias, PrefixTreeAttentionState):
+            block_mask = attention_bias.block_mask_for_window(None)
+            flex_kernel = self._get_dense_flex_kernel()
+            out_bhsd = flex_kernel(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                block_mask=block_mask,
+                scale=self.scaling,
+                enable_gqa=enable_gqa,
+            )
+            out = out_bhsd.transpose(1, 2)
+            # Zero any padding tail tokens to match TileLang QSA exact masked-row semantics.
+            for row in qwen4_state.rows:
+                valid = int(row.valid_tokens)
+                if valid < seq_len:
+                    mask = torch.arange(seq_len, device=out.device) < valid
+                    if bsz == 1:
+                        out = out * mask.view(1, seq_len, 1, 1)
+                    else:
+                        row_mask = torch.ones(
+                            (bsz, seq_len, 1, 1), device=out.device, dtype=out.dtype
+                        )
+                        row_mask[row.row_index, valid:, 0, 0] = 0
+                        out = out * row_mask
+            return out
+
+        # No dense mask object available (e.g. standalone unit test with raw Qwen4 state):
+        # fall through cleanly to sparse path (whose dense-row fast path skips scoring).
+        return None
+
+    def _get_or_compute_topk_indices(
+        self,
+        *,
+        hidden_states: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        qwen4_state: Qwen4PrefixTreeState | None,
+        bsz: int,
+        seq_len: int,
+    ) -> Tensor:
+        """Compute frozen indexer `topk_indices`, reusing cached indices on AC recompute."""
+        cache_enabled = qsa_cache_indices_enabled()
+        phase = _qsa_checkpoint_phase() if cache_enabled else "none"
+        shape_key = (bsz, seq_len, self.hidden_size)
+        device = hidden_states.device
+
+        if phase == "recompute":
+            if qwen4_state is not None:
+                entry = qwen4_state._topk_cache.pop(self.layer_number, None)
+                if entry is not None and entry[0] == shape_key and entry[1] == device:
+                    return entry[2]
+            else:
+                cached = self._standalone_topk_cache.pop((shape_key, device), None)
+                if cached is not None:
+                    return cached
+
+        # Prepare indexer input in [B, S, H] without unnecessary copy for B=1.
+        hs_raw = (
+            self._gather_sp(hidden_states).detach()
+            if self.config.sequence_parallel
+            else hidden_states.detach()
+        )
+        if bsz == 1:
+            hs_for_idx = hs_raw.view(1, seq_len, -1)
+        else:
+            hs_for_idx = hs_raw.transpose(0, 1).contiguous()
 
         if qwen4_state is not None and qwen4_state.context_parallel_state is not None:
             cp_state = qwen4_state.context_parallel_state
@@ -500,9 +712,6 @@ class Qwen4QSAAttention(MegatronModule):
                     sin_combined=sin_comb.unsqueeze(0),
                     state=qwen4_state,
                 )
-            attn_out = _ContextParallelQsaSparseGqa.apply(
-                q, k, v, topk_indices, qwen4_state, self.scaling
-            )
         elif qwen4_state is not None:
             with torch.no_grad():
                 idx_q, idx_k = self.indexer.project_qk(hs_for_idx, cos, sin)
@@ -513,16 +722,118 @@ class Qwen4QSAAttention(MegatronModule):
                     sin_combined=sin,
                     state=qwen4_state,
                 )
-            attn_out = qsa_sparse_gqa(q, k, v, topk_indices, scale=self.scaling)
         else:
             topk_indices = self.indexer.forward_contiguous(hs_for_idx, cos, sin)
-            attn_out = qsa_sparse_gqa(q, k, v, topk_indices, scale=self.scaling)
+
+        if phase == "save":
+            if qwen4_state is not None:
+                qwen4_state._topk_cache[self.layer_number] = (
+                    shape_key,
+                    device,
+                    topk_indices,
+                )
+            else:
+                self._standalone_topk_cache.clear()
+                self._standalone_topk_cache[(shape_key, device)] = topk_indices
+
+        return topk_indices
+
+    @torch.compiler.disable
+    def forward(
+        self,
+        hidden_states: Tensor,  # [S, B, H]
+        attention_mask: Tensor | None = None,
+        rotary_pos_emb: Tensor | None = None,
+        attention_bias: Any = None,
+        packed_seq_params: Any = None,
+        **_kwargs: Any,
+    ) -> tuple[Tensor, Tensor | None]:
+        del attention_mask, packed_seq_params, _kwargs
+
+        # Project Q+gate, K, V in [S, B, *]
+        q_and_gate = self._apply_col_proj(self.q_proj, self.q_lora, hidden_states)
+        k_proj_out = self._apply_col_proj(self.k_proj, self.k_lora, hidden_states)
+        v_proj_out = self._apply_col_proj(self.v_proj, self.v_lora, hidden_states)
+
+        seq_len, bsz, _ = q_and_gate.shape
+        # Native HF/vLLM layout: [S, B, local_q_heads, 2 * head_dim] -> chunk(2, dim=-1).
+        # For B=1 (all packed Megatron batches), view directly as [1, S, H, D] with zero copies.
+        if bsz == 1:
+            q_bshd, gate_bshd = q_and_gate.view(
+                1, seq_len, self.local_q_heads, self.head_dim * 2
+            ).chunk(2, dim=-1)
+            q = self.q_norm(q_bshd)
+            k = self.k_norm(
+                k_proj_out.view(1, seq_len, self.local_kv_heads, self.head_dim)
+            )
+            v = v_proj_out.view(1, seq_len, self.local_kv_heads, self.head_dim)
+        else:
+            q_sbh, gate_sbh = q_and_gate.view(
+                seq_len, bsz, self.local_q_heads, self.head_dim * 2
+            ).chunk(2, dim=-1)
+            q = self.q_norm(q_sbh.transpose(0, 1))
+            gate_bshd = gate_sbh.transpose(0, 1)
+            k = self.k_norm(
+                k_proj_out.view(
+                    seq_len, bsz, self.local_kv_heads, self.head_dim
+                ).transpose(0, 1)
+            )
+            v = (
+                v_proj_out.view(seq_len, bsz, self.local_kv_heads, self.head_dim)
+                .transpose(0, 1)
+                .contiguous()
+            )
+
+        cos, sin = _rotary_cos_sin(
+            rotary_pos_emb,
+            seq_len=seq_len,
+            bsz=bsz,
+            device=q.device,
+            dtype=q.dtype,
+            rotary_dim=self.rotary_dim,
+            rope_theta=self.rope_theta,
+        )
+        q = apply_qwen4_rope(q, cos.unsqueeze(2), sin.unsqueeze(2))
+        k = apply_qwen4_rope(k, cos.unsqueeze(2), sin.unsqueeze(2))
+
+        qwen4_state = _extract_qwen4_state(attention_bias)
+
+        attn_out = self._try_dense_shortcut(
+            q,
+            k,
+            v,
+            qwen4_state=qwen4_state,
+            attention_bias=attention_bias,
+        )
+        if attn_out is None:
+            topk_indices = self._get_or_compute_topk_indices(
+                hidden_states=hidden_states,
+                cos=cos,
+                sin=sin,
+                qwen4_state=qwen4_state,
+                bsz=bsz,
+                seq_len=seq_len,
+            )
+            if (
+                qwen4_state is not None
+                and qwen4_state.context_parallel_state is not None
+            ):
+                attn_out = _ContextParallelQsaSparseGqa.apply(
+                    q, k, v, topk_indices, qwen4_state, self.scaling
+                )
+            else:
+                attn_out = qsa_sparse_gqa(q, k, v, topk_indices, scale=self.scaling)
 
         # Output sigmoid gate & row-parallel o_proj -> [S, B, H]
-        attn_out = attn_out.reshape(
-            bsz, seq_len, self.local_q_heads * self.head_dim
-        ) * torch.sigmoid(gate)
-        attn_sbd = attn_out.transpose(0, 1).contiguous()
+        gated = attn_out * torch.sigmoid(gate_bshd)
+        if bsz == 1:
+            attn_sbd = gated.reshape(seq_len, 1, self.local_q_heads * self.head_dim)
+        else:
+            attn_sbd = (
+                gated.reshape(bsz, seq_len, self.local_q_heads * self.head_dim)
+                .transpose(0, 1)
+                .contiguous()
+            )
         output, bias = self.o_proj(attn_sbd)
         return output, bias
 
@@ -530,4 +841,6 @@ class Qwen4QSAAttention(MegatronModule):
 __all__ = [
     "Qwen4QSAAttention",
     "Qwen4QSAAttentionSubmodules",
+    "qsa_cache_indices_enabled",
+    "qsa_dense_shortcut_enabled",
 ]
