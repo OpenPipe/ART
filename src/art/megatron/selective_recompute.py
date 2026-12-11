@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
 from types import MethodType
@@ -62,6 +63,7 @@ LayerRecomputeMode = Literal[
     "core_attn_keep",
     "mlp_keep",
     "core_attn_and_mlp_keep",
+    "qwen4_mlp_only",
 ]
 
 _NONE_POLICIES = frozenset(
@@ -702,6 +704,9 @@ def _enable_layernorm_recompute(layer: Any, enabled: bool) -> None:
 
 
 _SELECTIVE_DISPATCH_FLAG = "_art_selective_recompute_dispatch"
+_ACTIVE_DYNAMIC_PLAN_VAR: ContextVar[SelectiveRecomputePlan | None] = ContextVar(
+    "_art_active_dynamic_selective_recompute_plan", default=None
+)
 
 
 def _selective_checkpointed_forward(
@@ -737,7 +742,12 @@ def _selective_checkpointed_forward(
     # Upstream hands this only to MambaLayer slots of a HybridStack; TransformerBlock
     # layers never take it.
     del packed_sequence_cp_metadata
-    plan = cast(SelectiveRecomputePlan, self._art_selective_recompute_plan)
+    dyn_plan = _ACTIVE_DYNAMIC_PLAN_VAR.get()
+    plan = (
+        dyn_plan
+        if dyn_plan is not None
+        else cast(SelectiveRecomputePlan, self._art_selective_recompute_plan)
+    )
     num_layers = int(self.num_layers_per_pipeline_rank)
     if len(plan.layer_specs) != num_layers or len(self.layers) != num_layers:
         raise RuntimeError(
@@ -757,7 +767,9 @@ def _selective_checkpointed_forward(
         rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
     )
 
-    def _make_layer_forward(index: int) -> Callable[..., tuple[Tensor, Any]]:
+    def _make_layer_forward(
+        index: int, *, checkpoint_mlp_only: bool = False
+    ) -> Callable[..., tuple[Tensor, Any]]:
         def _custom_forward(
             hidden_states: Tensor,
             attention_mask: Tensor,
@@ -796,6 +808,8 @@ def _selective_checkpointed_forward(
                 "packed_seq_params": layer_packed_seq_params,
                 "padding_mask": padding_mask,
             }
+            if checkpoint_mlp_only:
+                layer_kwargs["checkpoint_mlp_only"] = True
             inner_layer = getattr(layer, "inner_layer", None)
             router = getattr(
                 getattr(inner_layer if inner_layer is not None else layer, "mlp", None),
@@ -818,7 +832,10 @@ def _selective_checkpointed_forward(
         return _custom_forward
 
     for layer_idx, spec in enumerate(plan.layer_specs):
-        fn = _make_layer_forward(layer_idx)
+        fn = _make_layer_forward(
+            layer_idx,
+            checkpoint_mlp_only=(spec.mode == "qwen4_mlp_only"),
+        )
         args = (
             hidden_states,
             attention_mask,
@@ -879,9 +896,24 @@ def _install_selective_checkpointed_forward_dispatch() -> None:
         return
 
     def dispatch(block: Any, *args: Any, **kwargs: Any) -> Any:
-        if getattr(block, "_art_selective_recompute_plan", None) is None:
-            return original(block, *args, **kwargs)
-        return _selective_checkpointed_forward(block, *args, **kwargs)
+        if getattr(block, "_art_selective_recompute_plan", None) is not None:
+            return _selective_checkpointed_forward(block, *args, **kwargs)
+        qwen4_ctrl = getattr(block, "_art_qwen4_dynamic_ac_controller", None)
+        if qwen4_ctrl is not None:
+            hidden_states = args[0] if args else kwargs["hidden_states"]
+            modes, _ = qwen4_ctrl.resolve_modes(block, hidden_states)
+            if all(mode == "full" for mode in modes):
+                return original(block, *args, **kwargs)
+            dyn_plan = SelectiveRecomputePlan(
+                policy="qwen4_dynamic",
+                layer_specs=tuple(LayerRecomputeSpec(mode=mode) for mode in modes),
+            )
+            token = _ACTIVE_DYNAMIC_PLAN_VAR.set(dyn_plan)
+            try:
+                return _selective_checkpointed_forward(block, *args, **kwargs)
+            finally:
+                _ACTIVE_DYNAMIC_PLAN_VAR.reset(token)
+        return original(block, *args, **kwargs)
 
     setattr(dispatch, _SELECTIVE_DISPATCH_FLAG, True)
     setattr(dispatch, "__wrapped__", original)
@@ -925,6 +957,66 @@ def _install_decoder_selective_checkpointed_forward(
     decoder._art_selective_recompute_plan = plan
 
 
+def _install_qwen4_dynamic_selective_ac(
+    model_chunks: Sequence[Any],
+) -> SelectiveRecomputePlan | None:
+    """Register dynamic HBM-aware selective AC on decoders made of Qwen4 layers."""
+    if not model_chunks:
+        return None
+    try:
+        from megatron.core.transformer.transformer_block import TransformerBlock
+
+        from art.megatron.qwen4.layer import (
+            Qwen4DynamicAcController,
+            Qwen4TransformerLayer,
+            parse_qwen4_selective_ac_policy,
+        )
+        from art.megatron.qwen4.qsa_attention import Qwen4QSAAttention
+    except ImportError:
+        return None
+
+    installed_any = False
+    layer_count = 0
+    for chunk in model_chunks:
+        module: Any = chunk
+        while hasattr(module, "module"):
+            module = module.module
+        lang_model = getattr(module, "language_model", module)
+        decoder = getattr(lang_model, "decoder", None)
+        if not isinstance(decoder, TransformerBlock):
+            continue
+        layers = list(decoder.layers)
+        if not layers or not all(
+            isinstance(layer, Qwen4TransformerLayer) for layer in layers
+        ):
+            continue
+        # Validate env syntax eagerly when a Qwen4 decoder is present.
+        parse_qwen4_selective_ac_policy()
+        if getattr(decoder.config, "recompute_granularity", None) != "full":
+            continue
+        layer_is_qsa = tuple(
+            isinstance(getattr(layer, "self_attention", None), Qwen4QSAAttention)
+            for layer in layers
+        )
+        layer_has_ple = tuple(
+            getattr(layer, "ple", None) is not None for layer in layers
+        )
+        _install_selective_checkpointed_forward_dispatch()
+        decoder._art_qwen4_dynamic_ac_controller = Qwen4DynamicAcController(
+            layer_is_qsa=layer_is_qsa,
+            layer_has_ple=layer_has_ple,
+        )
+        installed_any = True
+        layer_count = len(layers)
+
+    if not installed_any:
+        return None
+    return SelectiveRecomputePlan(
+        policy="qwen4_dynamic",
+        layer_specs=tuple(LayerRecomputeSpec(mode="full") for _ in range(layer_count)),
+    )
+
+
 def install_selective_recompute(
     model_chunks: Sequence[Any],
     provider: Any,
@@ -940,7 +1032,7 @@ def install_selective_recompute(
         None if raw_policy is None else str(raw_policy)
     )
     if parsed is None:
-        return None
+        return _install_qwen4_dynamic_selective_ac(model_chunks)
 
     from megatron.core.ssm.gated_delta_net import GatedDeltaNet
     from megatron.core.transformer.transformer_block import TransformerBlock
