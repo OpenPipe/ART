@@ -28,7 +28,11 @@ from art.megatron.inkling2.ops import (
     static_short_conv,
     unweighted_rms_norm,
 )
-from art.megatron.inkling2.prefix_tree import resolve_inkling2_state
+from art.megatron.inkling2.prefix_tree import (
+    INKLING2_PAIRED_KV_A2A_ENV,
+    inkling2_paired_kv_a2a_enabled,
+    resolve_inkling2_state,
+)
 from art.megatron.inkling2.spec import require_inkling2_spec
 
 
@@ -211,6 +215,12 @@ class Inkling2SelfAttention(MegatronModule):
             ),
         )
 
+    def _dynamic_conv_weights(self, source: Tensor, projection: Tensor) -> Tensor:
+        if self.tp_size > 1:
+            source = copy_to_tensor_model_parallel_region(source, group=self.tp_group)
+        dyn = F.linear(source, projection.to(source.dtype))
+        return dyn.view(*dyn.shape[:-1], self.local_kv_heads, self.conv_width)
+
     def _dynamic_conv(
         self,
         inputs: Tensor,
@@ -220,11 +230,29 @@ class Inkling2SelfAttention(MegatronModule):
         positions: Tensor,
         halo: PrefixTreeSconvPlan | None,
     ) -> Tensor:
-        if self.tp_size > 1:
-            source = copy_to_tensor_model_parallel_region(source, group=self.tp_group)
-        dyn = F.linear(source, projection.to(source.dtype))
-        dyn = dyn.view(*dyn.shape[:-1], self.local_kv_heads, self.conv_width)
+        dyn = self._dynamic_conv_weights(source, projection)
         return dynamic_short_conv(inputs, static_weight, dyn, positions, halo=halo)
+
+    def _dynamic_conv_pair(
+        self,
+        key: Tensor,
+        value: Tensor,
+        k_source: Tensor,
+        v_source: Tensor,
+        positions: Tensor,
+        halo: PrefixTreeSconvPlan | None,
+    ) -> tuple[Tensor, Tensor]:
+        k_dyn = self._dynamic_conv_weights(k_source, self.k_sconv_proj)
+        v_dyn = self._dynamic_conv_weights(v_source, self.v_sconv_proj)
+        kv = dynamic_short_conv(
+            torch.cat((key, value), dim=-1),
+            torch.cat((self.k_sconv_static, self.v_sconv_static), dim=1),
+            torch.cat((k_dyn, v_dyn), dim=-2),
+            positions,
+            halo=halo,
+        )
+        k_out, v_out = kv.chunk(2, dim=-1)
+        return k_out, v_out
 
     def forward(
         self,
@@ -289,21 +317,55 @@ class Inkling2SelfAttention(MegatronModule):
         gate = _linear(self.gate_attn, xq, self.gate_attn_lora, lora_x=xq_lora)
         sink = _linear(self.attn_sink_proj, xq, None)
 
+        paired_a2a = inkling2_paired_kv_a2a_enabled()
+        pair_sconv = (
+            paired_a2a and sconv_halo is not None and sconv_halo.cp_group is not None
+        )
         if self.is_local:
-            key = static_short_conv(
-                key, self.k_sconv_weight.squeeze(1), positions, halo=sconv_halo
-            )
-            value = static_short_conv(
-                value, self.v_sconv_weight.squeeze(1), positions, halo=sconv_halo
-            )
+            if pair_sconv:
+                kv_conv = static_short_conv(
+                    torch.cat((key, value), dim=-1),
+                    torch.cat(
+                        (
+                            self.k_sconv_weight.squeeze(1),
+                            self.v_sconv_weight.squeeze(1),
+                        ),
+                        dim=0,
+                    ),
+                    positions,
+                    halo=sconv_halo,
+                )
+                key, value = kv_conv.chunk(2, dim=-1)
+            else:
+                key = static_short_conv(
+                    key, self.k_sconv_weight.squeeze(1), positions, halo=sconv_halo
+                )
+                value = static_short_conv(
+                    value, self.v_sconv_weight.squeeze(1), positions, halo=sconv_halo
+                )
             tau: Tensor | None = None
         else:
-            key = self._dynamic_conv(
-                key, xk, self.k_sconv_static, self.k_sconv_proj, positions, sconv_halo
-            )
-            value = self._dynamic_conv(
-                value, xv, self.v_sconv_static, self.v_sconv_proj, positions, sconv_halo
-            )
+            if pair_sconv:
+                key, value = self._dynamic_conv_pair(
+                    key, value, xk, xv, positions, sconv_halo
+                )
+            else:
+                key = self._dynamic_conv(
+                    key,
+                    xk,
+                    self.k_sconv_static,
+                    self.k_sconv_proj,
+                    positions,
+                    sconv_halo,
+                )
+                value = self._dynamic_conv(
+                    value,
+                    xv,
+                    self.v_sconv_static,
+                    self.v_sconv_proj,
+                    positions,
+                    sconv_halo,
+                )
             tau = length_scaling_tau(
                 positions, self.log_scaling_n_floor, self.log_scaling_alpha
             )
@@ -333,14 +395,20 @@ class Inkling2SelfAttention(MegatronModule):
         kv_seg_ids = state.kv_seg_ids
         sig = state.structure_signature
         if self.is_local and state.local_kv_plan is not None:
-            key_attn = state.local_kv_plan.exchange_kv(key)
-            value_attn = state.local_kv_plan.exchange_kv(value)
+            if paired_a2a:
+                key_attn, value_attn = state.local_kv_plan.exchange_kv_pair(key, value)
+            else:
+                key_attn = state.local_kv_plan.exchange_kv(key)
+                value_attn = state.local_kv_plan.exchange_kv(value)
             kv_depths = state.local_kv_plan.kv_depths
             kv_seg_ids = state.local_kv_plan.kv_seg_ids
             sig = (*sig, "local_halo")
         elif not self.is_local and state.full_kv_plan is not None:
-            key_attn = state.full_kv_plan.exchange_kv(key)
-            value_attn = state.full_kv_plan.exchange_kv(value)
+            if paired_a2a:
+                key_attn, value_attn = state.full_kv_plan.exchange_kv_pair(key, value)
+            else:
+                key_attn = state.full_kv_plan.exchange_kv(key)
+                value_attn = state.full_kv_plan.exchange_kv(value)
             kv_depths = state.full_kv_plan.kv_depths
             kv_seg_ids = state.full_kv_plan.kv_seg_ids
             sig = (*sig, "full_gather")
@@ -383,4 +451,8 @@ class Inkling2SelfAttention(MegatronModule):
         return out
 
 
-__all__ = ["Inkling2SelfAttention"]
+__all__ = [
+    "INKLING2_PAIRED_KV_A2A_ENV",
+    "Inkling2SelfAttention",
+    "inkling2_paired_kv_a2a_enabled",
+]
