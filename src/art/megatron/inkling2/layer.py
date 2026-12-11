@@ -46,10 +46,9 @@ INKLING2_FUSED_SOFTCAP_ENV = "ART_INKLING2_FUSED_SOFTCAP"
 # Minimum local tokens before "auto" selective AC skips recompute (guards tiny
 # ladder probes against fixed-cost slope inflation).
 _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS = 512
-# Target local-token horizon (65K global @ CP4) used to cap per-token activation
-# slope so TrainerRank's linear memory model never over-predicts OOM on 65K packs.
+# Target CP-local token horizon (65K global @ CP4) used to cap per-token
+# activation slope so TrainerRank's linear memory model never over-predicts OOM.
 _SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS = 16384
-_SELECTIVE_AC_FULL_RECOMPUTE_BASE_BYTES_PER_TOK = 1_200_000
 _SELECTIVE_AC_MIN_SAFETY_BYTES = 16 * (1024**3)
 _SELECTIVE_AC_SAFETY_FRAC = 0.15
 
@@ -118,27 +117,38 @@ def _available_cuda_hbm(device: torch.device) -> tuple[int, int]:
     return int(free_bytes) + cached_free, int(total_bytes)
 
 
-def _estimate_visit_activation_bytes_per_tok(
+def _estimate_visit_activation_bytes_per_cp_tok(
     *,
     spec: Inkling2TextSpec,
     tp_size: int,
     etp_size: int,
     cp_size: int = 1,
+    sequence_parallel: bool = False,
     fused_ops: bool = True,
     mlp_checkpointed: bool = False,
 ) -> int:
-    """Calibrated per-visit uncheckpointed activation footprint per local token."""
+    """Calibrated per-visit uncheckpointed activation footprint per CP-local token.
+
+    Attention gathers sequence-parallel rows before QKV/sconv/flex-attention, so
+    attention tensors scale with ``cp_tokens`` (with heads sharded by ``tp_size``),
+    while MoE and loop gates operate on SP-sharded rows (``cp_tokens / tp_size``
+    when ``sequence_parallel=True``).
+    """
     h = int(spec.hidden_size)
-    hq_local = max(1, int(spec.num_attention_heads) // max(1, tp_size))
-    hkv_local = max(1, int(spec.num_key_value_heads) // max(1, tp_size))
+    tp = max(1, tp_size)
+    hq_local = max(1, int(spec.num_attention_heads) // tp)
+    hkv_local = max(1, int(spec.num_key_value_heads) // tp)
     d = int(spec.head_dim)
     inter_local = max(1, int(spec.moe_intermediate_size) // max(1, etp_size))
     topk = int(spec.num_experts_per_tok)
     attn_bytes = (
         28 * h + 14 * hq_local * d + (8 + 2 * max(1, cp_size)) * hkv_local * d
     ) * 2
-    moe_bytes = 0 if mlp_checkpointed else topk * (4 * h + 4 * inter_local) * 2
-    loop_extra = (8 * h * 2) if spec.is_looped else 0
+    sp_div = tp if sequence_parallel else 1
+    moe_bytes = (
+        0 if mlp_checkpointed else (topk * (4 * h + 4 * inter_local) * 2) // sp_div
+    )
+    loop_extra = ((8 * h * 2) // sp_div) if spec.is_looped else 0
     bytes_per_tok = attn_bytes + moe_bytes + loop_extra
     if not fused_ops:
         bytes_per_tok = int(bytes_per_tok * 1.45)
@@ -150,61 +160,18 @@ def _r3_expects_recompute_reuse() -> bool:
     from art.megatron.routing_replay import _active_routing_replay_controller
 
     ctrl = _active_routing_replay_controller()
-    return ctrl is not None and bool(getattr(ctrl, "_expect_recompute_reuse", False))
+    return ctrl is not None and bool(ctrl._expect_recompute_reuse)
 
 
-def _collect_mp_sync_groups(decoder: Any) -> tuple[Any, ...]:
-    """Return ordered model-parallel groups whose transitive MAX covers TP/CP/EP/ETP."""
-    layers = getattr(decoder, "layers", ())
-    if not layers:
-        return ()
-    pg_collection = getattr(layers[0], "pg_collection", None)
-    if pg_collection is None:
-        return ()
-
-    def _active(attr: str) -> Any | None:
-        pg = getattr(pg_collection, attr, None)
-        if pg is not None and hasattr(pg, "size") and int(pg.size()) > 1:
-            return pg
-        return None
-
-    tp_cp_pg = _active("tp_cp")
-    primary: list[Any] = []
-    if tp_cp_pg is not None:
-        primary.append(tp_cp_pg)
-    else:
-        for attr in ("tp", "cp"):
-            pg = _active(attr)
-            if pg is not None and all(id(pg) != id(g) for g in primary):
-                primary.append(pg)
-
-    ep_groups: list[Any] = []
-    for attr in ("ep", "expt_tp"):
-        pg = _active(attr)
-        if pg is not None and all(id(pg) != id(g) for g in (*primary, *ep_groups)):
-            ep_groups.append(pg)
-
-    if not ep_groups:
-        return tuple(primary)
-    # Two-pass closure (primary -> ep -> primary) spreads MAX across non-aligned
-    # TPxCP vs EP grids so every collective partner gets the identical count.
-    return (*primary, *ep_groups, *primary)
-
-
-def _sync_num_ckpt_visits(
-    num_ckpt: int,
-    *,
-    decoder: Any,
-    device: torch.device,
-) -> int:
-    if not torch.distributed.is_initialized():
-        return num_ckpt
-    groups = _collect_mp_sync_groups(decoder)
-    if not groups:
+def _sync_num_ckpt_visits(num_ckpt: int, *, device: torch.device) -> int:
+    """Synchronize checkpoint count across all ranks (PP=1 guarantees lockstep)."""
+    if (
+        not torch.distributed.is_initialized()
+        or torch.distributed.get_world_size() <= 1
+    ):
         return num_ckpt
     val = torch.tensor([num_ckpt], dtype=torch.int64, device=device)
-    for pg in groups:
-        torch.distributed.all_reduce(val, op=torch.distributed.ReduceOp.MAX, group=pg)
+    torch.distributed.all_reduce(val, op=torch.distributed.ReduceOp.MAX)
     return int(val.item())
 
 
@@ -222,6 +189,7 @@ def resolve_selective_ac_plan(
     ``num_ckpt_visits .. total_visits - 1`` run uncheckpointed (minimizing peak
     backward recompute HBM because later visits' activations free first).
     """
+    del decoder
     total_visits = int(spec.num_layer_visits)
     if (
         getattr(cfg, "recompute_granularity", None) != "full"
@@ -247,55 +215,57 @@ def resolve_selective_ac_plan(
         return total_visits, False
 
     device = hidden_states.device
+    tp_size = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
+    sp = bool(getattr(cfg, "sequence_parallel", False))
     local_tokens = int(hidden_states.shape[0]) * int(hidden_states.shape[1])
-    if local_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS:
-        # Propose full recompute on tiny shapes but still participate in MP sync
-        # so ranks with uneven CP/DP splits never deadlock on collective mismatch.
+    cp_tokens = local_tokens * tp_size if sp else local_tokens
+    if cp_tokens < _SELECTIVE_AC_AUTO_MIN_LOCAL_TOKENS:
+        # Propose full recompute on tiny shapes but still join the world MAX
+        # reduction so uneven CP/DP splits never deadlock on collective mismatch.
         local_num_ckpt = total_visits
     else:
-        tp_size = max(1, int(getattr(cfg, "tensor_model_parallel_size", 1) or 1))
         etp_size = max(
             1, int(getattr(cfg, "expert_tensor_parallel_size", None) or tp_size or 1)
         )
         cp_size = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
-        sp = bool(getattr(cfg, "sequence_parallel", False))
-        bytes_per_visit_per_tok = _estimate_visit_activation_bytes_per_tok(
+        bytes_per_visit_per_tok = _estimate_visit_activation_bytes_per_cp_tok(
             spec=spec,
             tp_size=tp_size,
             etp_size=etp_size,
             cp_size=cp_size,
+            sequence_parallel=sp,
             fused_ops=inkling2_fused_ops_enabled(),
             mlp_checkpointed=r3_recompute,
         )
-        bytes_per_visit = max(1, local_tokens * bytes_per_visit_per_tok)
+        bytes_per_visit = max(1, cp_tokens * bytes_per_visit_per_tok)
         avail_bytes, total_bytes = _available_cuda_hbm(device)
         safety_margin = max(
             _SELECTIVE_AC_MIN_SAFETY_BYTES,
             int(total_bytes * _SELECTIVE_AC_SAFETY_FRAC),
         )
         local_vocab = max(1, int(spec.vocab_size) // tp_size)
-        lm_head_tokens = local_tokens * tp_size if sp else local_tokens
-        output_reserve = lm_head_tokens * local_vocab * 4
+        output_reserve = cp_tokens * local_vocab * 4
 
         # Reserve 1 extra visit for backward recompute scratch when any visit is ckpt'd.
         budget = max(0, avail_bytes - safety_margin - output_reserve - bytes_per_visit)
         keep_by_hbm = int(budget // bytes_per_visit)
 
-        # Cap per-token slope to fit a 65K-packed horizon (16K local tokens @ CP4)
+        # Cap per-cp-token slope to fit a 65K-packed horizon (16K cp_tokens @ CP4)
         # so TrainerRank's linear memory model never over-predicts OOM at 65K.
         usable_hbm = max(0, avail_bytes - safety_margin)
-        lm_head_per_tok = (tp_size if sp else 1) * local_vocab * 4
+        full_ac_base_per_tok = int(spec.hidden_size) * 512
+        lm_head_per_tok = local_vocab * 4
         max_extra_per_tok = max(
             0.0,
             usable_hbm / _SELECTIVE_AC_SLOPE_HORIZON_LOCAL_TOKENS
-            - _SELECTIVE_AC_FULL_RECOMPUTE_BASE_BYTES_PER_TOK
+            - full_ac_base_per_tok
             - lm_head_per_tok,
         )
         keep_by_slope = int(max_extra_per_tok // max(1, bytes_per_visit_per_tok))
         keep_uncheckpointed = min(total_visits, keep_by_hbm, keep_by_slope)
         local_num_ckpt = total_visits - keep_uncheckpointed
 
-    synced_ckpt = _sync_num_ckpt_visits(local_num_ckpt, decoder=decoder, device=device)
+    synced_ckpt = _sync_num_ckpt_visits(local_num_ckpt, device=device)
     return synced_ckpt, (r3_recompute and synced_ckpt < total_visits)
 
 
@@ -756,11 +726,7 @@ class Inkling2TransformerLayer(TransformerLayer):
                 and self.controller_v is not None
                 and self.controller_mlp is not None
             )
-            if (
-                inkling2_fused_ops_enabled()
-                and hidden_states.is_cuda
-                and hidden_states.numel() > 0
-            ):
+            if inkling2_fused_ops_enabled():
                 mlp_msg = messages[3]
                 h_streams = (
                     qkv_mix

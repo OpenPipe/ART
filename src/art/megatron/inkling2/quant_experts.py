@@ -101,14 +101,14 @@ def _dequant_to_scratch(
             amax,
             denom,
             out=scratch,
-            m_splits=m_splits if coalesced else None,
+            m_splits=m_splits,
             coalesced=coalesced,
         )
     return dequant_mxfp8_3d_to_bf16(
         weight_q,
         scale,
         out=scratch,
-        m_splits=m_splits if coalesced else None,
+        m_splits=m_splits,
         coalesced=coalesced,
     )
 

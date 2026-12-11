@@ -141,7 +141,7 @@ def _resolve_active_expert_ids(
     if len(active) == num_experts:
         return None, num_experts
     if not active:
-        return torch.empty((0,), dtype=torch.int32, device=device), 0
+        return None, 0
     return torch.tensor(active, dtype=torch.int32, device=device), len(active)
 
 

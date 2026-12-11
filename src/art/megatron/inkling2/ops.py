@@ -1666,8 +1666,8 @@ class _FusedL2Clip(torch.autograd.Function):
             )
         ctx.save_for_backward(
             xc,
-            scale.contiguous() if scale is not None else None,
-            output_scale.contiguous() if output_scale is not None else None,
+            sc_c if scale is not None else None,
+            osc_c if output_scale is not None else None,
         )
         ctx.threshold = float(threshold)
         ctx.n_heads = n_heads
@@ -2005,7 +2005,8 @@ class _FusedStaticShortConv(torch.autograd.Function):
                 BLOCK_C=block_c,
                 num_warps=4,
             )
-        ctx.save_for_backward(xc, ext_c, wc, lp_c)
+        ctx.save_for_backward(ext_c, wc, lp_c)
+        ctx.seq_len = seq_len
         ctx.halo = halo
         ctx.width = width
         ctx.inv_scale = inv_scale
@@ -2014,26 +2015,29 @@ class _FusedStaticShortConv(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any):
         (grad_out,) = cast(tuple[Tensor], grad_outputs)
-        xc, ext_c, wc, lp_c = ctx.saved_tensors
+        ext_c, wc, lp_c = ctx.saved_tensors
         ops = _ensure_sconv_kernels()
         triton = ops["triton"]
         go = grad_out.contiguous()
-        seq_len, batch, channels = (int(d) for d in xc.shape)
+        seq_len = int(ctx.seq_len)
+        batch, channels = int(ext_c.shape[1]), int(ext_c.shape[2])
         width = ctx.width
         need_w_grad = bool(ctx.needs_input_grad[1])
         grad_w_fp32 = (
-            torch.zeros(wc.shape, dtype=torch.float32, device=xc.device)
+            torch.zeros(wc.shape, dtype=torch.float32, device=ext_c.device)
             if need_w_grad
-            else xc
+            else ext_c
         )
         block_c = 512
         grid = (seq_len * batch, triton.cdiv(channels, block_c))
 
         if ctx.halo is None:
-            grad_x = torch.empty_like(xc)
-            with torch.cuda.device(xc.device):
+            grad_x = torch.empty(
+                (seq_len, batch, channels), dtype=ext_c.dtype, device=ext_c.device
+            )
+            with torch.cuda.device(ext_c.device):
                 ops["static_bwd_simple"][grid](
-                    xc,
+                    ext_c,
                     wc,
                     lp_c,
                     go,
@@ -2054,9 +2058,9 @@ class _FusedStaticShortConv(torch.autograd.Function):
         grad_ext_fp32 = torch.zeros(
             ext_c.shape, dtype=torch.float32, device=ext_c.device
         )
-        with torch.cuda.device(xc.device):
+        with torch.cuda.device(ext_c.device):
             ops["static_bwd_table"][grid](
-                xc,
+                ext_c,
                 ext_c,
                 wc,
                 lp_c,
@@ -2076,7 +2080,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             grad_ext_fp32,
             local_rows=seq_len,
             plan=ctx.halo,
-            out_dtype=xc.dtype,
+            out_dtype=ext_c.dtype,
         )
         grad_w = grad_w_fp32.to(wc.dtype) if need_w_grad else None
         return grad_x, grad_w, None, None
@@ -2126,7 +2130,8 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 BLOCK_D=block_d,
                 num_warps=4,
             )
-        ctx.save_for_backward(xc, ext_c, sw_c, dw_c, lp_c)
+        ctx.save_for_backward(ext_c, sw_c, dw_c, lp_c)
+        ctx.seq_len = seq_len
         ctx.halo = halo
         ctx.width = width
         ctx.heads = heads
@@ -2138,24 +2143,27 @@ class _FusedDynamicShortConv(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any):
         (grad_out,) = cast(tuple[Tensor], grad_outputs)
-        xc, ext_c, sw_c, dw_c, lp_c = ctx.saved_tensors
+        ext_c, sw_c, dw_c, lp_c = ctx.saved_tensors
         ops = _ensure_sconv_kernels()
         go = grad_out.contiguous()
-        seq_len, batch, _ = (int(d) for d in xc.shape)
+        seq_len = int(ctx.seq_len)
+        batch, channels = int(ext_c.shape[1]), int(ext_c.shape[2])
         need_static_grad = bool(ctx.needs_input_grad[1])
         grad_static_fp32 = (
-            torch.zeros(sw_c.shape, dtype=torch.float32, device=xc.device)
+            torch.zeros(sw_c.shape, dtype=torch.float32, device=ext_c.device)
             if need_static_grad
-            else xc
+            else ext_c
         )
         grad_dyn = torch.empty_like(dw_c)
         grid = (seq_len * batch, ctx.heads)
 
         if ctx.halo is None:
-            grad_x = torch.empty_like(xc)
-            with torch.cuda.device(xc.device):
+            grad_x = torch.empty(
+                (seq_len, batch, channels), dtype=ext_c.dtype, device=ext_c.device
+            )
+            with torch.cuda.device(ext_c.device):
                 ops["dynamic_bwd_simple"][grid](
-                    xc,
+                    ext_c,
                     sw_c,
                     dw_c,
                     lp_c,
@@ -2179,9 +2187,9 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         grad_ext_fp32 = torch.zeros(
             ext_c.shape, dtype=torch.float32, device=ext_c.device
         )
-        with torch.cuda.device(xc.device):
+        with torch.cuda.device(ext_c.device):
             ops["dynamic_bwd_table"][grid](
-                xc,
+                ext_c,
                 ext_c,
                 sw_c,
                 dw_c,
@@ -2204,7 +2212,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
             grad_ext_fp32,
             local_rows=seq_len,
             plan=ctx.halo,
-            out_dtype=xc.dtype,
+            out_dtype=ext_c.dtype,
         )
         grad_static = grad_static_fp32.to(sw_c.dtype) if need_static_grad else None
         return grad_x, grad_static, grad_dyn, None, None
@@ -2695,11 +2703,15 @@ def static_short_conv(
         and (halo is None or isinstance(halo, PrefixTreeSconvPlan))
     ):
         if halo is None:
-            return cast(
-                Tensor,
-                _FusedStaticShortConv.apply(x, weight, positions, None),
-            )
-        if int(halo.lag_sources.shape[0]) >= width:
+            if positions.is_cuda and tuple(positions.shape) == (
+                int(x.shape[0]),
+                int(x.shape[1]),
+            ):
+                return cast(
+                    Tensor,
+                    _FusedStaticShortConv.apply(x, weight, positions, None),
+                )
+        elif int(halo.lag_sources.shape[0]) >= width:
             return cast(
                 Tensor,
                 _FusedStaticShortConv.apply(x, weight, halo.lag_sources, halo),
@@ -2746,13 +2758,17 @@ def dynamic_short_conv(
         and (halo is None or isinstance(halo, PrefixTreeSconvPlan))
     ):
         if halo is None:
-            return cast(
-                Tensor,
-                _FusedDynamicShortConv.apply(
-                    x, static_weight, dynamic_weight, positions, None
-                ),
-            )
-        if int(halo.lag_sources.shape[0]) >= width:
+            if positions.is_cuda and tuple(positions.shape) == (
+                int(x.shape[0]),
+                int(x.shape[1]),
+            ):
+                return cast(
+                    Tensor,
+                    _FusedDynamicShortConv.apply(
+                        x, static_weight, dynamic_weight, positions, None
+                    ),
+                )
+        elif int(halo.lag_sources.shape[0]) >= width:
             return cast(
                 Tensor,
                 _FusedDynamicShortConv.apply(

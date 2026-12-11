@@ -257,19 +257,20 @@ def test_selective_ac_policy_parser_auto_planner_and_sp_reserve(
     assert ckpt_8k == ckpt_65k
     assert ckpt_262k == 48
 
-    # Under TP=2 with sequence_parallel=True, LM head gathers 2x rows so
-    # output_reserve doubles vs sequence_parallel=False at identical local_tokens.
+    # Under TP=4 with sequence_parallel=True at T=262K (local_tokens=16384 -> cp_tokens=65536),
+    # attention and LM head operate on gathered 4x rows so SP=True MUST checkpoint strictly more
+    # visits than SP=False at the same local_tokens=16384!
     cfg_nosp = SimpleNamespace(
         recompute_granularity="full",
-        tensor_model_parallel_size=2,
-        expert_tensor_parallel_size=2,
+        tensor_model_parallel_size=4,
+        expert_tensor_parallel_size=4,
         context_parallel_size=4,
         sequence_parallel=False,
     )
     cfg_sp = SimpleNamespace(
         recompute_granularity="full",
-        tensor_model_parallel_size=2,
-        expert_tensor_parallel_size=2,
+        tensor_model_parallel_size=4,
+        expert_tensor_parallel_size=4,
         context_parallel_size=4,
         sequence_parallel=True,
     )
@@ -288,14 +289,14 @@ def test_selective_ac_policy_parser_auto_planner_and_sp_reserve(
             hidden_states=cast(Any, _FakeCudaTensor(16384)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
-    assert ckpt_sp >= ckpt_nosp
+    assert ckpt_sp > ckpt_nosp
 
 
-def test_selective_ac_uneven_cp_split_and_non_aligned_mp_sync(
+def test_selective_ac_uneven_cp_split_joins_world_all_reduce(
     stub_megatron: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both ranks in a 512/388 uneven CP split enter MP sync and agree on total_visits."""
+    """Both ranks in a 512/388 uneven CP split enter world all_reduce(MAX) and agree on 48."""
     del stub_megatron
     import art.megatron.inkling2.layer as layer_mod
 
@@ -307,23 +308,7 @@ def test_selective_ac_uneven_cp_split_and_non_aligned_mp_sync(
         context_parallel_size=2,
         sequence_parallel=False,
     )
-    tp_cp_pg = SimpleNamespace(size=lambda: 6, name="tp_cp")
-    ep_pg = SimpleNamespace(size=lambda: 4, name="ep")
-    decoder = SimpleNamespace(
-        layers=[
-            SimpleNamespace(
-                pg_collection=SimpleNamespace(
-                    tp=None, cp=None, tp_cp=tp_cp_pg, ep=ep_pg, expt_tp=None
-                )
-            )
-        ]
-    )
-    # Two-pass closure must visit tp_cp -> ep -> tp_cp so non-aligned grids converge.
-    assert [g.name for g in layer_mod._collect_mp_sync_groups(decoder)] == [
-        "tp_cp",
-        "ep",
-        "tp_cp",
-    ]
+    decoder = SimpleNamespace(layers=[])
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
@@ -331,15 +316,18 @@ def test_selective_ac_uneven_cp_split_and_non_aligned_mp_sync(
         "_available_cuda_hbm",
         lambda dev: (130 * (1024**3), 141 * (1024**3)),
     )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 6)
 
-    proposals: list[int] = []
+    seen_proposals: list[int] = []
 
-    def _rec_sync(num_ckpt: int, *, decoder: Any, device: torch.device) -> int:
-        del decoder, device
-        proposals.append(num_ckpt)
-        return max(proposals)
+    def _sim_all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is None
+        seen_proposals.append(int(tensor.item()))
+        tensor.fill_(max(seen_proposals))
 
-    monkeypatch.setattr(layer_mod, "_sync_num_ckpt_visits", _rec_sync)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _sim_all_reduce)
 
     with torch.enable_grad():
         # Rank 0 owns 512 tokens (>= threshold), Rank 1 owns 388 tokens (< threshold).
@@ -357,9 +345,9 @@ def test_selective_ac_uneven_cp_split_and_non_aligned_mp_sync(
             hidden_states=cast(Any, _FakeCudaTensor(388)),
             policy=layer_mod.parse_selective_ac_policy("auto"),
         )
-    assert len(proposals) == 2
-    assert proposals[0] < 48
-    assert proposals[1] == 48
+    assert len(seen_proposals) == 2
+    assert seen_proposals[0] < 48
+    assert seen_proposals[1] == 48
     assert ckpt_rank1 == 48
 
 
