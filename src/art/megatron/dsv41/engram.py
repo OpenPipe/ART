@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 from typing import Any, Sequence, cast
 import uuid
+import weakref
 
 import numpy as np
 import torch
@@ -634,10 +635,11 @@ class _FusedEngramInjectFn(torch.autograd.Function):
         d_dim = int(orig_shape[-1])
         x_3d = x.reshape(-1, hc, d_dim).contiguous()
         n_tok = int(x_3d.shape[0])
-        out = torch.empty_like(x_3d)
+        out = torch.empty(orig_shape, dtype=x_3d.dtype, device=x.device)
         if n_tok == 0 or d_dim == 0:
             ctx.empty = True
-            return out.view(orig_shape)
+            return out
+        out_3d = out.view(n_tok, hc, d_dim)
         k_3d = key_f32.reshape(n_tok, hc, d_dim).contiguous()
         v_2d = val_f32.reshape(n_tok, d_dim).contiguous()
         w_2d = weight_f32.reshape(hc, d_dim).contiguous()
@@ -661,7 +663,7 @@ class _FusedEngramInjectFn(torch.autograd.Function):
             v_2d,
             w_2d,
             mask_arg,
-            out,
+            out_3d,
             h_rstd,
             k_rstd,
             dot,
@@ -686,7 +688,7 @@ class _FusedEngramInjectFn(torch.autograd.Function):
             )
         else:
             ctx.save_for_backward(x_3d, k_3d, v_2d, w_2d, h_rstd, k_rstd, dot, gate)
-        return out.view(orig_shape)
+        return out
 
     @staticmethod
     def backward(
@@ -713,7 +715,8 @@ class _FusedEngramInjectFn(torch.autograd.Function):
             mask_1d = None
         n_tok, hc, d_dim = x_3d.shape
         dy_3d = grad_out.reshape(n_tok, hc, d_dim).contiguous()
-        dx_3d = torch.empty_like(x_3d)
+        dx = torch.empty(ctx.orig_shape, dtype=x_3d.dtype, device=x_3d.device)
+        dx_3d = dx.view(n_tok, hc, d_dim)
         mask_arg = mask_1d if mask_1d is not None else x_3d
         _engram_inject_bwd_kernel[(n_tok, hc)](
             x_3d,
@@ -734,7 +737,14 @@ class _FusedEngramInjectFn(torch.autograd.Function):
             SINGLE_TILE=ctx.single_tile,
             BLOCK_D=ctx.block_d,
         )
-        return dx_3d.view(ctx.orig_shape), None, None, None, None, None
+        return dx, None, None, None, None, None
+
+
+_E8M0_SCALE_DTYPES: tuple[torch.dtype, ...] = (
+    (torch.uint8, torch.float8_e8m0fnu)
+    if hasattr(torch, "float8_e8m0fnu")
+    else (torch.uint8,)
+)
 
 
 def dequant_engram_rows(
@@ -752,6 +762,7 @@ def dequant_engram_rows(
         and _HAS_TRITON
         and weight_fp8.is_cuda
         and scale_e8m0.is_cuda
+        and scale_e8m0.dtype in _E8M0_SCALE_DTYPES
         and head_dim % _ENGRAM_SCALE_GROUP == 0
     ):  # pragma: no cover - CUDA fast path
         out = torch.empty(weight_fp8.shape, dtype=dtype, device=weight_fp8.device)
@@ -1009,6 +1020,95 @@ class EngramPrefetchStats:
     sync_fallbacks: int = 0
 
 
+@dataclass
+class EngramRecomputeCacheStats:
+    stores: int = 0
+    hits: int = 0
+    misses: int = 0
+
+
+_SHARED_ENGRAM_CACHE_ATTR = "_art_engram_recompute_cache"
+
+
+class EngramRecomputeCache:
+    """Per-microbatch AC recompute cache for fetched Engram FP8 + E8M0 rows.
+
+    Scoped to a single microbatch (`Dsv41SharedContext`) so `PP > 1` 1F1B
+    interleaved microbatches (`fwd(mb0) -> fwd(mb1) -> bwd(mb0) -> bwd(mb1)`)
+    never overwrite each other's cached rows, and entries are automatically
+    reclaimed when the microbatch's autograd graph finishes or aborts on OOM.
+    """
+
+    def __init__(
+        self,
+        layers: Sequence[int] | set[int] | frozenset[int] = (),
+    ) -> None:
+        self.layers: frozenset[int] = frozenset(int(lid) for lid in layers)
+        self._entries: dict[
+            int, tuple[weakref.ReferenceType[Tensor], tuple[int, ...], Tensor, Tensor]
+        ] = {}
+        self.stats = EngramRecomputeCacheStats()
+
+    def should_cache(self, layer_id: int) -> bool:
+        return int(layer_id) in self.layers
+
+    def has_match(self, layer_id: int, hash_ids: Tensor) -> bool:
+        entry = self._entries.get(int(layer_id))
+        if entry is None:
+            return False
+        saved_ref, saved_shape, _w, _s = entry
+        return saved_ref() is hash_ids and saved_shape == tuple(
+            int(d) for d in hash_ids.shape
+        )
+
+    def store(self, layer_id: int, hash_ids: Tensor, w: Tensor, s: Tensor) -> None:
+        self._entries[int(layer_id)] = (
+            weakref.ref(hash_ids),
+            tuple(int(d) for d in hash_ids.shape),
+            w.detach(),
+            s.detach(),
+        )
+        self.stats.stores += 1
+
+    def pop_match(
+        self, layer_id: int, hash_ids: Tensor
+    ) -> tuple[Tensor, Tensor] | None:
+        lid = int(layer_id)
+        entry = self._entries.get(lid)
+        if entry is None:
+            return None
+        saved_ref, saved_shape, w, s = entry
+        if saved_ref() is not hash_ids or saved_shape != tuple(
+            int(d) for d in hash_ids.shape
+        ):
+            self.stats.misses += 1
+            return None
+        del self._entries[lid]
+        self.stats.hits += 1
+        return w, s
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def set_shared_engram_recompute_cache(
+    shared_ctx: Any, cache: EngramRecomputeCache | None
+) -> None:
+    """Attach a per-microbatch `EngramRecomputeCache` to `Dsv41SharedContext`."""
+    setattr(shared_ctx, _SHARED_ENGRAM_CACHE_ATTR, cache)
+
+
+def get_shared_engram_recompute_cache(
+    shared_ctx: Any,
+) -> EngramRecomputeCache | None:
+    """Return the per-microbatch `EngramRecomputeCache` attached to `Dsv41SharedContext`."""
+    cache = getattr(shared_ctx, _SHARED_ENGRAM_CACHE_ATTR, None)
+    return cache if isinstance(cache, EngramRecomputeCache) else None
+
+
 class EngramPrefetchManager:
     """Async pre-pinned H2D prefetch + GPU AC recompute cache for Engram rows.
 
@@ -1017,8 +1117,11 @@ class EngramPrefetchManager:
         (zero per-step `pin_memory()` / `cudaHostAlloc` overhead).
       - Runs `HostEngramTable.gather_raw_into` + non-blocking H2D DMA on a single
         background worker thread overlapped with prior GPU layer compute.
-      - Caches fetched FP8 + E8M0 rows on GPU during Pass 1 for checkpointed Engram
-        layers and pops them on Pass 2 AC recompute (zero recompute gather/H2D).
+      - Allocates GPU destination tensors on `self._copy_stream` for PyTorch CUDA
+        caching-allocator stream-pool isolation.
+      - Supports per-microbatch `EngramRecomputeCache` (scoped on `Dsv41SharedContext`)
+        so `PP > 1` 1F1B microbatches stay isolated and OOM/aborted backwards drop all
+        cached tensors automatically.
     When `ART_DSV41_ASYNC_ENGRAM=0`:
       - Falls back to the legacy synchronous gather + `pin_memory()` path.
     """
@@ -1042,8 +1145,7 @@ class EngramPrefetchManager:
             ],
         ] = {}
         self._staging: dict[int, _EngramStagingSlot] = {}
-        self._recompute_cache: dict[int, tuple[Tensor, Tensor]] = {}
-        self._cache_recompute_layers: set[int] = set()
+        self._recompute_cache: EngramRecomputeCache = EngramRecomputeCache()
         self.stats = EngramPrefetchStats()
         self._closed = False
         atexit.register(self.close)
@@ -1103,12 +1205,9 @@ class EngramPrefetchManager:
         *,
         cache_recompute_layers: Sequence[int] | set[int] | None = None,
     ) -> None:
-        """Start a new forward+backward microbatch step and configure AC recompute cache."""
+        """Start a new forward microbatch step and clear any stale pending prefetches."""
         self.clear()
-        if cache_recompute_layers:
-            self._cache_recompute_layers = {int(lid) for lid in cache_recompute_layers}
-        else:
-            self._cache_recompute_layers = set()
+        self._recompute_cache = EngramRecomputeCache(cache_recompute_layers or ())
 
     def clear_recompute_cache(self) -> None:
         """Release cached GPU Engram rows immediately (e.g. after backward or under HBM pressure)."""
@@ -1120,9 +1219,14 @@ class EngramPrefetchManager:
         table: HostEngramTable,
         hash_ids: Tensor,
         device: torch.device,
+        *,
+        recompute_cache: EngramRecomputeCache | None = None,
     ) -> None:
         if not dsv41_async_engram_enabled():
             self.stats.sync_fallbacks += 1
+            stale_pending = self._pending.pop(layer_id, None)
+            if stale_pending is not None and stale_pending[2] is not None:
+                stale_pending[2].synchronize()
             w_cpu, s_cpu = table.gather_raw(hash_ids)
             if device.type != "cuda":
                 self._pending[layer_id] = (w_cpu, s_cpu, None, None)
@@ -1138,12 +1242,17 @@ class EngramPrefetchManager:
             self._pending[layer_id] = (w_gpu, s_gpu, event, (w_pin, s_pin))
             return
 
-        if layer_id in self._recompute_cache:
+        active_cache = (
+            recompute_cache if recompute_cache is not None else self._recompute_cache
+        )
+        if active_cache.has_match(layer_id, hash_ids):
             return
 
         stale = self._async_pending.pop(layer_id, None)
         if stale is not None:
             stale[0].result()
+            if stale[6] is not None:
+                stale[6].synchronize()
 
         out_shape = tuple(int(d) for d in hash_ids.shape)
         n_rows = int(hash_ids.numel())
@@ -1161,8 +1270,13 @@ class EngramPrefetchManager:
 
         if is_cuda:  # pragma: no cover - CUDA fast path
             stream = self._ensure_stream(device)
-            w_dst = torch.empty((n_rows, head_dim), dtype=torch.uint8, device=device)
-            s_dst = torch.empty((n_rows, scale_cols), dtype=torch.uint8, device=device)
+            with torch.cuda.stream(stream):
+                w_dst = torch.empty(
+                    (n_rows, head_dim), dtype=torch.uint8, device=device
+                )
+                s_dst = torch.empty(
+                    (n_rows, scale_cols), dtype=torch.uint8, device=device
+                )
             event = torch.cuda.Event()
             prev_event = slot.last_h2d_event
             slot.last_h2d_event = event
@@ -1206,15 +1320,22 @@ class EngramPrefetchManager:
         table: HostEngramTable,
         hash_ids: Tensor,
         device: torch.device,
+        *,
+        recompute_cache: EngramRecomputeCache | None = None,
     ) -> tuple[Tensor, Tensor]:
         use_async = dsv41_async_engram_enabled()
-        if use_async and layer_id in self._recompute_cache:
-            w_cached, s_cached = self._recompute_cache.pop(layer_id)
-            self.stats.recompute_cache_hits += 1
-            if w_cached.device != device:
-                w_cached = w_cached.to(device=device)
-                s_cached = s_cached.to(device=device)
-            return w_cached, s_cached
+        active_cache = (
+            recompute_cache if recompute_cache is not None else self._recompute_cache
+        )
+        if use_async:
+            cached = active_cache.pop_match(layer_id, hash_ids)
+            if cached is not None:
+                w_cached, s_cached = cached
+                self.stats.recompute_cache_hits += 1
+                if w_cached.device != device:
+                    w_cached = w_cached.to(device=device)
+                    s_cached = s_cached.to(device=device)
+                return w_cached, s_cached
 
         scale_dtype = (
             torch.float8_e8m0fnu if hasattr(torch, "float8_e8m0fnu") else torch.uint8
@@ -1237,8 +1358,8 @@ class EngramPrefetchManager:
                     .reshape(*out_shape, head_dim)
                 )
                 s_out = s_dst.clone().view(scale_dtype).reshape(*out_shape, scale_cols)
-            if use_async and layer_id in self._cache_recompute_layers:
-                self._recompute_cache[layer_id] = (w_out, s_out)
+            if use_async and active_cache.should_cache(layer_id):
+                active_cache.store(layer_id, hash_ids, w_out, s_out)
                 self.stats.recompute_cache_stores += 1
             return w_out, s_out
 
@@ -1254,8 +1375,8 @@ class EngramPrefetchManager:
         w_cpu, s_cpu = table.gather_raw(hash_ids)
         w_out = w_cpu.to(device=device)
         s_out = s_cpu.to(device=device)
-        if use_async and layer_id in self._cache_recompute_layers:
-            self._recompute_cache[layer_id] = (w_out, s_out)
+        if use_async and active_cache.should_cache(layer_id):
+            active_cache.store(layer_id, hash_ids, w_out, s_out)
             self.stats.recompute_cache_stores += 1
         return w_out, s_out
 
@@ -1265,7 +1386,18 @@ class EngramPrefetchManager:
                 entry[0].result()
             except Exception:
                 pass
+            if entry[6] is not None:
+                try:
+                    entry[6].synchronize()
+                except Exception:
+                    pass
         self._async_pending.clear()
+        for pending_entry in list(self._pending.values()):
+            if pending_entry[2] is not None:
+                try:
+                    pending_entry[2].synchronize()
+                except Exception:
+                    pass
         self._pending.clear()
         self._recompute_cache.clear()
 
@@ -1273,6 +1405,7 @@ class EngramPrefetchManager:
         if self._closed:
             return
         self._closed = True
+        atexit.unregister(self.close)
         self.clear()
         for slot in self._staging.values():
             if slot.last_h2d_event is not None:
@@ -1346,6 +1479,7 @@ class Dsv41Engram(nn.Module):
         *,
         token_mask: Tensor | None = None,
         prefetch_manager: EngramPrefetchManager | None = None,
+        recompute_cache: EngramRecomputeCache | None = None,
     ) -> Tensor:
         """Apply Engram gated injection to 4-stream tensor `x` (`[..., hc, D]`).
 
@@ -1359,8 +1493,25 @@ class Dsv41Engram(nn.Module):
         with torch.no_grad():
             if prefetch_manager is not None:
                 w_fp8, s_e8m0 = prefetch_manager.consume(
-                    self.layer_id, self._host_table, hash_ids, x.device
+                    self.layer_id,
+                    self._host_table,
+                    hash_ids,
+                    x.device,
+                    recompute_cache=recompute_cache,
                 )
+            elif recompute_cache is not None and dsv41_async_engram_enabled():
+                cached = recompute_cache.pop_match(self.layer_id, hash_ids)
+                if cached is not None:
+                    w_fp8, s_e8m0 = cached
+                    if w_fp8.device != x.device:
+                        w_fp8 = w_fp8.to(device=x.device)
+                        s_e8m0 = s_e8m0.to(device=x.device)
+                else:
+                    w_cpu, s_cpu = self._host_table.gather_raw(hash_ids)
+                    w_fp8 = w_cpu.to(device=x.device)
+                    s_e8m0 = s_cpu.to(device=x.device)
+                    if recompute_cache.should_cache(self.layer_id):
+                        recompute_cache.store(self.layer_id, hash_ids, w_fp8, s_e8m0)
             else:
                 w_cpu, s_cpu = self._host_table.gather_raw(hash_ids)
                 w_fp8 = w_cpu.to(device=x.device)
@@ -1402,6 +1553,8 @@ __all__ = [
     "EngramLayout",
     "EngramPrefetchManager",
     "EngramPrefetchStats",
+    "EngramRecomputeCache",
+    "EngramRecomputeCacheStats",
     "HostEngramTable",
     "NgramHashState",
     "build_compressed_token_map",
@@ -1409,4 +1562,6 @@ __all__ = [
     "dequant_engram_rows",
     "dsv41_async_engram_enabled",
     "find_next_prime",
+    "get_shared_engram_recompute_cache",
+    "set_shared_engram_recompute_cache",
 ]

@@ -11,7 +11,7 @@ Provides:
      E2M1/E8M0 decode (no SFU `exp2`), and active-only expert skipping
      (`ART_DSV41_COALESCED_MXFP4`, default `1`).
   3. `moe_tail` AC recompute cache (`Dsv41MoeTailCache`, `ART_DSV41_MOE_TAIL_CACHE`,
-     default `1`) that caches `[B, S_local, D]` FFN output during checkpointed Pass 1
+     default `0`) that caches `[B, S_local, D]` FFN output during checkpointed Pass 1
      and skips `fc2` MXFP4 dequant + `fc2` BF16 grouped GEMM during Pass 2 recompute
      while preserving exact backward dgrad, LoRA grads, and router grads.
   4. Fused one-pass Triton forward + backward clamped SwiGLU (`apply_swiglu_with_limit`,
@@ -217,57 +217,55 @@ def install_hybrid_ep_combine_skip_hook() -> bool:
 
     def _wrapped_combine(
         self: Any,
-        hidden: Tensor,
-        probs: Tensor | None = None,
-        handle: Any = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        if (
-            is_moe_tail_combine_skip_active()
-            and probs is None
-            and handle is not None
-            and hasattr(handle, "logical_num_tokens")
-        ):
-            ctx = get_active_moe_tail_context()
-            if ctx is not None:
-                ctx[0].stats.skipped_combine_calls += 1
-            return (
-                hidden.new_zeros((int(handle.logical_num_tokens), int(hidden.size(1)))),
-                None,
-            )
-        return orig_combine(self, hidden=hidden, probs=probs, handle=handle)
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if is_moe_tail_combine_skip_active():
+            hidden = args[0] if len(args) >= 1 else kwargs.get("hidden")
+            probs = args[1] if len(args) >= 2 else kwargs.get("probs")
+            handle = args[2] if len(args) >= 3 else kwargs.get("handle")
+            if (
+                hidden is not None
+                and probs is None
+                and handle is not None
+                and hasattr(handle, "logical_num_tokens")
+            ):
+                ctx = get_active_moe_tail_context()
+                if ctx is not None:
+                    ctx[0].stats.skipped_combine_calls += 1
+                return (
+                    hidden.new_zeros(
+                        (int(handle.logical_num_tokens), int(hidden.size(1)))
+                    ),
+                    None,
+                )
+        return orig_combine(self, *args, **kwargs)
 
     def _wrapped_combine_with_unpermute(
         self: Any,
-        *,
-        hidden: Tensor,
-        probs: Tensor | None = None,
-        handle: Any = None,
-        pad_multiple: int | None = None,
-        fuse_unpermute_combine: bool = False,
-        num_dispatched_tokens: int | None = None,
-    ) -> tuple[Tensor, Tensor | None]:
-        if (
-            is_moe_tail_combine_skip_active()
-            and probs is None
-            and handle is not None
-            and hasattr(handle, "logical_num_tokens")
-        ):
-            ctx = get_active_moe_tail_context()
-            if ctx is not None:
-                ctx[0].stats.skipped_combine_calls += 1
-            return (
-                hidden.new_zeros((int(handle.logical_num_tokens), int(hidden.size(1)))),
-                None,
-            )
-        return orig_combine_with_unpermute(
-            self,
-            hidden=hidden,
-            probs=probs,
-            handle=handle,
-            pad_multiple=pad_multiple,
-            fuse_unpermute_combine=fuse_unpermute_combine,
-            num_dispatched_tokens=num_dispatched_tokens,
-        )
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if is_moe_tail_combine_skip_active():
+            hidden = args[0] if len(args) >= 1 else kwargs.get("hidden")
+            probs = args[1] if len(args) >= 2 else kwargs.get("probs")
+            handle = args[2] if len(args) >= 3 else kwargs.get("handle")
+            if (
+                hidden is not None
+                and probs is None
+                and handle is not None
+                and hasattr(handle, "logical_num_tokens")
+            ):
+                ctx = get_active_moe_tail_context()
+                if ctx is not None:
+                    ctx[0].stats.skipped_combine_calls += 1
+                return (
+                    hidden.new_zeros(
+                        (int(handle.logical_num_tokens), int(hidden.size(1)))
+                    ),
+                    None,
+                )
+        return orig_combine_with_unpermute(self, *args, **kwargs)
 
     HybridEPBuffer.combine = _wrapped_combine
     HybridEPBuffer.combine_with_unpermute = _wrapped_combine_with_unpermute
@@ -281,7 +279,8 @@ class _ReplaceForwardValueFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, recomputed: Tensor, cached: Tensor) -> Tensor:  # type: ignore[override]
         del ctx
-        return cached.to(dtype=recomputed.dtype, device=recomputed.device)
+        out = cached.to(dtype=recomputed.dtype, device=recomputed.device)
+        return out.clone() if out._base is not None else out
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor, None]:
@@ -1092,7 +1091,8 @@ class _SwiGLUWithLimitFn(torch.autograd.Function):
         x_2d = x.reshape(-1, two_h)
         n_tok = x_2d.shape[0]
         p_1d = probs.reshape(-1) if probs is not None else None
-        out = x.new_empty((n_tok, half))
+        out = x.new_empty((*leading, half))
+        out_2d = out.view(n_tok, half)
         for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
             i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
             chunk = x_2d[i0:i1]
@@ -1101,14 +1101,14 @@ class _SwiGLUWithLimitFn(torch.autograd.Function):
             y = F.silu(g) * u
             if p_1d is not None:
                 y = y * p_1d[i0:i1].float().unsqueeze(-1)
-            out[i0:i1] = y.to(x.dtype)
+            out_2d[i0:i1] = y.to(x.dtype)
         ctx.limit = limit
         ctx.has_probs = probs is not None
         if probs is not None:
             ctx.save_for_backward(x, probs)
         else:
             ctx.save_for_backward(x)
-        return out.view(*leading, half)
+        return out
 
     @staticmethod
     def backward(
@@ -1129,12 +1129,18 @@ class _SwiGLUWithLimitFn(torch.autograd.Function):
         g_2d = grad_out.reshape(-1, half)
         n_tok = x_2d.shape[0]
 
-        dx_2d = torch.empty_like(x_2d) if ctx.needs_input_grad[0] else None
-        dp_1d = (
-            torch.empty_like(p_1d)
-            if (p_1d is not None and ctx.needs_input_grad[2])
+        dx = (
+            torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            if ctx.needs_input_grad[0]
             else None
         )
+        dx_2d = dx.view(n_tok, two_h) if dx is not None else None
+        dp = (
+            torch.empty(probs.shape, dtype=probs.dtype, device=probs.device)
+            if (probs is not None and ctx.needs_input_grad[2])
+            else None
+        )
+        dp_1d = dp.view(n_tok) if dp is not None else None
         for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
             i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
             chunk = x_2d[i0:i1]
@@ -1156,8 +1162,6 @@ class _SwiGLUWithLimitFn(torch.autograd.Function):
                 du = (dy_p * silu_g) * ((u_raw >= -limit) & (u_raw <= limit))
                 dx_2d[i0:i1, :half] = dg.to(x.dtype)
                 dx_2d[i0:i1, half:] = du.to(x.dtype)
-        dx = dx_2d.view_as(x) if dx_2d is not None else None
-        dp = dp_1d.view_as(probs) if (dp_1d is not None and probs is not None) else None
         return dx, None, dp
 
 
@@ -1166,11 +1170,15 @@ def _run_fused_swiglu_fwd_cuda(
     up_2d: Tensor,
     probs_1d: Tensor | None,
     limit: float,
+    *,
+    out_shape: tuple[int, ...] | None = None,
 ) -> Tensor:  # pragma: no cover - CUDA Triton fast path
     n_tok, half = gate_2d.shape
-    out = gate_2d.new_empty((n_tok, half))
+    target_shape = (n_tok, half) if out_shape is None else out_shape
+    out = gate_2d.new_empty(target_shape)
     if n_tok == 0 or half == 0:
         return out
+    out_2d = out.view(n_tok, half)
     block_h = 1024 if half >= 1024 else triton.next_power_of_2(max(half, 32))
     grid = (n_tok, triton.cdiv(half, block_h))
     p_ptr = probs_1d.contiguous() if probs_1d is not None else gate_2d
@@ -1178,15 +1186,15 @@ def _run_fused_swiglu_fwd_cuda(
         gate_2d,
         up_2d,
         p_ptr,
-        out,
+        out_2d,
         half,
         float(limit),
         gate_2d.stride(0),
         gate_2d.stride(1),
         up_2d.stride(0),
         up_2d.stride(1),
-        out.stride(0),
-        out.stride(1),
+        out_2d.stride(0),
+        out_2d.stride(1),
         HAS_PROBS=probs_1d is not None,
         BLOCK_H=block_h,
     )
@@ -1203,27 +1211,52 @@ def _run_fused_swiglu_bwd_cuda(
     need_dx: bool,
     need_dp: bool,
     split_out: bool,
+    x_shape: tuple[int, ...] | None = None,
+    probs_shape: tuple[int, ...] | None = None,
 ) -> tuple[
     Tensor | None, Tensor | None, Tensor | None
 ]:  # pragma: no cover - CUDA fast path
     n_tok, half = gate_2d.shape
     dy_c = dy_2d.contiguous()
     p_c = probs_1d.contiguous() if probs_1d is not None else gate_2d
-    dp_1d = torch.empty_like(probs_1d) if (need_dp and probs_1d is not None) else None
+    if need_dp and probs_1d is not None:
+        dp_target_shape = (n_tok,) if probs_shape is None else probs_shape
+        dp_out: Tensor | None = torch.empty(
+            dp_target_shape, dtype=probs_1d.dtype, device=probs_1d.device
+        )
+        dp_1d: Tensor | None = dp_out.view(n_tok)
+    else:
+        dp_out = None
+        dp_1d = None
 
     if split_out:
-        dg_2d = torch.empty_like(gate_2d) if need_dx else None
-        du_2d = torch.empty_like(up_2d) if need_dx else None
+        split_target_shape = (n_tok, half) if x_shape is None else x_shape
+        dg_out = (
+            torch.empty(split_target_shape, dtype=gate_2d.dtype, device=gate_2d.device)
+            if need_dx
+            else None
+        )
+        du_out = (
+            torch.empty(split_target_shape, dtype=up_2d.dtype, device=up_2d.device)
+            if need_dx
+            else None
+        )
+        dg_2d = dg_out.view(n_tok, half) if dg_out is not None else None
+        du_2d = du_out.view(n_tok, half) if du_out is not None else None
         dx_cat: Tensor | None = None
     else:
-        dx_cat = gate_2d.new_empty((n_tok, 2 * half)) if need_dx else None
-        dg_2d = dx_cat[:, :half] if dx_cat is not None else None
-        du_2d = dx_cat[:, half:] if dx_cat is not None else None
+        cat_target_shape = (n_tok, 2 * half) if x_shape is None else x_shape
+        dx_cat = gate_2d.new_empty(cat_target_shape) if need_dx else None
+        dx_2d = dx_cat.view(n_tok, 2 * half) if dx_cat is not None else None
+        dg_out = None
+        du_out = None
+        dg_2d = dx_2d[:, :half] if dx_2d is not None else None
+        du_2d = dx_2d[:, half:] if dx_2d is not None else None
 
     if n_tok == 0 or half == 0:
-        if dp_1d is not None:
-            dp_1d.zero_()
-        return (dg_2d, du_2d, dp_1d) if split_out else (dx_cat, None, dp_1d)
+        if dp_out is not None:
+            dp_out.zero_()
+        return (dg_out, du_out, dp_out) if split_out else (dx_cat, None, dp_out)
 
     block_h = 1024 if half >= 1024 else triton.next_power_of_2(max(half, 32))
     dg_arg = dg_2d if dg_2d is not None else gate_2d
@@ -1277,7 +1310,7 @@ def _run_fused_swiglu_bwd_cuda(
             HAS_PROBS=probs_1d is not None,
             BLOCK_H=block_h,
         )
-    return (dg_2d, du_2d, dp_1d) if split_out else (dx_cat, None, dp_1d)
+    return (dg_out, du_out, dp_out) if split_out else (dx_cat, None, dp_out)
 
 
 class _FusedSwiGLUWithLimitFn(torch.autograd.Function):
@@ -1295,7 +1328,13 @@ class _FusedSwiGLUWithLimitFn(torch.autograd.Function):
         half = two_h // 2
         x_2d = x.reshape(-1, two_h).contiguous()
         p_1d = probs.reshape(-1) if probs is not None else None
-        out = _run_fused_swiglu_fwd_cuda(x_2d[:, :half], x_2d[:, half:], p_1d, limit)
+        out = _run_fused_swiglu_fwd_cuda(
+            x_2d[:, :half],
+            x_2d[:, half:],
+            p_1d,
+            limit,
+            out_shape=(*leading, half),
+        )
         ctx.limit = limit
         ctx.has_probs = probs is not None
         if probs is not None:
@@ -1303,7 +1342,7 @@ class _FusedSwiGLUWithLimitFn(torch.autograd.Function):
         else:
             ctx.save_for_backward(x_2d)
         ctx.orig_shape = x.shape
-        return out.view(*leading, half)
+        return out
 
     @staticmethod
     def backward(
@@ -1321,7 +1360,7 @@ class _FusedSwiGLUWithLimitFn(torch.autograd.Function):
         dy_2d = grad_out.reshape(-1, half)
         need_dx = bool(ctx.needs_input_grad[0])
         need_dp = bool(p_1d is not None and ctx.needs_input_grad[2])
-        dx_2d, _, dp_1d = _run_fused_swiglu_bwd_cuda(
+        dx, _, dp = _run_fused_swiglu_bwd_cuda(
             x_2d[:, :half],
             x_2d[:, half:],
             p_1d,
@@ -1330,9 +1369,9 @@ class _FusedSwiGLUWithLimitFn(torch.autograd.Function):
             need_dx=need_dx,
             need_dp=need_dp,
             split_out=False,
+            x_shape=tuple(ctx.orig_shape),
+            probs_shape=tuple(probs.shape) if probs is not None else None,
         )
-        dx = dx_2d.view(ctx.orig_shape) if dx_2d is not None else None
-        dp = dp_1d.view_as(probs) if (dp_1d is not None and probs is not None) else None
         return dx, None, dp
 
 
@@ -1358,12 +1397,15 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
         ):  # pragma: no cover
             g_c = g_2d.contiguous()
             u_c = u_2d.contiguous()
-            out = _run_fused_swiglu_fwd_cuda(g_c, u_c, p_1d, limit)
+            out = _run_fused_swiglu_fwd_cuda(
+                g_c, u_c, p_1d, limit, out_shape=(*leading, half)
+            )
             ctx.use_triton = True
             saved_g, saved_u = g_c, u_c
         else:
             n_tok = g_2d.shape[0]
-            out = gate.new_empty((n_tok, half))
+            out = gate.new_empty((*leading, half))
+            out_2d = out.view(n_tok, half)
             for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
                 i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
                 gc = g_2d[i0:i1].float().clamp(max=limit)
@@ -1371,7 +1413,7 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
                 y = F.silu(gc) * uc
                 if p_1d is not None:
                     y = y * p_1d[i0:i1].float().unsqueeze(-1)
-                out[i0:i1] = y.to(gate.dtype)
+                out_2d[i0:i1] = y.to(gate.dtype)
             ctx.use_triton = False
             saved_g, saved_u = gate, up
         ctx.limit = limit
@@ -1381,7 +1423,7 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
             ctx.save_for_backward(saved_g, saved_u, probs)
         else:
             ctx.save_for_backward(saved_g, saved_u)
-        return out.view(*leading, half)
+        return out
 
     @staticmethod
     def backward(
@@ -1403,7 +1445,7 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
         need_dp = bool(p_1d is not None and ctx.needs_input_grad[3])
 
         if ctx.use_triton:  # pragma: no cover - CUDA fast path
-            dg_2d, du_2d, dp_1d = _run_fused_swiglu_bwd_cuda(
+            dg, du, dp = _run_fused_swiglu_bwd_cuda(
                 saved_g,
                 saved_u,
                 p_1d,
@@ -1412,23 +1454,38 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
                 need_dx=(need_dg or need_du),
                 need_dp=need_dp,
                 split_out=True,
+                x_shape=tuple(ctx.orig_shape),
+                probs_shape=tuple(probs.shape) if probs is not None else None,
             )
             return (
-                dg_2d.view(ctx.orig_shape) if (need_dg and dg_2d is not None) else None,
-                du_2d.view(ctx.orig_shape) if (need_du and du_2d is not None) else None,
+                dg if need_dg else None,
+                du if need_du else None,
                 None,
-                dp_1d.view_as(probs)
-                if (dp_1d is not None and probs is not None)
-                else None,
+                dp,
                 None,
             )
 
         g_2d = saved_g.reshape(-1, half)
         u_2d = saved_u.reshape(-1, half)
         n_tok = g_2d.shape[0]
-        dg_2d = torch.empty_like(g_2d) if need_dg else None
-        du_2d = torch.empty_like(u_2d) if need_du else None
-        dp_1d = torch.empty_like(p_1d) if (need_dp and p_1d is not None) else None
+        dg = (
+            torch.empty(ctx.orig_shape, dtype=saved_g.dtype, device=saved_g.device)
+            if need_dg
+            else None
+        )
+        du = (
+            torch.empty(ctx.orig_shape, dtype=saved_u.dtype, device=saved_u.device)
+            if need_du
+            else None
+        )
+        dp = (
+            torch.empty(probs.shape, dtype=probs.dtype, device=probs.device)
+            if (need_dp and probs is not None)
+            else None
+        )
+        dg_2d = dg.view(n_tok, half) if dg is not None else None
+        du_2d = du.view(n_tok, half) if du is not None else None
+        dp_1d = dp.view(n_tok) if dp is not None else None
         for i0 in range(0, n_tok, _SWIGLU_TOKEN_CHUNK):
             i1 = min(i0 + _SWIGLU_TOKEN_CHUNK, n_tok)
             g_raw = g_2d[i0:i1].float()
@@ -1446,18 +1503,12 @@ class _SplitSwiGLUWithLimitFn(torch.autograd.Function):
                 )
                 if dg_2d is not None:
                     dsilu = sig * (1.0 + g_c * (1.0 - sig))
-                    dg = (dy_p * u_c * dsilu) * (g_raw <= limit)
-                    dg_2d[i0:i1] = dg.to(saved_g.dtype)
+                    dg_val = (dy_p * u_c * dsilu) * (g_raw <= limit)
+                    dg_2d[i0:i1] = dg_val.to(saved_g.dtype)
                 if du_2d is not None:
-                    du = (dy_p * silu_g) * ((u_raw >= -limit) & (u_raw <= limit))
-                    du_2d[i0:i1] = du.to(saved_u.dtype)
-        return (
-            dg_2d.view(ctx.orig_shape) if dg_2d is not None else None,
-            du_2d.view(ctx.orig_shape) if du_2d is not None else None,
-            None,
-            dp_1d.view_as(probs) if (dp_1d is not None and probs is not None) else None,
-            None,
-        )
+                    du_val = (dy_p * silu_g) * ((u_raw >= -limit) & (u_raw <= limit))
+                    du_2d[i0:i1] = du_val.to(saved_u.dtype)
+        return dg, du, None, dp, None
 
 
 def apply_swiglu_with_limit(

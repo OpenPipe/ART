@@ -29,6 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 from typing import Any, Literal, cast
+import weakref
 
 import torch
 from torch import Tensor, nn
@@ -45,8 +46,11 @@ from art.megatron.dsv41.engram import (
     Dsv41Engram,
     EngramLayout,
     EngramPrefetchManager,
+    EngramRecomputeCache,
     HostEngramTable,
     dsv41_async_engram_enabled,
+    get_shared_engram_recompute_cache,
+    set_shared_engram_recompute_cache,
 )
 from art.megatron.dsv41.mxfp4_experts import (
     DEFAULT_SWIGLU_LIMIT,
@@ -57,6 +61,8 @@ from art.megatron.dsv41.mxfp4_experts import (
     dsv41_moe_tail_cache_enabled,
     get_active_moe_tail_context,
     is_moe_tail_combine_skip_active,
+    is_moe_tail_recompute_skip_active,
+    mark_moe_tail_fc2_skipped,
     moe_tail_recompute_skip_scope,
     replace_forward_value,
 )
@@ -1681,7 +1687,12 @@ class _FusedRMSNormFn(torch.autograd.Function):
                 None,
             )
         dy_2d = grad_out.reshape(n_rows, d_dim).contiguous()
-        dx_2d = torch.empty_like(x_2d) if need_dx else None
+        dx = (
+            torch.empty(ctx.orig_shape, dtype=x_2d.dtype, device=x_2d.device)
+            if need_dx
+            else None
+        )
+        dx_2d = dx.view(n_rows, d_dim) if dx is not None else None
         dw: Tensor | None = None
         if not need_dw:
             if dx_2d is not None:
@@ -1728,7 +1739,7 @@ class _FusedRMSNormFn(torch.autograd.Function):
                 )
             dw = partial_dw.sum(dim=0).to(w_c.dtype)
         return (
-            dx_2d.view(ctx.orig_shape) if dx_2d is not None else None,
+            dx,
             dw,
             None,
         )
@@ -1871,15 +1882,16 @@ class _HcMixProjFn(torch.autograd.Function):
                 gc_r = g_2d[i0:i1] * rsqrt_all[i0:i1]
                 dfn.addmm_(gc_r.t(), x_2d[i0:i1].float())
 
-        dx_2d: Tensor | None = None
+        dx: Tensor | None = None
         if need_dx:
+            dx = torch.empty(orig_shape, dtype=x_saved.dtype, device=x_saved.device)
+            dx_2d = dx.view(n_tok, in_dim)
             if ctx.use_triton and _HAS_TRITON and x_2d.is_cuda:  # pragma: no cover
                 gc_r = (g_2d * rsqrt_all).contiguous()
                 r_flat = rsqrt_all.view(-1)
                 coeff = (
                     (g_2d * raw_2d).sum(dim=-1) * (r_flat * r_flat) * inv_d
                 ).contiguous()
-                dx_2d = torch.empty_like(x_2d)
                 block_m = 32
                 block_k = 128
                 block_o = triton.next_power_of_2(max(out_dim, 16))
@@ -1901,7 +1913,6 @@ class _HcMixProjFn(torch.autograd.Function):
                     BLOCK_O=block_o,
                 )
             else:
-                dx_2d = torch.empty_like(x_2d)
                 for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
                     i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
                     xf = x_2d[i0:i1].float()
@@ -1913,7 +1924,6 @@ class _HcMixProjFn(torch.autograd.Function):
                     dxf = torch.matmul(gc_r, fn_f) - (dot * (r * r) * inv_d) * xf
                     dx_2d[i0:i1] = dxf.to(x_saved.dtype)
 
-        dx = dx_2d.view(orig_shape) if dx_2d is not None else None
         dfn_out = dfn.to(ctx.fn_dtype) if dfn is not None else None
         return dx, dfn_out, None
 
@@ -1935,9 +1945,12 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
         base_c = base.float().contiguous()
         scale_c = scale.float().contiguous()
         n_tok = int(raw_2d.shape[0])
-        pre = torch.empty((n_tok, 4), dtype=torch.float32, device=raw.device)
-        post = torch.empty((n_tok, 4), dtype=torch.float32, device=raw.device)
-        comb = torch.empty((n_tok, 4, 4), dtype=torch.float32, device=raw.device)
+        pre = torch.empty((*leading, 4), dtype=torch.float32, device=raw.device)
+        post = torch.empty((*leading, 4), dtype=torch.float32, device=raw.device)
+        comb = torch.empty((*leading, 4, 4), dtype=torch.float32, device=raw.device)
+        pre_2d = pre.view(n_tok, 4)
+        post_2d = post.view(n_tok, 4)
+        comb_3d = comb.view(n_tok, 4, 4)
         n_steps = max(0, int(hc_sinkhorn_iters) - 1)
         if n_tok > 0:
             block_n = 64
@@ -1946,9 +1959,9 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
                 raw_2d,
                 base_c,
                 scale_c,
-                pre,
-                post,
-                comb,
+                pre_2d,
+                post_2d,
+                comb_3d,
                 n_tok,
                 float(hc_eps),
                 N_STEPS=n_steps,
@@ -1962,11 +1975,7 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
         ctx.scale_dtype = scale.dtype
         ctx.n_steps = n_steps
         ctx.hc_eps = float(hc_eps)
-        return (
-            pre.view(*leading, 4),
-            post.view(*leading, 4),
-            comb.view(*leading, 4, 4),
-        )
+        return pre, post, comb
 
     @staticmethod
     def backward(
@@ -2009,7 +2018,8 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
         )
         block_n = 64
         n_blocks = triton.cdiv(n_tok, block_n)
-        d_raw = torch.empty((n_tok, 24), dtype=torch.float32, device=raw_2d.device)
+        d_raw = torch.empty(ctx.raw_shape, dtype=torch.float32, device=raw_2d.device)
+        d_raw_2d = d_raw.view(n_tok, 24)
         need_params = need_base or need_scale
         partial_dbase = (
             torch.empty((n_blocks, 24), dtype=torch.float32, device=raw_2d.device)
@@ -2031,7 +2041,7 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
             g_pre,
             g_post,
             g_comb,
-            d_raw,
+            d_raw_2d,
             partial_dbase,
             partial_dscale,
             n_tok,
@@ -2043,7 +2053,7 @@ class _FusedSinkhornMixesFn(torch.autograd.Function):
             num_warps=2,
         )
         return (
-            d_raw.view(ctx.raw_shape).to(ctx.raw_dtype) if need_raw else None,
+            d_raw.to(ctx.raw_dtype) if need_raw else None,
             partial_dbase.sum(dim=0).to(ctx.base_dtype) if need_base else None,
             partial_dscale.sum(dim=0).to(ctx.scale_dtype) if need_scale else None,
             None,
@@ -2117,12 +2127,18 @@ class _HcPreFn(torch.autograd.Function):
 
         if ctx.use_triton and _HAS_TRITON and x_3d.is_cuda:  # pragma: no cover
             dy_c = grad_out.reshape(n_tok, dim).contiguous()
-            dx_3d = torch.empty_like(x_3d) if need_dx else None
-            dpre_2d = (
-                torch.empty((n_tok, 4), dtype=torch.float32, device=x_3d.device)
+            dx = (
+                torch.empty(ctx.x_shape, dtype=x_saved.dtype, device=x_saved.device)
+                if need_dx
+                else None
+            )
+            dpre = (
+                torch.empty(ctx.pre_shape, dtype=torch.float32, device=x_3d.device)
                 if need_dpre
                 else None
             )
+            dx_3d = dx.view(n_tok, hc, dim) if dx is not None else None
+            dpre_2d = dpre.view(n_tok, 4) if dpre is not None else None
             block_d = min(2048, triton.next_power_of_2(max(dim, 32)))
             _hc4_pre_bwd_kernel[(n_tok,)](
                 x_3d,
@@ -2136,31 +2152,35 @@ class _HcPreFn(torch.autograd.Function):
                 BLOCK_D=block_d,
             )
             return (
-                dx_3d.view(ctx.x_shape) if dx_3d is not None else None,
-                dpre_2d.view(ctx.pre_shape).to(ctx.pre_dtype)
-                if dpre_2d is not None
-                else None,
+                dx,
+                dpre.to(ctx.pre_dtype) if dpre is not None else None,
             )
 
         g_2d = grad_out.reshape(-1, dim)
-        dx = torch.empty_like(x_3d) if need_dx else None
+        dx = (
+            torch.empty(ctx.x_shape, dtype=x_saved.dtype, device=x_saved.device)
+            if need_dx
+            else None
+        )
         dpre = (
-            torch.empty((n_tok, hc), dtype=torch.float32, device=x_3d.device)
+            torch.empty(ctx.pre_shape, dtype=torch.float32, device=x_3d.device)
             if need_dpre
             else None
         )
+        dx_3d = dx.view(n_tok, hc, dim) if dx is not None else None
+        dpre_2d = dpre.view(n_tok, hc) if dpre is not None else None
         for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
             i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
             gf = g_2d[i0:i1].float()
-            if dx is not None:
-                dx[i0:i1] = (p_2d[i0:i1].float().unsqueeze(-1) * gf.unsqueeze(-2)).to(
-                    x_saved.dtype
-                )
-            if dpre is not None:
-                dpre[i0:i1] = (x_3d[i0:i1].float() * gf.unsqueeze(-2)).sum(dim=-1)
+            if dx_3d is not None:
+                dx_3d[i0:i1] = (
+                    p_2d[i0:i1].float().unsqueeze(-1) * gf.unsqueeze(-2)
+                ).to(x_saved.dtype)
+            if dpre_2d is not None:
+                dpre_2d[i0:i1] = (x_3d[i0:i1].float() * gf.unsqueeze(-2)).sum(dim=-1)
         return (
-            dx.view(ctx.x_shape) if dx is not None else None,
-            dpre.view(ctx.pre_shape).to(ctx.pre_dtype) if dpre is not None else None,
+            dx,
+            dpre.to(ctx.pre_dtype) if dpre is not None else None,
         )
 
 
@@ -2847,6 +2867,8 @@ class Dsv41MoELayer(nn.Module):
             else:
                 recv_out = recv_x.new_empty((0, D))
                 del recv_x
+                if is_moe_tail_recompute_skip_active() and torch.is_grad_enabled():
+                    mark_moe_tail_fc2_skipped()
 
             skip_combine = bool(
                 is_moe_tail_combine_skip_active() and torch.is_grad_enabled()
@@ -3281,6 +3303,7 @@ class Dsv41TransformerLayer(nn.Module):
                 shared_ctx.engram_hashes[self.layer_id],
                 token_mask=shared_ctx.engram_mask,
                 prefetch_manager=shared_ctx.prefetch_manager,
+                recompute_cache=get_shared_engram_recompute_cache(shared_ctx),
             )
 
         # Single-Pass mHC Attention sublayer.
@@ -3377,6 +3400,89 @@ class Dsv41AcPlan:
         return sum(1 for m in self.layer_modes if m == "none")
 
 
+_DSV41_AC_CALIBRATION_SCOPE: ContextVar[bool] = ContextVar(
+    "art_dsv41_ac_calibration_scope", default=False
+)
+
+
+@contextmanager
+def dsv41_ac_calibration_scope(active: bool = True) -> Iterator[None]:
+    """Disable selective AC inside memory calibration / probing scopes."""
+    tok = _DSV41_AC_CALIBRATION_SCOPE.set(bool(active))
+    try:
+        yield
+    finally:
+        _DSV41_AC_CALIBRATION_SCOPE.reset(tok)
+
+
+def is_memory_calibration_active() -> bool:
+    """Return True when ART's fixed-slope / peak memory calibration is active."""
+    if _DSV41_AC_CALIBRATION_SCOPE.get():
+        return True
+    try:
+        from art.trainer_rank import _memory as _tr_memory
+
+        if (
+            _tr_memory._FIXED_SLOPE_PROFILES.get()
+            or _tr_memory._BOUNDED_FORWARD_PEAKS.get()
+            or _tr_memory._DIRECT_FORWARD.get()
+        ):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_r3_full_recompute_required() -> bool:
+    """Return True when active R3 routing replay expects full-layer recompute reuse."""
+    try:
+        from art.megatron.routing_replay import _active_routing_replay_controller
+
+        controller = _active_routing_replay_controller()
+    except Exception:
+        return False
+    if controller is None:
+        return False
+    return bool(getattr(controller, "_expect_recompute_reuse", False))
+
+
+class _BackwardCacheGuard:
+    """Clears microbatch recompute caches on backward completion or graph drop/OOM."""
+
+    def __init__(self, *caches: Any) -> None:
+        self._refs = [weakref.ref(c) for c in caches if c is not None]
+        self._cleared = False
+
+    def clear(self) -> None:
+        if self._cleared:
+            return
+        self._cleared = True
+        for ref in self._refs:
+            cache = ref()
+            if cache is not None:
+                cache.clear()
+
+    def __del__(self) -> None:
+        self.clear()
+
+
+def _attach_backward_cache_cleanup(output: Tensor, *caches: Any) -> None:
+    """Ensure microbatch recompute caches clear after backward finishes or aborts."""
+    active = [c for c in caches if c is not None]
+    if not active or not output.requires_grad:
+        return
+    guard = _BackwardCacheGuard(*active)
+
+    def _on_backward_start(grad: Tensor) -> Tensor:
+        try:
+            torch.autograd.Variable._execution_engine.queue_callback(guard.clear)
+        except Exception:
+            pass
+        return grad
+
+    output.register_hook(_on_backward_start)
+
+
 def query_live_free_hbm_bytes(device: torch.device) -> int | None:
     """Return live free HBM bytes on CUDA (driver free + PyTorch cached-but-unallocated)."""
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -3393,6 +3499,114 @@ def query_live_free_hbm_bytes(device: torch.device) -> int | None:
         return None
 
 
+def _group_world_size(group: Any) -> int | None:
+    if hasattr(group, "size") and callable(group.size):
+        try:
+            return int(group.size())
+        except Exception:
+            pass
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            return int(dist.get_world_size(group))
+    except Exception:
+        pass
+    return None
+
+
+def _deduplicate_sync_groups(candidates: Sequence[Any]) -> tuple[Any, ...]:
+    import torch.distributed as dist
+
+    world_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    filtered: list[Any] = []
+    seen_ids: set[int] = set()
+    for grp in candidates:
+        if grp is None or (world_group is not None and grp is world_group):
+            continue
+        gid = id(grp)
+        if gid in seen_ids:
+            continue
+        size = _group_world_size(grp)
+        if size is not None and size <= 1:
+            continue
+        seen_ids.add(gid)
+        filtered.append(grp)
+    if len(filtered) <= 1:
+        return tuple(filtered)
+    rank_sets: list[tuple[Any, frozenset[int] | None]] = []
+    for grp in filtered:
+        ranks: frozenset[int] | None = None
+        try:
+            if dist.is_available() and dist.is_initialized():
+                ranks = frozenset(dist.get_process_group_ranks(grp))
+        except Exception:
+            ranks = None
+        rank_sets.append((grp, ranks))
+    result: list[Any] = []
+    for idx, (grp, ranks) in enumerate(rank_sets):
+        if ranks is not None:
+            is_subset = False
+            for j, (_other_grp, other_ranks) in enumerate(rank_sets):
+                if j == idx or other_ranks is None:
+                    continue
+                if ranks < other_ranks or (ranks == other_ranks and j < idx):
+                    is_subset = True
+                    break
+            if is_subset:
+                continue
+        result.append(grp)
+    return tuple(result)
+
+
+def _resolve_megatron_in_stage_ac_sync_groups() -> tuple[Any, ...]:
+    """Return in-stage TP/CP/EP Megatron groups (never WORLD or PP/DP)."""
+    try:
+        from megatron.core import parallel_state as ps
+
+        if not ps.model_parallel_is_initialized():
+            return ()
+        candidates: list[Any] = []
+        for getter_name in (
+            "get_tensor_and_context_parallel_group",
+            "get_expert_tensor_and_model_parallel_group",
+            "get_expert_model_parallel_group",
+            "get_context_parallel_group",
+            "get_tensor_model_parallel_group",
+        ):
+            getter = getattr(ps, getter_name, None)
+            if callable(getter):
+                try:
+                    candidates.append(getter(check_initialized=False))
+                except TypeError:
+                    candidates.append(getter())
+                except Exception:
+                    pass
+        return _deduplicate_sync_groups(candidates)
+    except Exception:
+        return ()
+
+
+def resolve_in_stage_ac_sync_groups(
+    layers: Sequence[Any],
+    shared_ctx: Dsv41SharedContext,
+) -> tuple[Any, ...]:
+    """Resolve in-stage model-parallel/CP/EP sync groups for AC decisions (never WORLD)."""
+    candidates: list[Any] = list(_resolve_megatron_in_stage_ac_sync_groups())
+    if shared_ctx.cp_info is not None and shared_ctx.cp_info.cp_group is not None:
+        candidates.append(shared_ctx.cp_info.cp_group)
+    if layers:
+        mlp = getattr(layers[0], "mlp", None)
+        ep_group = getattr(mlp, "ep_group", None)
+        if ep_group is not None:
+            candidates.append(ep_group)
+        attn = getattr(layers[0], "self_attention", None)
+        cp_group = getattr(attn, "cp_group", None)
+        if cp_group is not None:
+            candidates.append(cp_group)
+    return _deduplicate_sync_groups(candidates)
+
+
 def resolve_collective_ac_inputs(
     *,
     device: torch.device,
@@ -3400,26 +3614,47 @@ def resolve_collective_ac_inputs(
     free_bytes: int | None,
     sync_group: Any = None,
 ) -> tuple[int | None, int]:
-    """Synchronize `(min_free_bytes, max_s_local)` across ranks so AC decisions never diverge."""
+    """Synchronize `(min_free_bytes, max_s_local)` across in-stage ranks (never WORLD).
+
+    Collective errors propagate rather than falling back silently so EP/CP ranks
+    can never diverge on `layer_modes` and hang in downstream NCCL collectives.
+    """
     if free_bytes is None:
         return None, int(s_local)
-    try:
-        import torch.distributed as dist
+    import torch.distributed as dist
 
-        if not (dist.is_available() and dist.is_initialized()):
-            return int(free_bytes), int(s_local)
-        backend_dev = device if device.type == "cuda" else torch.device("cpu")
-        vec = torch.tensor(
-            [-int(free_bytes), int(s_local)],
-            dtype=torch.int64,
-            device=backend_dev,
-        )
-        dist.all_reduce(vec, op=dist.ReduceOp.MAX, group=sync_group)
-        min_free = max(0, -int(vec[0].item()))
-        max_s_local = int(vec[1].item())
-        return min_free, max_s_local
-    except Exception:
+    if not (dist.is_available() and dist.is_initialized()):
         return int(free_bytes), int(s_local)
+
+    world_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if sync_group is None:
+        groups = _resolve_megatron_in_stage_ac_sync_groups()
+    elif isinstance(sync_group, (list, tuple)):
+        groups = tuple(sync_group)
+    else:
+        groups = (sync_group,)
+
+    for grp in groups:
+        if grp is None or (world_group is not None and grp is world_group):
+            raise ValueError(
+                "resolve_collective_ac_inputs requires an in-stage CP/TP/EP group "
+                "and must never synchronize over WORLD."
+            )
+
+    if not groups:
+        return int(free_bytes), int(s_local)
+
+    backend_dev = device if device.type == "cuda" else torch.device("cpu")
+    vec = torch.tensor(
+        [-int(free_bytes), int(s_local)],
+        dtype=torch.int64,
+        device=backend_dev,
+    )
+    for grp in groups:
+        dist.all_reduce(vec, op=dist.ReduceOp.MAX, group=grp)
+    min_free = max(0, -int(vec[0].item()))
+    max_s_local = int(vec[1].item())
+    return min_free, max_s_local
 
 
 def build_dsv41_ac_plan(
@@ -3446,16 +3681,18 @@ def build_dsv41_ac_plan(
     mode: Dsv41AcMode | None = None,
     moe_tail_cache_requested: bool | None = None,
     engram_cache_requested: bool | None = None,
+    r3_full_recompute_required: bool | None = None,
+    calibration_active: bool | None = None,
 ) -> Dsv41AcPlan:
     """Build a memory-gated AC + recompute-cache plan preserving >=15 GiB HBM safety margin.
 
     In `auto` mode, packs layers from the tail upward first into `"attn_only"` (which
-    eliminates expensive MoE + HybridEP recompute for ~1.35 GiB/layer at 35K/CP8) and
+    eliminates expensive MoE + HybridEP recompute for ~1.59 GiB/layer at 35K/CP8) and
     then upgrades `"attn_only"` -> `"none"` with any remaining HBM budget above the
     15 GiB safety margin. At long context (`s_global > long_context_threshold`, e.g.
-    262K) or when live free HBM cannot cover `safety_margin_bytes`, seamlessly falls
-    back to `full` checkpointing + mHC host offload with zero extra cached tensors so
-    262K OOM safety is preserved.
+    262K), during fixed-slope memory calibration, when R3 routing replay expects full
+    recompute reuse, or when live free HBM cannot cover `safety_margin_bytes`, cleanly
+    uses `full` checkpointing + mHC host offload.
     """
     n_layers = max(1, int(num_layers))
     req_mode: Dsv41AcMode = parse_dsv41_ac_mode() if mode is None else mode
@@ -3469,6 +3706,16 @@ def build_dsv41_ac_plan(
         if engram_cache_requested is None
         else bool(engram_cache_requested)
     )
+    cal_active = (
+        is_memory_calibration_active()
+        if calibration_active is None
+        else bool(calibration_active)
+    )
+    r3_req = (
+        is_r3_full_recompute_required()
+        if r3_full_recompute_required is None
+        else bool(r3_full_recompute_required)
+    )
     b_tok = max(1, int(batch_size) * int(s_local))
     # Conservative 1.35x multiplier accounts for EP token imbalance and allocator slack.
     moe_tail_per_layer = b_tok * int(hidden_size) * 2
@@ -3479,11 +3726,14 @@ def build_dsv41_ac_plan(
         * (int(engram_head_dim) + max(1, int(engram_head_dim) // 32))
     )
     engram_total_bytes = len(engram_layers_present) * engram_cache_per_layer
+    # Budget 3x 4-stream tensors (un-offloaded layer boundary + post-attn + post-ffn)
+    # so converting a layer from full-AC + mHC-offload to attn_only never adds
+    # unbudgeted HBM.
     ffn_keep_per_layer = int(
         1.35
         * b_tok
         * (
-            2 * int(hc_mult) * int(hidden_size)
+            3 * int(hc_mult) * int(hidden_size)
             + int(topk) * (int(hidden_size) + 3 * int(moe_intermediate_size))
             + 4 * int(moe_intermediate_size)
         )
@@ -3502,8 +3752,10 @@ def build_dsv41_ac_plan(
     )
     full_keep_per_layer = ffn_keep_per_layer + attn_keep_extra
 
-    # 1. Long-context (e.g. 262K) safety guard: always full AC + mHC offload, no caches.
-    if int(s_global) > int(long_context_threshold):
+    # 1. Long-context (e.g. 262K) safety guard OR active memory calibration:
+    # always uniform full AC + mHC offload with zero extra caches so fixed-slope
+    # memory profilers never observe a step-discontinuity at any sequence length.
+    if int(s_global) > int(long_context_threshold) or cal_active:
         return Dsv41AcPlan(
             requested_mode=req_mode,
             effective_mode="full",
@@ -3518,14 +3770,9 @@ def build_dsv41_ac_plan(
             s_global=int(s_global),
         )
 
-    # 2. Explicit full AC mode (or small calibration rungs <=8192 in auto mode on
-    # production-depth models so fixed-slope memory profilers never see an artificially
-    # steep activation slope).
-    if req_mode == "full" or (
-        req_mode == "auto"
-        and n_layers >= _AUTO_MIN_NUM_LAYERS
-        and int(s_global) <= 8192
-    ):
+    # 2. Explicit full AC mode OR active R3 routing replay expecting full recompute:
+    # disable attn_only/none so every MoE router executes its Pass 2 recompute reuse.
+    if req_mode == "full" or r3_req:
         budget = (
             None
             if free_bytes is None
@@ -3681,7 +3928,7 @@ def build_dsv41_ac_plan(
         layer_modes=layer_modes,
         use_moe_tail_cache=use_tail,
         use_engram_recompute_cache=use_eng,
-        allow_mhc_offload=(n_full == n_layers),
+        allow_mhc_offload=(n_full > 1),
         free_bytes=int(free_bytes),
         safety_margin_bytes=int(safety_margin_bytes),
         estimated_saved_bytes=est,
@@ -3770,6 +4017,8 @@ def dsv41_decoder_forward(
     }
     prefetched_layers: set[int] = set()
 
+    engram_recompute_cache: EngramRecomputeCache | None = None
+
     def _prefetch_engram_layer(target_id: int) -> None:
         pm = shared_ctx.prefetch_manager
         if pm is None or target_id in prefetched_layers:
@@ -3781,7 +4030,11 @@ def dsv41_decoder_forward(
             and target_id in shared_ctx.engram_hashes
         ):
             pm.prefetch(
-                target_id, eng.host_table, shared_ctx.engram_hashes[target_id], x.device
+                target_id,
+                eng.host_table,
+                shared_ctx.engram_hashes[target_id],
+                x.device,
+                recompute_cache=engram_recompute_cache,
             )
             prefetched_layers.add(target_id)
 
@@ -3791,6 +4044,7 @@ def dsv41_decoder_forward(
         _prefetch_engram_layer(cur_layer_id + 1)
 
     if not recompute:
+        set_shared_engram_recompute_cache(shared_ctx, None)
         pm = shared_ctx.prefetch_manager
         if pm is not None:
             pm.begin_step(cache_recompute_layers=None)
@@ -3798,11 +4052,16 @@ def dsv41_decoder_forward(
                 for lid in sorted(engram_by_layer):
                     if lid <= 2:
                         _prefetch_engram_layer(lid)
-        for layer in layers:
-            _maybe_prefetch_ahead(layer.layer_id)
-            x, pre_mix, compress_kv = layer.forward_bsh(
-                x, pre_mix, compress_kv, shared_ctx
-            )
+        try:
+            for layer in layers:
+                _maybe_prefetch_ahead(layer.layer_id)
+                x, pre_mix, compress_kv = layer.forward_bsh(
+                    x, pre_mix, compress_kv, shared_ctx
+                )
+        except BaseException:
+            if pm is not None:
+                pm.clear()
+            raise
         return x, pre_mix
 
     cp_size = int(shared_ctx.cp_info.cp_size) if shared_ctx.cp_info is not None else 1
@@ -3811,16 +4070,29 @@ def dsv41_decoder_forward(
         if shared_ctx.cp_info is not None
         else int(S) * cp_size
     )
-    raw_free = (
-        free_bytes_override
-        if free_bytes_override is not None
-        else query_live_free_hbm_bytes(x.device)
+    req_mode = parse_dsv41_ac_mode()
+    want_tail = dsv41_moe_tail_cache_enabled()
+    r3_req = is_r3_full_recompute_required()
+    cal_active = is_memory_calibration_active()
+    needs_collective_ac = (req_mode != "full" and not r3_req and not cal_active) or (
+        want_tail and not cal_active
     )
-    free_bytes, s_local_sync = resolve_collective_ac_inputs(
-        device=x.device,
-        s_local=int(S),
-        free_bytes=raw_free,
-    )
+    if needs_collective_ac:
+        raw_free = (
+            free_bytes_override
+            if free_bytes_override is not None
+            else query_live_free_hbm_bytes(x.device)
+        )
+        sync_groups = resolve_in_stage_ac_sync_groups(layers, shared_ctx)
+        free_bytes, s_local_sync = resolve_collective_ac_inputs(
+            device=x.device,
+            s_local=int(S),
+            free_bytes=raw_free,
+            sync_group=sync_groups,
+        )
+    else:
+        free_bytes = free_bytes_override
+        s_local_sync = int(S)
     s_global_sync = max(s_global, s_local_sync * cp_size)
     plan = build_dsv41_ac_plan(
         num_layers=len(layers),
@@ -3840,6 +4112,10 @@ def dsv41_decoder_forward(
         engram_hash_cols=max(1, cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads,
         engram_head_dim=cfg.engram_head_dim,
         free_bytes=free_bytes,
+        mode=req_mode,
+        moe_tail_cache_requested=want_tail,
+        r3_full_recompute_required=r3_req,
+        calibration_active=cal_active,
     )
     if ac_plan_out is not None:
         ac_plan_out.append(plan)
@@ -3852,17 +4128,18 @@ def dsv41_decoder_forward(
         )
         active_tail_cache.clear()
 
+    engram_cache_layers: set[int] = set()
+    if plan.use_engram_recompute_cache and grad_active:
+        for idx, layer in enumerate(layers):
+            if layer.layer_id in engram_by_layer and plan.layer_modes[idx] != "none":
+                engram_cache_layers.add(layer.layer_id)
+    if engram_cache_layers:
+        engram_recompute_cache = EngramRecomputeCache(engram_cache_layers)
+    set_shared_engram_recompute_cache(shared_ctx, engram_recompute_cache)
+
     pm = shared_ctx.prefetch_manager
     if pm is not None:
-        engram_cache_layers: set[int] = set()
-        if plan.use_engram_recompute_cache and grad_active:
-            for idx, layer in enumerate(layers):
-                if (
-                    layer.layer_id in engram_by_layer
-                    and plan.layer_modes[idx] != "none"
-                ):
-                    engram_cache_layers.add(layer.layer_id)
-        pm.begin_step(cache_recompute_layers=engram_cache_layers)
+        pm.begin_step(cache_recompute_layers=None)
         if dsv41_async_engram_enabled():
             for lid in sorted(engram_by_layer):
                 if lid <= 2:
@@ -3876,34 +4153,66 @@ def dsv41_decoder_forward(
     else:
         scope_cm = nullcontext(None)
 
-    with scope_cm as session:
-        for idx, layer in enumerate(layers):
-            _maybe_prefetch_ahead(layer.layer_id)
-            lmode = plan.layer_modes[idx]
-            if lmode == "none":
-                x, pre_mix, compress_kv = layer.forward_bsh(
-                    x, pre_mix, compress_kv, shared_ctx
-                )
-                continue
+    try:
+        with scope_cm as session:
+            for idx, layer in enumerate(layers):
+                _maybe_prefetch_ahead(layer.layer_id)
+                lmode = plan.layer_modes[idx]
+                if lmode == "none":
+                    x, pre_mix, compress_kv = layer.forward_bsh(
+                        x, pre_mix, compress_kv, shared_ctx
+                    )
+                    continue
 
-            if session is not None and lmode == "full":
-                session.register_boundary(idx, x)
+                if session is not None and lmode == "full":
+                    session.register_boundary(idx, x)
 
-            if lmode == "attn_only":
+                if lmode == "attn_only":
 
-                def _make_attn_step(_layer: Dsv41TransformerLayer) -> Any:
+                    def _make_attn_step(_layer: Dsv41TransformerLayer) -> Any:
+                        def _step(
+                            _x: Tensor, _pre: Tensor, _ckv: Tensor
+                        ) -> tuple[Tensor, Tensor, Tensor]:
+                            return _layer.forward_attn_bsh(_x, _pre, _ckv, shared_ctx)
+
+                        return _step
+
+                    try:
+                        x, attn_pre, compress_kv = cast(
+                            tuple[Tensor, Tensor, Tensor],
+                            torch_checkpoint(
+                                _make_attn_step(layer),
+                                x,
+                                pre_mix,
+                                compress_kv,
+                                use_reentrant=False,
+                            ),
+                        )
+                    finally:
+                        if session is not None:
+                            session.clear_boundary()
+                    x, pre_mix = layer.forward_ffn_bsh(x, attn_pre, shared_ctx)
+                    continue
+
+                def _make_step(
+                    _layer: Dsv41TransformerLayer,
+                    _cache: Dsv41MoeTailCache | None,
+                ) -> Any:
                     def _step(
                         _x: Tensor, _pre: Tensor, _ckv: Tensor
                     ) -> tuple[Tensor, Tensor, Tensor]:
-                        return _layer.forward_attn_bsh(_x, _pre, _ckv, shared_ctx)
+                        if _cache is not None:
+                            with _cache.layer_scope(_layer.layer_id):
+                                return _layer.forward_bsh(_x, _pre, _ckv, shared_ctx)
+                        return _layer.forward_bsh(_x, _pre, _ckv, shared_ctx)
 
                     return _step
 
                 try:
-                    x, attn_pre, compress_kv = cast(
+                    x, pre_mix, compress_kv = cast(
                         tuple[Tensor, Tensor, Tensor],
                         torch_checkpoint(
-                            _make_attn_step(layer),
+                            _make_step(layer, active_tail_cache),
                             x,
                             pre_mix,
                             compress_kv,
@@ -3913,37 +4222,16 @@ def dsv41_decoder_forward(
                 finally:
                     if session is not None:
                         session.clear_boundary()
-                x, pre_mix = layer.forward_ffn_bsh(x, attn_pre, shared_ctx)
-                continue
+    except BaseException:
+        if engram_recompute_cache is not None:
+            engram_recompute_cache.clear()
+        if active_tail_cache is not None:
+            active_tail_cache.clear()
+        if pm is not None:
+            pm.clear()
+        raise
 
-            def _make_step(
-                _layer: Dsv41TransformerLayer,
-                _cache: Dsv41MoeTailCache | None,
-            ) -> Any:
-                def _step(
-                    _x: Tensor, _pre: Tensor, _ckv: Tensor
-                ) -> tuple[Tensor, Tensor, Tensor]:
-                    if _cache is not None:
-                        with _cache.layer_scope(_layer.layer_id):
-                            return _layer.forward_bsh(_x, _pre, _ckv, shared_ctx)
-                    return _layer.forward_bsh(_x, _pre, _ckv, shared_ctx)
-
-                return _step
-
-            try:
-                x, pre_mix, compress_kv = cast(
-                    tuple[Tensor, Tensor, Tensor],
-                    torch_checkpoint(
-                        _make_step(layer, active_tail_cache),
-                        x,
-                        pre_mix,
-                        compress_kv,
-                        use_reentrant=False,
-                    ),
-                )
-            finally:
-                if session is not None:
-                    session.clear_boundary()
+    _attach_backward_cache_cleanup(x, engram_recompute_cache, active_tail_cache)
     return x, pre_mix
 
 
@@ -4066,10 +4354,14 @@ __all__ = [
     "Dsv41SharedExpertMLP",
     "Dsv41TransformerLayer",
     "build_dsv41_ac_plan",
+    "dsv41_ac_calibration_scope",
     "dsv41_decoder_forward",
     "dsv41_fused_mhc_enabled",
+    "is_memory_calibration_active",
+    "is_r3_full_recompute_required",
     "parse_dsv41_ac_mode",
     "parse_dsv41_mhc_offload_layers",
     "query_live_free_hbm_bytes",
     "resolve_collective_ac_inputs",
+    "resolve_in_stage_ac_sync_groups",
 ]
