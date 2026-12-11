@@ -20,6 +20,7 @@ from ..trajectories import (
 )
 from ..trajectories._selection import ModelSelector, resolve_training_model
 from ..types import MessagesAndChoices
+from ..utils.grpo import require_finite_rewards
 
 
 def create_conversation_prefix_with_tools(
@@ -36,6 +37,7 @@ def compute_advantages(
         return []
     if all(abs(reward - rewards[0]) <= 1e-12 for reward in rewards[1:]):
         return [0.0] * len(rewards)
+    require_finite_rewards(rewards)
     rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
     centered = rewards_tensor - rewards_tensor.mean()
     if not normalize_advantages:
