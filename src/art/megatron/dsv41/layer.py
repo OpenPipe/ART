@@ -111,17 +111,18 @@ class _HcMixProjFn(torch.autograd.Function):
         n_tok = x_2d.shape[0]
         fn_f = fn.float()
         out_dim = fn_f.shape[0]
-        raw = torch.empty((n_tok, out_dim), dtype=torch.float32, device=x.device)
+        raw = torch.empty((*leading, out_dim), dtype=torch.float32, device=x.device)
+        raw_2d = raw.view(n_tok, out_dim)
         rsqrt_all = torch.empty((n_tok, 1), dtype=torch.float32, device=x.device)
         for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
             i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
             xf = x_2d[i0:i1].float()
             r = torch.rsqrt(xf.square().mean(-1, keepdim=True) + norm_eps)
             rsqrt_all[i0:i1] = r
-            raw[i0:i1] = F.linear(xf, fn_f) * r
+            raw_2d[i0:i1] = F.linear(xf, fn_f) * r
         ctx.save_for_backward(x, fn, rsqrt_all)
         ctx.norm_eps = norm_eps
-        return raw.view(*leading, out_dim)
+        return raw
 
     @staticmethod
     def backward(
@@ -170,16 +171,17 @@ class _HcPreFn(torch.autograd.Function):
         x_3d = x.reshape(-1, hc, dim)
         p_2d = pre_mix.reshape(-1, hc)
         n_tok = x_3d.shape[0]
-        out = torch.empty((n_tok, dim), dtype=x.dtype, device=x.device)
+        out = torch.empty((*leading, dim), dtype=x.dtype, device=x.device)
+        out_2d = out.view(n_tok, dim)
         for i0 in range(0, n_tok, _MHC_TOKEN_CHUNK):
             i1 = min(i0 + _MHC_TOKEN_CHUNK, n_tok)
-            out[i0:i1] = (
+            out_2d[i0:i1] = (
                 (p_2d[i0:i1].float().unsqueeze(-1) * x_3d[i0:i1].float())
                 .sum(dim=-2)
                 .to(x.dtype)
             )
         ctx.save_for_backward(x, pre_mix)
-        return out.view(*leading, dim)
+        return out
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[Tensor | None, Tensor | None]:

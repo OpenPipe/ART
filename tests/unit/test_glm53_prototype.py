@@ -210,39 +210,60 @@ def test_mhc_post_works_under_torch_compile_dynamic_shapes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression test: `Glm5NextHyperConnection.post` inside `torch.compile(dynamic=True)`
-    must not crash TorchDynamo's `autograd_function_apply` tracer across chunk boundaries."""
+    must not crash TorchDynamo's `autograd_function_apply` tracer across chunk boundaries
+    AND must return a viewless tensor (`_base is None`) so Megatron's `make_viewless_tensor`
+    takes its fast path instead of triggering TorchInductor's 1D `aten.set_` bug."""
     import art.megatron.hc_post as hc_post_mod
 
     monkeypatch.setattr(hc_post_mod, "MHC_POST_TOKEN_CHUNK", 16)
     torch._dynamo.reset()
 
+    class _MakeViewlessLike(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, inp: torch.Tensor, requires_grad: bool) -> torch.Tensor:  # type: ignore[override]
+            out = torch.empty(
+                (1,), dtype=inp.dtype, device=inp.device, requires_grad=requires_grad
+            )
+            out.data = inp.data
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
+            return grad_output, None
+
     @torch.compile(dynamic=True)
-    def compiled_post(
+    def compiled_post_with_viewless_tail(
         sub: torch.Tensor,
         res: torch.Tensor,
         post: torch.Tensor,
         comb: torch.Tensor,
     ) -> torch.Tensor:
-        return Glm5NextHyperConnection.post(sub, res, post, comb)
+        h = Glm5NextHyperConnection.post(sub, res, post, comb)
+        if h._base is None:
+            return h
+        return _MakeViewlessLike.apply(h, h.requires_grad)
 
     for seq_len in (8, 37):
         torch.manual_seed(seq_len)
-        sub = torch.randn(1, seq_len, 64, dtype=torch.bfloat16, requires_grad=True)
-        res = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16, requires_grad=True)
-        post = torch.rand(1, seq_len, 4, requires_grad=True)
-        comb = torch.rand(1, seq_len, 4, 4, requires_grad=True)
-        grad = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16)
+        sub = torch.randn(seq_len, 1, 64, dtype=torch.bfloat16, requires_grad=True)
+        res = torch.randn(seq_len, 1, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+        post = torch.rand(seq_len, 1, 4, requires_grad=True)
+        comb = torch.rand(seq_len, 1, 4, 4, requires_grad=True)
+        grad = torch.randn(seq_len, 1, 4, 64, dtype=torch.bfloat16)
 
-        out = compiled_post(sub, res, post, comb)
+        out = compiled_post_with_viewless_tail(sub, res, post, comb)
+        assert out._base is None
         out.backward(grad)
 
         ref_leaves = [
             t.detach().clone().requires_grad_(True) for t in (sub, res, post, comb)
         ]
         ref_out = Glm5NextHyperConnection.post(*ref_leaves)
+        assert ref_out._base is None
         ref_out.backward(grad)
 
         torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
         for got, want in zip((sub, res, post, comb), ref_leaves, strict=True):
             assert got.grad is not None and want.grad is not None
+            assert got.grad._base is None
             torch.testing.assert_close(got.grad, want.grad, rtol=0, atol=0)
