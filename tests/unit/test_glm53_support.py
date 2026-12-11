@@ -161,6 +161,18 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
         "base_model.model.model.language_model.layers.3.mlp.experts.w2.lora_A.weight": w2_a,
         "base_model.model.model.language_model.layers.3.mlp.experts.w2.lora_B.weight": w2_b,
     }
+    w3_key = (
+        "base_model.model.model.language_model.layers.3.mlp.experts.w3.lora_A.weight"
+    )
+    tied = peft_3d.pop(w3_key)
+    implicit = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    peft_3d[w3_key] = tied.expand(2, -1, -1).clone()
+    expanded = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    torch.testing.assert_close(implicit, expanded)
+    peft_3d[w3_key][1, 0, 0] += 1
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    peft_3d[w3_key] = tied
     unpacked = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
     for e in range(2):
         assert torch.equal(

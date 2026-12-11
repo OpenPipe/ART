@@ -858,3 +858,69 @@ def test_qwen4_prefix_tree_state_custom_ngram_and_conv_sizes() -> None:
     # ngram lags 0..3 -> [6, 5, 4, 3]; conv taps (kernel=5, dilation=2) -> [-1, 0, 2, 4, 6]
     assert row.ple_ngram_ancestors[6].tolist() == [6, 5, 4, 3]
     assert row.ple_conv_ancestors[6].tolist() == [-1, 0, 2, 4, 6]
+
+
+@pytest.mark.parametrize(
+    "projections",
+    [
+        ("gate_proj",),
+        ("up_proj",),
+        ("down_proj",),
+        ("gate_proj", "up_proj"),
+        ("gate_proj", "up_proj", "down_proj"),
+    ],
+)
+def test_qwen4_split_expert_roundtrip_preserves_targets_and_equal_factors(projections):
+    prefix = "base_model.model.model.layers.1.mlp.experts"
+    config = {
+        "r": 2,
+        "target_modules": list(projections),
+        "art_lora_layout": {"qwen_parameterization": "tinker_v1"},
+    }
+    raw = {}
+    for expert in range(3):
+        a = torch.randn(2, 7)
+        for proj in projections:
+            down = proj == "down_proj"
+            key = f"{prefix}.{expert}.{proj}"
+            raw[f"{key}.lora_A.weight"] = torch.randn(2, 5) if down else a.clone()
+            raw[f"{key}.lora_B.weight"] = torch.randn(7 if down else 5, 2)
+    published, cfg = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=config)
+    if len(projections) < 3:
+        assert cfg["target_modules"] == list(projections)
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(published, adapter_config=cfg)
+    torch.testing.assert_close(restored, raw, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("proj", ["gate_up_proj", "down_proj"])
+def test_qwen4_compact_partial_roundtrip(proj: str) -> None:
+    prefix = "base_model.model.model.layers.1.mlp.experts"
+    down = proj == "down_proj"
+    shared = torch.randn(7, 2) if down else torch.randn(2, 7)
+    stacked = torch.randn(3, 2, 5) if down else torch.randn(3, 10, 2)
+    outer, inner = ("B", "A") if down else ("A", "B")
+    packed = {
+        f"{prefix}.shared.{proj}.lora_{outer}.weight": shared,
+        f"{prefix}.stacked.{proj}.lora_{inner}.weight": stacked,
+    }
+    cfg = {
+        "r": 2,
+        "target_modules": [proj],
+        "art_lora_layout": {
+            "expert": "shared_outer",
+            "qwen_parameterization": "tied_v0",
+        },
+    }
+    published, config = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config=cfg
+    )
+    assert config == cfg
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        published, adapter_config=config
+    )
+    assert len(restored) == 6
+    for e in range(3):
+        assert torch.equal(restored[f"{prefix}.{e}.{proj}.lora_{outer}.weight"], shared)
+        assert torch.equal(
+            restored[f"{prefix}.{e}.{proj}.lora_{inner}.weight"], stacked[e]
+        )
