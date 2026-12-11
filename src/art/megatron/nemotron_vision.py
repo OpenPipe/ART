@@ -31,6 +31,7 @@ from art.megatron.vision import (
     _chunk_unique_images,
     _decode_rgb_image,
     _deduplicate_image_inputs,
+    _ieee_fp32_compute,
     _resolve_config_token_id,
     _resolve_hf_file,
 )
@@ -602,7 +603,13 @@ def _load_nemotron_vision_state_dict(
 
 
 class NemotronOmniVisionSidecar(VisionSidecar):
-    """Frozen BF16 C-RADIO vision sidecar for Nemotron-3.5-Super-VL (NoPE)."""
+    """Frozen IEEE-FP32 C-RADIO vision sidecar for Nemotron-3.5-Super-VL (NoPE).
+
+    Runs the frozen C-RADIO tower, ``vision_final_layernorm``, and ``mlp1`` in
+    IEEE-754 FP32 (with TF32 disabled, matching ``Glm5NextVisionSidecar`` and
+    ``Qwen35VisionSidecar``) and casts only the final projected embeddings back
+    to the caller's ``dtype`` (default BF16).
+    """
 
     model_type = "nemotron_h_omni"
     uses_mrope = False
@@ -639,6 +646,7 @@ class NemotronOmniVisionSidecar(VisionSidecar):
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ) -> NemotronOmniVisionSidecar:
+        del dtype  # Vision tower runs in IEEE FP32; encode_images casts outputs to caller dtype.
         vision_cfg = _cfg_get(hf_config, "vision_config")
         if vision_cfg is None:
             raise ValueError(
@@ -651,7 +659,7 @@ class NemotronOmniVisionSidecar(VisionSidecar):
         state_dict = _load_nemotron_vision_state_dict(
             model_name_or_path,
             device=target_device,
-            dtype=dtype,
+            dtype=torch.float32,
         )
         has_final_ln = "vision_final_layernorm.weight" in state_dict
         downsample_ratio = float(_cfg_get(hf_config, "downsample_ratio", 0.5))
@@ -757,7 +765,7 @@ class NemotronOmniVisionSidecar(VisionSidecar):
             by_shape.setdefault(shape_key, []).append((img, pixel_tensor))
 
         embeddings_by_sha: dict[str, torch.Tensor] = {}
-        with torch.no_grad():
+        with torch.no_grad(), _ieee_fp32_compute():
             for group_entries in by_shape.values():
                 group_imgs = [img for img, _ in group_entries]
                 tensor_by_sha = {img.sha256: ten for img, ten in group_entries}

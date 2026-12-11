@@ -143,7 +143,6 @@ _NEMOTRON_H_TARGET_MODULES = (
     "up_proj",
     "down_proj",
     "experts",
-    "lm_head",
 )
 _NEMOTRON_35_SUPER_VL_TARGET_MODULES = (
     "q_proj",

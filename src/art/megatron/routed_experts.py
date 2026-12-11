@@ -257,6 +257,8 @@ def _has_duplicate_routes(values: torch.Tensor) -> bool:
             return False
         ordered = np.sort(arr, axis=-1)
         return bool(np.any(ordered[..., 1:] == ordered[..., :-1]))
+    if values.dtype in _NO_CPU_COMPARISON_DTYPES:
+        values = values.to(dtype=torch.int32)
     if topk == 2:
         return bool((values[..., 0] == values[..., 1]).any())
     swar_result = _has_duplicate_routes_swar_u8(values)

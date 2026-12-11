@@ -5247,6 +5247,12 @@ class TrainerRank:
             "packed_seq_params", prepared.packed_seq_params
         )
         if not hasattr(model, "_preprocess"):
+            if getattr(model, "rotary_pos_emb", None) is not None:
+                raise NotImplementedError(
+                    f"{type(model).__name__} defines rotary_pos_emb without "
+                    "_preprocess(); RoPE HybridModel forward is not supported "
+                    "in _decoder_hidden"
+                )
             embed_pos = (
                 prepared.position_ids
                 if getattr(

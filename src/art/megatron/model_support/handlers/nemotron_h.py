@@ -70,7 +70,7 @@ _VLLM_3D_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.mixer\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
 )
 
-_NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_REGISTERED = False
+_NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_CLS: type[Any] | None = None
 
 
 def _identity_lora_rmsnorm(*args: Any, **kwargs: Any) -> None:
@@ -185,17 +185,13 @@ def _adapter_base_metadata(base_model: str) -> tuple[int, int, int, str, str]:
 
 def _resolve_adapter_metadata(
     adapter_config: dict[str, Any],
-) -> tuple[int | None, int | None, int | None, str, str]:
+) -> tuple[int, int, int, str, str]:
     base_model = adapter_config.get("base_model_name_or_path")
-    if isinstance(base_model, str) and base_model:
-        return _adapter_base_metadata(base_model)
-    return (
-        None,
-        None,
-        None,
-        _TRANSFORMERS_LORA_LAYER_PREFIX,
-        _ART_LM_HEAD_PREFIX,
-    )
+    if not isinstance(base_model, str) or not base_model:
+        raise RuntimeError(
+            "Nemotron-H LoRA conversion requires base_model_name_or_path"
+        )
+    return _adapter_base_metadata(base_model)
 
 
 def _to_vllm_key(key: str, *, layer_prefix: str, lm_head_prefix: str) -> str:
@@ -322,13 +318,18 @@ def _nemotron_to_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Export Nemotron-H / Nemotron-3.5 ART LoRA tensors to vLLM `shared_outer_v1` 3D PEFT.
+    """Export Nemotron-H / Nemotron-3.5 ART LoRA tensors to vLLM PEFT format.
 
-    Emits non-gated 3D `w1`/`w2` (NO `w3`) with:
-      - `w1.lora_A`: `[1, r, H_in]` (or `[E, r, H_in]` for non-shared per-expert)
-      - `w1.lora_B`: `[E, logical_inter, r]` (trimmed `1920 -> 1856` on Lightning)
-      - `w2.lora_A`: `[E, r, logical_inter]` (trimmed `1920 -> 1856` on Lightning)
-      - `w2.lora_B`: `[1, H_out, r]` (or `[E, H_out, r]` for non-shared per-expert)
+    - For ``shared_outer`` adapters (or inputs already in compact ``shared_outer``
+      or 3D ``w1``/``w2`` form), emits non-gated 3D ``w1``/``w2`` (NO ``w3``):
+      - ``w1.lora_A``: ``[1, r, H_in]``
+      - ``w1.lora_B``: ``[E, logical_inter, r]`` (trimmed ``1920 -> 1856`` on Lightning)
+      - ``w2.lora_A``: ``[E, r, logical_inter]`` (trimmed ``1920 -> 1856`` on Lightning)
+      - ``w2.lora_B``: ``[1, H_out, r]``
+    - For default ``per_expert`` adapters (``shared_outer=False``), preserves
+      standard 2D per-expert keys (``...experts.{e}.{up_proj,down_proj}.lora_{A,B}.weight``)
+      with ``internal -> logical`` trimming so stock vLLM and Serverless Inference
+      continue to load Nemotron-3-Nano and Nemotron-3.5-Lightning adapters unchanged.
     """
     logical, internal, experts, layer_prefix, lm_head_prefix = (
         _resolve_adapter_metadata(adapter_config)
@@ -339,6 +340,7 @@ def _nemotron_to_vllm_lora_tensors(
 
     transformed: dict[str, torch.Tensor] = {}
     used_keys: set[str] = set()
+    emitted_3d = False
 
     # 1. Compact `shared_outer` ART keys: `.mixer.experts.{shared,stacked}.{up_proj,down_proj}.*`
     compact_groups: dict[str, dict[tuple[str, str, str], torch.Tensor]] = {}
@@ -376,6 +378,7 @@ def _nemotron_to_vllm_lora_tensors(
         transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
         transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
         transformed[f"{vllm_prefix}.w2.lora_B.weight"] = w2_b
+        emitted_3d = True
 
     # 2. Packed expert keys from `expert_packed_lora_groups()` (`compact_expert_3d` or 2D `expert_rows`)
     packed_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
@@ -400,44 +403,60 @@ def _nemotron_to_vllm_lora_tensors(
             rank=rank,
             is_lora_a=True,
         )
-        inferred_experts = experts
-        if inferred_experts is None and raw_w1_a.shape[0] > 1:
-            inferred_experts = int(raw_w1_a.shape[0])
         raw_w2_a = _unpack_packed_3d_or_2d(
             entries[("down_proj", "lora_A")],
             key=f"{prefix}.down_proj.lora_A.weight",
-            experts=inferred_experts,
+            experts=experts,
             rank=rank,
             is_lora_a=True,
         )
-        if inferred_experts is None:
-            inferred_experts = int(raw_w2_a.shape[0])
         raw_w1_b = _unpack_packed_3d_or_2d(
             entries[("up_proj", "lora_B")],
             key=f"{prefix}.up_proj.lora_B.weight",
-            experts=inferred_experts,
+            experts=experts,
             rank=rank,
             is_lora_a=False,
         )
         raw_w2_b = _unpack_packed_3d_or_2d(
             entries[("down_proj", "lora_B")],
             key=f"{prefix}.down_proj.lora_B.weight",
-            experts=inferred_experts,
+            experts=experts,
             rank=rank,
             is_lora_a=False,
         )
-        w1_a = _maybe_fold_shared_outer(raw_w1_a, shared_outer=shared_outer)
         w1_b = _trim_expert_intermediate(
             raw_w1_b, dim=1, logical=logical, internal=internal
         )
         w2_a = _trim_expert_intermediate(
             raw_w2_a, dim=2, logical=logical, internal=internal
         )
-        w2_b = _maybe_fold_shared_outer(raw_w2_b, shared_outer=shared_outer)
-        transformed[f"{vllm_prefix}.w1.lora_A.weight"] = w1_a
-        transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
-        transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
-        transformed[f"{vllm_prefix}.w2.lora_B.weight"] = w2_b
+        is_packed_shared_outer = shared_outer or (
+            experts > 1 and (int(raw_w1_a.shape[0]) == 1 or int(raw_w2_b.shape[0]) == 1)
+        )
+        if is_packed_shared_outer:
+            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = _maybe_fold_shared_outer(
+                raw_w1_a, shared_outer=True
+            )
+            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
+            transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
+            transformed[f"{vllm_prefix}.w2.lora_B.weight"] = _maybe_fold_shared_outer(
+                raw_w2_b, shared_outer=True
+            )
+            emitted_3d = True
+        else:
+            for expert in range(int(w1_b.shape[0])):
+                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_A.weight"] = raw_w1_a[
+                    expert
+                ].contiguous()
+                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_B.weight"] = w1_b[
+                    expert
+                ].contiguous()
+                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_A.weight"] = w2_a[
+                    expert
+                ].contiguous()
+                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_B.weight"] = (
+                    raw_w2_b[expert].contiguous()
+                )
 
     # 3. Per-expert ART keys: `.mixer.experts.{e}.{up_proj,down_proj}.lora_{A,B}.weight`
     per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
@@ -455,45 +474,70 @@ def _nemotron_to_vllm_lora_tensors(
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
-        num_experts = max(experts_map) + 1
-        if len(experts_map) != num_experts:
-            raise RuntimeError(f"Missing experts in Nemotron-H LoRA block: {prefix}")
-        w1_a = _maybe_fold_shared_outer(
-            torch.stack(
-                [experts_map[e][("up_proj", "lora_A")] for e in range(num_experts)],
-                dim=0,
-            ),
-            shared_outer=shared_outer,
-        )
-        w1_b = _trim_expert_intermediate(
-            torch.stack(
-                [experts_map[e][("up_proj", "lora_B")] for e in range(num_experts)],
-                dim=0,
-            ),
-            dim=1,
-            logical=logical,
-            internal=internal,
-        )
-        w2_a = _trim_expert_intermediate(
-            torch.stack(
-                [experts_map[e][("down_proj", "lora_A")] for e in range(num_experts)],
-                dim=0,
-            ),
-            dim=2,
-            logical=logical,
-            internal=internal,
-        )
-        w2_b = _maybe_fold_shared_outer(
-            torch.stack(
-                [experts_map[e][("down_proj", "lora_B")] for e in range(num_experts)],
-                dim=0,
-            ),
-            shared_outer=shared_outer,
-        )
-        transformed[f"{vllm_prefix}.w1.lora_A.weight"] = w1_a
-        transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
-        transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
-        transformed[f"{vllm_prefix}.w2.lora_B.weight"] = w2_b
+        if shared_outer:
+            num_experts = max(experts_map) + 1
+            if len(experts_map) != num_experts:
+                raise RuntimeError(
+                    f"Missing experts in Nemotron-H LoRA block: {prefix}"
+                )
+            w1_a = _maybe_fold_shared_outer(
+                torch.stack(
+                    [experts_map[e][("up_proj", "lora_A")] for e in range(num_experts)],
+                    dim=0,
+                ),
+                shared_outer=True,
+            )
+            w1_b = _trim_expert_intermediate(
+                torch.stack(
+                    [experts_map[e][("up_proj", "lora_B")] for e in range(num_experts)],
+                    dim=0,
+                ),
+                dim=1,
+                logical=logical,
+                internal=internal,
+            )
+            w2_a = _trim_expert_intermediate(
+                torch.stack(
+                    [
+                        experts_map[e][("down_proj", "lora_A")]
+                        for e in range(num_experts)
+                    ],
+                    dim=0,
+                ),
+                dim=2,
+                logical=logical,
+                internal=internal,
+            )
+            w2_b = _maybe_fold_shared_outer(
+                torch.stack(
+                    [
+                        experts_map[e][("down_proj", "lora_B")]
+                        for e in range(num_experts)
+                    ],
+                    dim=0,
+                ),
+                shared_outer=True,
+            )
+            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = w1_a
+            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
+            transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
+            transformed[f"{vllm_prefix}.w2.lora_B.weight"] = w2_b
+            emitted_3d = True
+        else:
+            for expert, entries in experts_map.items():
+                for (proj, lora_name), tensor in entries.items():
+                    value = tensor
+                    if proj == "up_proj" and lora_name == "lora_B":
+                        value = _trim_expert_intermediate(
+                            value, dim=0, logical=logical, internal=internal
+                        )
+                    elif proj == "down_proj" and lora_name == "lora_A":
+                        value = _trim_expert_intermediate(
+                            value, dim=-1, logical=logical, internal=internal
+                        )
+                    transformed[f"{vllm_prefix}.{expert}.{proj}.{lora_name}.weight"] = (
+                        value
+                    )
 
     # 4. Already-vLLM 3D `w1`/`w2` pass-through (trim padding + translate prefix)
     vllm_3d_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
@@ -531,6 +575,7 @@ def _nemotron_to_vllm_lora_tensors(
         transformed[f"{vllm_prefix}.w2.lora_B.weight"] = _maybe_fold_shared_outer(
             entries[("w2", "lora_B")], shared_outer=shared_outer
         )
+        emitted_3d = True
 
     # 5. All non-expert projections (`q/k/v/o_proj`, `in/out_proj`, `shared_experts.*`,
     #    `fc{1,2}_latent_proj`, `lm_head`) pass through with prefix translation.
@@ -547,7 +592,7 @@ def _nemotron_to_vllm_lora_tensors(
         transformed[vllm_key] = tensor
 
     vllm_config = dict(adapter_config)
-    if compact_groups or packed_groups or per_expert or vllm_3d_groups:
+    if emitted_3d:
         raw_targets = list(vllm_config.get("target_modules") or [])
         if "experts" not in raw_targets:
             raw_targets.append("experts")
@@ -601,22 +646,22 @@ def _nemotron_from_vllm_lora_tensors(
             int(w2_a.shape[0]),
             int(w2_b.shape[0]),
         )
+        shared_w1_a = w1_a[0].contiguous() if int(w1_a.shape[0]) == 1 else None
+        shared_w1_b = w1_b[0].contiguous() if int(w1_b.shape[0]) == 1 else None
+        shared_w2_a = w2_a[0].contiguous() if int(w2_a.shape[0]) == 1 else None
+        shared_w2_b = w2_b[0].contiguous() if int(w2_b.shape[0]) == 1 else None
         for expert in range(num_experts):
-            a1_idx = 0 if int(w1_a.shape[0]) == 1 else expert
-            b1_idx = 0 if int(w1_b.shape[0]) == 1 else expert
-            a2_idx = 0 if int(w2_a.shape[0]) == 1 else expert
-            b2_idx = 0 if int(w2_b.shape[0]) == 1 else expert
             transformed[f"{art_prefix}.{expert}.up_proj.lora_A.weight"] = (
-                w1_a[a1_idx].clone().contiguous()
+                shared_w1_a if shared_w1_a is not None else w1_a[expert].contiguous()
             )
             transformed[f"{art_prefix}.{expert}.up_proj.lora_B.weight"] = (
-                w1_b[b1_idx].clone().contiguous()
+                shared_w1_b if shared_w1_b is not None else w1_b[expert].contiguous()
             )
             transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
-                w2_a[a2_idx].clone().contiguous()
+                shared_w2_a if shared_w2_a is not None else w2_a[expert].contiguous()
             )
             transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                w2_b[b2_idx].clone().contiguous()
+                shared_w2_b if shared_w2_b is not None else w2_b[expert].contiguous()
             )
 
     # 2. Compact `shared_outer` ART keys -> ART per-expert padded keys
@@ -638,6 +683,7 @@ def _nemotron_from_vllm_lora_tensors(
         up_a = entries[("shared", "up_proj", "lora_A")]
         if up_a.ndim == 3 and up_a.shape[0] == 1:
             up_a = up_a[0]
+        up_a_shared = up_a.contiguous()
         up_b = _pad_expert_intermediate(
             entries[("stacked", "up_proj", "lora_B")],
             dim=1,
@@ -653,19 +699,18 @@ def _nemotron_from_vllm_lora_tensors(
         down_b = entries[("shared", "down_proj", "lora_B")]
         if down_b.ndim == 3 and down_b.shape[0] == 1:
             down_b = down_b[0]
+        down_b_shared = down_b.contiguous()
         num_experts = int(up_b.shape[0])
         for expert in range(num_experts):
-            transformed[f"{art_prefix}.{expert}.up_proj.lora_A.weight"] = (
-                up_a.clone().contiguous()
-            )
-            transformed[f"{art_prefix}.{expert}.up_proj.lora_B.weight"] = (
-                up_b[expert].clone().contiguous()
-            )
-            transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
-                down_a[expert].clone().contiguous()
-            )
+            transformed[f"{art_prefix}.{expert}.up_proj.lora_A.weight"] = up_a_shared
+            transformed[f"{art_prefix}.{expert}.up_proj.lora_B.weight"] = up_b[
+                expert
+            ].contiguous()
+            transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = down_a[
+                expert
+            ].contiguous()
             transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                down_b.clone().contiguous()
+                down_b_shared
             )
 
     # 3. Remaining keys (per-expert or dense/mamba/shared/latent/lm_head)
@@ -911,7 +956,7 @@ def _prefix_nemotron_h_mapping(
     )
 
 
-def ensure_nemotron_super_vl_text_only_bridge_registered() -> None:
+def ensure_nemotron_super_vl_text_only_bridge_registered() -> type[Any]:
     """Register text-only ``HybridModel`` bridge for ``NemotronH_Omni_Reasoning_V3``.
 
     Maps ``language_model.backbone.*`` -> ``backbone.*`` and
@@ -922,17 +967,17 @@ def ensure_nemotron_super_vl_text_only_bridge_registered() -> None:
     unmutated so ``load_vision_sidecar_for_runtime`` loads the frozen C-RADIO
     sidecar cleanly.
     """
-    global _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_REGISTERED
-    if _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_REGISTERED:
-        return
+    global _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_CLS
+    if _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_CLS is not None:
+        return _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_CLS
 
     from megatron.bridge.models.conversion.mapping_registry import (
         MegatronMappingRegistry,
     )
     from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-    from megatron.bridge.models.mamba.mamba_provider import HybridModelProvider
+    from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
     from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
-    from megatron.core.models.mamba import MambaModel as HybridModel
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
 
     # Import Megatron-Bridge's built-in Nemotron-Omni bridge first so our
     # text-only HybridModel registration cleanly overrides it instead of racing
@@ -1027,7 +1072,8 @@ def ensure_nemotron_super_vl_text_only_bridge_registered() -> None:
                 mappings.append(prefixed)
             return MegatronMappingRegistry(*mappings)
 
-    _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_REGISTERED = True
+    _NEMOTRON_SUPER_VL_TEXT_ONLY_BRIDGE_CLS = _ArtNemotron35SuperVLTextOnlyBridge
+    return _ArtNemotron35SuperVLTextOnlyBridge
 
 
 def _zero_padded_tensor(
@@ -1429,14 +1475,6 @@ class NemotronHHandler(DefaultMoeHandler):
                 alpha=alpha,
                 lora_layout=lora_layout,
             )
-
-        if lora_layout is not None:
-            from art.megatron.lora import LoRA
-
-            for chunk in model_chunks:
-                for module in chunk.modules():
-                    if isinstance(module, LoRA):
-                        module.lora_layout = lora_layout
 
     def build_adapter_weights_by_base(
         self,

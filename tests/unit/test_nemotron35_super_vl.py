@@ -170,12 +170,16 @@ def test_registry_and_handler_metadata() -> None:
         "up_proj",
         "down_proj",
         "experts",
-        "lm_head",
     }
     assert "gate_proj" not in lightning_targets
+    assert "lm_head" not in lightning_targets
 
     super_targets = set(default_target_modules_for_model(SUPER_VL_MODEL_ID))
-    assert super_targets == lightning_targets | {"fc1_latent_proj", "fc2_latent_proj"}
+    assert super_targets == lightning_targets | {
+        "fc1_latent_proj",
+        "fc2_latent_proj",
+        "lm_head",
+    }
     assert "gate_proj" not in super_targets
 
     suffixes = set(
@@ -516,7 +520,7 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
         lambda tensor, idx: tensor[0] if tensor.shape[0] == 1 else tensor[idx],
     )
 
-    r, lat, inter = 2, 8, 12
+    r, lat, inter = 2, 8, 128
     shared_a = torch.randn(1, lat, r)
     shared_b = torch.randn(1, r, lat)
     up_b_ep0, up_b_ep1 = torch.randn(2, r, inter), torch.randn(2, r, inter)
@@ -572,15 +576,20 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
     assert merged[f"{base}.down_proj.lora_A.weight"].shape == (4, r, inter)
     assert merged[f"{base}.down_proj.lora_B.weight"].shape == (1, lat, r)
 
-    # Feeds cleanly straight into to_vllm_lora_tensors
+    # Feeds cleanly straight into to_vllm_lora_tensors using a real Super-VL config dir
     payload = _super_vl_config_payload()
     payload["llm_config"]["n_routed_experts"] = 4
-    payload["llm_config"]["moe_intermediate_size"] = 128
-    # Keep inter == 12 with no base_model_name_or_path to verify direct 3D conversion
+    payload["llm_config"]["moe_intermediate_size"] = inter
+    model_dir = _write_config_dir(tmp_path, "super_vl_publish", payload)
     vllm_tensors, _ = NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
-        merged, adapter_config={"r": r, "art_lora_layout": {"expert": "shared_outer"}}
+        merged,
+        adapter_config={
+            "base_model_name_or_path": model_dir,
+            "r": r,
+            "art_lora_layout": {"expert": "shared_outer"},
+        },
     )
-    vp = "base_model.model.model.layers.1.mixer.experts"
+    vp = "base_model.model.language_model.model.layers.1.mixer.experts"
     torch.testing.assert_close(
         vllm_tensors[f"{vp}.w1.lora_A.weight"], shared_a[0].T.unsqueeze(0)
     )
@@ -591,6 +600,119 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
         vllm_tensors[f"{vp}.w1.lora_B.weight"],
         torch.cat([up_b_ep0, up_b_ep1], dim=0).transpose(-1, -2),
     )
+
+
+def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
+    tmp_path: Path,
+) -> None:
+    """Verify per_expert preserves 2D PEFT export, missing base_model fails loudly, and import aliases shared factors."""
+    # 1. Missing base_model_name_or_path must fail loudly (no silent prefix/trim skip)
+    with pytest.raises(RuntimeError, match="base_model_name_or_path"):
+        NEMOTRON_H_HANDLER.to_vllm_lora_tensors({}, adapter_config={"r": 4})
+    with pytest.raises(RuntimeError, match="base_model_name_or_path"):
+        NEMOTRON_H_HANDLER.from_vllm_lora_tensors({}, adapter_config={"r": 4})
+
+    # 2. per_expert Lightning export (both packed 3D [E, ...] and per-expert 2D) -> 2D PEFT trimmed 1920 -> 1856
+    r, hidden, num_experts, logical, internal = 4, 16, 4, 1856, 1920
+    payload = _lightning_config_payload()
+    payload["n_routed_experts"] = num_experts
+    lightning_dir = _write_config_dir(tmp_path, "lightning_per_expert", payload)
+
+    art_prefix = "base_model.model.backbone.layers.1.mixer.experts"
+    vllm_prefix = "base_model.model.model.layers.1.mixer.experts"
+    up_a_e = torch.randn(num_experts, r, hidden)
+    up_b_e = torch.randn(num_experts, internal, r)
+    up_b_e[:, logical:, :] = 0.0
+    down_a_e = torch.randn(num_experts, r, internal)
+    down_a_e[:, :, logical:] = 0.0
+    down_b_e = torch.randn(num_experts, hidden, r)
+
+    per_expert_cfg = {
+        "base_model_name_or_path": lightning_dir,
+        "r": r,
+        "target_modules": ["up_proj", "down_proj"],
+    }
+
+    # 2a. Packed 3D per_expert input -> 2D per-expert output
+    packed_tensors = {
+        f"{art_prefix}.up_proj.lora_A.weight": up_a_e,
+        f"{art_prefix}.up_proj.lora_B.weight": up_b_e,
+        f"{art_prefix}.down_proj.lora_A.weight": down_a_e,
+        f"{art_prefix}.down_proj.lora_B.weight": down_b_e,
+    }
+    exported_packed, cfg_packed = NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+        packed_tensors, adapter_config=per_expert_cfg
+    )
+    assert not any(".w1." in k or ".w2." in k for k in exported_packed)
+    assert len(exported_packed) == num_experts * 4
+    assert cfg_packed["target_modules"] == ["up_proj", "down_proj"]
+    for e in range(num_experts):
+        assert exported_packed[f"{vllm_prefix}.{e}.up_proj.lora_A.weight"].shape == (
+            r,
+            hidden,
+        )
+        assert exported_packed[f"{vllm_prefix}.{e}.up_proj.lora_B.weight"].shape == (
+            logical,
+            r,
+        )
+        assert exported_packed[f"{vllm_prefix}.{e}.down_proj.lora_A.weight"].shape == (
+            r,
+            logical,
+        )
+        assert exported_packed[f"{vllm_prefix}.{e}.down_proj.lora_B.weight"].shape == (
+            hidden,
+            r,
+        )
+
+    # 2b. Per-expert 2D ART input -> 2D per-expert output, round-tripping losslessly via from_vllm_lora_tensors
+    art_2d: dict[str, torch.Tensor] = {}
+    for e in range(num_experts):
+        art_2d[f"{art_prefix}.{e}.up_proj.lora_A.weight"] = up_a_e[e]
+        art_2d[f"{art_prefix}.{e}.up_proj.lora_B.weight"] = up_b_e[e]
+        art_2d[f"{art_prefix}.{e}.down_proj.lora_A.weight"] = down_a_e[e]
+        art_2d[f"{art_prefix}.{e}.down_proj.lora_B.weight"] = down_b_e[e]
+    exported_2d, _ = NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+        art_2d, adapter_config=per_expert_cfg
+    )
+    for k, v in exported_packed.items():
+        torch.testing.assert_close(exported_2d[k], v)
+
+    reimported_2d = NEMOTRON_H_HANDLER.from_vllm_lora_tensors(
+        exported_2d, adapter_config=per_expert_cfg
+    )
+    for e in range(num_experts):
+        torch.testing.assert_close(
+            reimported_2d[f"{art_prefix}.{e}.up_proj.lora_B.weight"], up_b_e[e]
+        )
+        torch.testing.assert_close(
+            reimported_2d[f"{art_prefix}.{e}.down_proj.lora_A.weight"], down_a_e[e]
+        )
+
+    # 3. shared_outer 3D import aliases shared w1.lora_A / w2.lora_B across experts (zero E-way clone!)
+    shared_3d = {
+        f"{vllm_prefix}.w1.lora_A.weight": torch.randn(1, r, hidden),
+        f"{vllm_prefix}.w1.lora_B.weight": torch.randn(num_experts, logical, r),
+        f"{vllm_prefix}.w2.lora_A.weight": torch.randn(num_experts, r, logical),
+        f"{vllm_prefix}.w2.lora_B.weight": torch.randn(1, hidden, r),
+    }
+    shared_cfg = {
+        "base_model_name_or_path": lightning_dir,
+        "r": r,
+        "art_lora_layout": {"expert": "shared_outer"},
+    }
+    reimported_shared = NEMOTRON_H_HANDLER.from_vllm_lora_tensors(
+        shared_3d, adapter_config=shared_cfg
+    )
+    a_ptrs = {
+        reimported_shared[f"{art_prefix}.{e}.up_proj.lora_A.weight"].data_ptr()
+        for e in range(num_experts)
+    }
+    b_ptrs = {
+        reimported_shared[f"{art_prefix}.{e}.down_proj.lora_B.weight"].data_ptr()
+        for e in range(num_experts)
+    }
+    assert len(a_ptrs) == 1
+    assert len(b_ptrs) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -955,6 +1077,7 @@ def test_nemotron_omni_vision_sidecar_load_encode_and_dedup(tmp_path: Path) -> N
     assert sidecar.spatial_merge_size == 2
     assert not sidecar.vision_model.training
     assert all(not p.requires_grad for p in sidecar.vision_model.parameters())
+    assert all(p.dtype == torch.float32 for p in sidecar.vision_model.parameters())
 
     # Two different resolutions + one duplicate by sha256
     png_a = _make_png_bytes(64, 64, seed=1)
@@ -1156,6 +1279,8 @@ def test_nemotron_super_vl_bridge_handles_readonly_mtp_property() -> None:
 
     bridge_cls = ensure_nemotron_super_vl_text_only_bridge_registered()
     assert bridge_cls is not None
+    # Early-return cached path must return the exact same bridge class.
+    assert ensure_nemotron_super_vl_text_only_bridge_registered() is bridge_cls
     bridge = bridge_cls()
 
     class _ReadOnlyMtpConfig:
@@ -1176,10 +1301,17 @@ def test_nemotron_super_vl_bridge_handles_readonly_mtp_property() -> None:
 
 
 def test_nemotron_lora_layout_stamped_across_all_lora_modules(monkeypatch) -> None:
-    """Regression test: every LoRA module (including Mamba, latent MoE, lm_head) must carry shared_outer."""
+    """Regression test: apply_lora_adapters stamps lora_layout on every LoRA module."""
     pytest.importorskip("megatron.bridge")
+    from art.megatron import lora as lm
     from art.megatron.lora import LoRA, LoraLayout, ReplicatedLinearLoRA
     from art.megatron.model_support.handlers.nemotron_h import NEMOTRON_H_HANDLER
+
+    monkeypatch.setattr(lm, "_get_shard_world_size", lambda domain: 1)
+    monkeypatch.setattr(lm.LoRA, "_broadcast_if_replicated", lambda self, tensor: None)
+    monkeypatch.setattr(lm.ps, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(lm.ps, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lm.ps, "get_data_parallel_rank", lambda **_: 0)
 
     class _FakeWrapped(torch.nn.Module):
         def __init__(self, prefix: str) -> None:
@@ -1212,28 +1344,20 @@ def test_nemotron_lora_layout_stamped_across_all_lora_modules(monkeypatch) -> No
         alpha=8,
     )
 
-    monkeypatch.setattr(
-        "art.megatron.lora.apply_lora_to_model",
-        lambda model, **kwargs: None,
+    provider = cast(
+        Any,
+        SimpleNamespace(
+            _art_model_support_handler=NEMOTRON_H_HANDLER,
+            _art_model_support_spec=NEMOTRON_35_SUPER_VL_SPEC,
+            sequence_parallel=False,
+            mamba_num_heads=4,
+            mamba_head_dim=8,
+            mamba_num_groups=2,
+            mamba_state_dim=4,
+        ),
     )
-    monkeypatch.setattr(
-        "art.megatron.model_support.handlers.nemotron_h._apply_nemotron_latent_moe_lora",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "art.megatron.model_support.handlers.nemotron_h.apply_nemotron_lm_head_lora",
-        lambda *args, **kwargs: None,
-    )
-
     layout = LoraLayout(expert="shared_outer")
-    NEMOTRON_H_HANDLER.apply_lora_adapters(
-        [fake_model],
-        SimpleNamespace(sequence_parallel=False),
-        target_modules=["in_proj", "fc1_latent_proj"],
-        rank=4,
-        alpha=8,
-        lora_layout=layout,
-    )
+    lm.apply_lora_adapters([fake_model], provider, lora_layout=layout)
     lora_modules = [m for m in fake_model.modules() if isinstance(m, LoRA)]
     assert len(lora_modules) == 2
     assert all(m.lora_layout == layout for m in lora_modules)
