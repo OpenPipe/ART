@@ -56,6 +56,14 @@ _LAZY_EXPORTS = {
         "art.megatron.model_support.handlers.qwen3_5",
         "Qwen35MoeHandler",
     ),
+    "QWEN4_MOE_HANDLER": (
+        "art.megatron.model_support.handlers.qwen4",
+        "QWEN4_MOE_HANDLER",
+    ),
+    "Qwen4MoeHandler": (
+        "art.megatron.model_support.handlers.qwen4",
+        "Qwen4MoeHandler",
+    ),
     "DSV4_HANDLER": (
         "art.megatron.model_support.handlers.dsv4",
         "DSV4_HANDLER",

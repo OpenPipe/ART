@@ -1019,7 +1019,7 @@ def _run_cp_planned_prefixes_and_completions(
             f"unsupported GDN CP layouts: {input_layout=} {output_layout=}"
         )
     if input_layout == "attention":
-        gdn_hidden, _original_shape = gdn_cp_attention_to_gdn_layout(
+        gdn_hidden, original_shape = gdn_cp_attention_to_gdn_layout(
             hidden_states,
             plan,
             group,
@@ -1027,6 +1027,7 @@ def _run_cp_planned_prefixes_and_completions(
         )
     else:
         gdn_hidden = _validate_gdn_hidden_for_cp_plan(hidden_states, plan, gdn=gdn)
+        original_shape = None
     empty_gdn_rank = plan.gdn_token_count == 0
     if empty_gdn_rank:
         qkv, gate, beta, recurrent_g = _project_empty_gdn_inputs(gdn, gdn_hidden)
@@ -1062,6 +1063,15 @@ def _run_cp_planned_prefixes_and_completions(
         output_layout=output_layout,
         dependency=cp_dependency,
     )
+    if (
+        original_shape is not None
+        and output_layout == "attention"
+        and tuple(int(dim) for dim in projected.shape) != original_shape
+    ):
+        projected = _restore_hidden_from_cp_flat(
+            projected.transpose(0, 1).reshape(-1, int(projected.shape[-1])),
+            original_shape,
+        )
     return projected, out_bias
 
 
@@ -2075,7 +2085,9 @@ def _exchange_cp_batch_stream(
 
 
 def _apply_gated_rms_norm(gdn: Any, x: Tensor, gate: Tensor) -> Tensor:
-    if x.dtype != torch.float32 and int(x.numel()) != 0:
+    if int(x.numel()) != 0 and (
+        getattr(gdn, "_art_custom_gated_norm", False) or x.dtype != torch.float32
+    ):
         return gdn._apply_gated_norm(x, gate)
     x_dtype = x.dtype
     hidden = _apply_explicit_norm(
