@@ -4340,6 +4340,9 @@ class TrainerRank:
                             prepared,
                             getattr(self, "_routing_bindings", ()),
                             self.device,
+                            total_layers=getattr(
+                                self.runtime.provider, "art_num_route_layers", None
+                            ),
                         )
                         with use_routes(routes):
                             item_outputs = self._forward_packed(group.items, prepared)
