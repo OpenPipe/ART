@@ -1741,21 +1741,22 @@ def test_tilelang_bwd_64h_int64_unaligned_topk_dkv_splits_int64_shapes_and_prepr
 
     bwd_mod = importlib.import_module(mod_name)
 
-    # 1. Verify 64-bit dynamic shapes in preprocess_o_do, postprocess_split, and bwd_64h.
+    # 1. Verify standard 32-bit dynamic shapes in preprocess_o_do, postprocess_split,
+    #    and bwd_64h (TileLang 0.1.10 LoopPartitioner crashes on int64 T.dynamic).
     dynamic_calls.clear()
     bwd_mod.preprocess_o_do(H=64, D=512, dtype="bfloat16")
-    assert dynamic_calls == [("batch", "int64"), ("seq_len", "int64")]
+    assert dynamic_calls == [("batch", "int32"), ("seq_len", "int32")]
 
     dynamic_calls.clear()
     bwd_mod.postprocess_split(D=512, dkv_splits=4, dtype="bfloat16")
-    assert dynamic_calls == [("batch", "int64"), ("seq_len_kv", "int64")]
+    assert dynamic_calls == [("batch", "int32"), ("seq_len_kv", "int32")]
 
     dynamic_calls.clear()
     bwd_mod.bwd_64h(H=64, D=512, topk=64, dkv_splits=4, dtype="bfloat16")
     assert dynamic_calls == [
-        ("batch", "int64"),
-        ("seq_len", "int64"),
-        ("seq_len_kv", "int64"),
+        ("batch", "int32"),
+        ("seq_len", "int32"),
+        ("seq_len_kv", "int32"),
     ]
 
     # 2. Verify preprocess_o_do mini-config D < 32 guard and divisibility assert.
