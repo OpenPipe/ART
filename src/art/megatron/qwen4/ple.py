@@ -2016,7 +2016,9 @@ class Qwen4PLELayer(nn.Module):
         if slot is not None and slot.last_h2d_event is not None:
             slot.last_h2d_event.synchronize()
         cap = max(num_rows, 1)
-        buf = torch.empty((cap, head_dim), dtype=dtype, pin_memory=pin)
+        # The staging buffer must remain writable when training resumes.
+        with torch.inference_mode(False):
+            buf = torch.empty((cap, head_dim), dtype=dtype, pin_memory=pin)
         slot = _PinnedPleStagingSlot(
             buf=buf,
             capacity_rows=cap,
@@ -2443,10 +2445,16 @@ class Qwen4PLELayer(nn.Module):
         embeddings: Tensor | None = None
         cache_key: tuple[Any, ...] | None = None
 
-        if use_opt:
+        # Inference tensors have no mutation counter, even outside inference_mode.
+        # Keep the optimized gather but never reuse an unversioned lookup.
+        if (
+            use_opt
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_inference(input_ids)
+        ):
             cache_key = (
                 id(input_ids),
-                int(getattr(input_ids, "_version", 0)),
+                input_ids._version,
                 id(qwen4_state) if qwen4_state is not None else 0,
                 bool(input_ids_is_global),
                 seq_len,

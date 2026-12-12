@@ -26,15 +26,6 @@ from art.megatron.qwen4.hc import (  # noqa: E402
     fused_rmsnorm_sigmoid_gate,
     qwen4_fused_hc_enabled,
 )
-from art.megatron.qwen4.layer import (  # noqa: E402
-    QWEN4_SELECTIVE_AC_ENV,
-    Qwen4DynamicAcController,
-    Qwen4SelectiveAcPolicy,
-    _collect_qwen4_mp_sync_groups,
-    _estimate_qwen4_layer_activation_bytes_per_cp_tok,
-    parse_qwen4_selective_ac_policy,
-    resolve_qwen4_selective_ac_plan,
-)
 from art.megatron.qwen4.ple import (  # noqa: E402
     QWEN4_PLE_OPT_ENV,
     Qwen4PLELayer,
@@ -71,21 +62,37 @@ def _cuda_required() -> None:
 def test_env_escape_hatches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(QWEN4_FUSED_HC_ENV, raising=False)
     monkeypatch.delenv(QWEN4_PLE_OPT_ENV, raising=False)
-    monkeypatch.delenv(QWEN4_SELECTIVE_AC_ENV, raising=False)
     assert qwen4_fused_hc_enabled() is True
     assert qwen4_ple_opt_enabled() is True
-    assert parse_qwen4_selective_ac_policy() == Qwen4SelectiveAcPolicy(mode="auto")
-
     for raw in ("0", "false", "no", "off", "OFF"):
         assert qwen4_fused_hc_enabled(raw) is False
         assert qwen4_ple_opt_enabled(raw) is False
+    for raw in ("1", "true", "yes", "on", ""):
+        assert qwen4_fused_hc_enabled(raw) is True
+        assert qwen4_ple_opt_enabled(raw) is True
+    with pytest.raises(ValueError):
+        qwen4_fused_hc_enabled("maybe")
+    with pytest.raises(ValueError):
+        qwen4_ple_opt_enabled("maybe")
+
+
+def test_selective_ac_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("megatron.core")
+    from art.megatron.qwen4.layer import (
+        QWEN4_SELECTIVE_AC_ENV,
+        Qwen4SelectiveAcPolicy,
+        parse_qwen4_selective_ac_policy,
+    )
+
+    monkeypatch.delenv(QWEN4_SELECTIVE_AC_ENV, raising=False)
+    assert parse_qwen4_selective_ac_policy() == Qwen4SelectiveAcPolicy(mode="auto")
+
+    for raw in ("0", "false", "no", "off", "OFF"):
         assert parse_qwen4_selective_ac_policy(raw) == Qwen4SelectiveAcPolicy(
             mode="full"
         )
 
     for raw in ("1", "true", "yes", "on", ""):
-        assert qwen4_fused_hc_enabled(raw) is True
-        assert qwen4_ple_opt_enabled(raw) is True
         assert parse_qwen4_selective_ac_policy(raw) == Qwen4SelectiveAcPolicy(
             mode="auto"
         )
@@ -104,10 +111,6 @@ def test_env_escape_hatches(monkeypatch: pytest.MonkeyPatch) -> None:
         mode="last", keep_last=12
     )
 
-    with pytest.raises(ValueError):
-        qwen4_fused_hc_enabled("maybe")
-    with pytest.raises(ValueError):
-        qwen4_ple_opt_enabled("maybe")
     with pytest.raises(ValueError):
         parse_qwen4_selective_ac_policy("last:-1")
     with pytest.raises(ValueError):
@@ -563,6 +566,24 @@ def test_ple_layer_fused_vs_eager_parity(
 # ---------------------------------------------------------------------------
 
 
+def test_ple_inference_ids_bypass_recompute_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ple = _make_small_ple("cpu", torch.float32).eval()
+    hs = torch.randn(32, 1, 4, 256)
+    with torch.inference_mode():
+        ids = torch.randint(0, 1024, (1, 32))
+        monkeypatch.setenv(QWEN4_PLE_OPT_ENV, "0")
+        expected = ple(hs, ids)
+        monkeypatch.setenv(QWEN4_PLE_OPT_ENV, "1")
+        torch.testing.assert_close(ple(hs, ids), expected)
+
+    # Inference tensors still lack a version counter after leaving the context.
+    with torch.no_grad():
+        torch.testing.assert_close(ple(hs, ids), expected)
+    assert ple.recompute_cache_stats.stores == 0
+
+
 @pytest.mark.parametrize("use_reentrant", [True, False])
 def test_ple_recompute_cache_hit_pop_and_no_leak(
     monkeypatch: pytest.MonkeyPatch,
@@ -834,6 +855,9 @@ def _fake_pg(ranks: tuple[int, ...]) -> Any:
 
 
 def test_qwen4_mp_sync_groups_schedule() -> None:
+    pytest.importorskip("megatron.core")
+    from art.megatron.qwen4.layer import _collect_qwen4_mp_sync_groups
+
     # Singleton / DP-only -> empty (never touches unrelated DP replicas!)
     dec_dp_only = SimpleNamespace(
         layers=[
@@ -871,6 +895,14 @@ def test_qwen4_mp_sync_groups_schedule() -> None:
 
 
 def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
+    pytest.importorskip("megatron.core")
+    from art.megatron.qwen4.layer import (
+        Qwen4DynamicAcController,
+        Qwen4SelectiveAcPolicy,
+        _estimate_qwen4_layer_activation_bytes_per_cp_tok,
+        resolve_qwen4_selective_ac_plan,
+    )
+
     cfg = SimpleNamespace(
         recompute_granularity="full",
         hidden_size=2048,
