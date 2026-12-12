@@ -289,6 +289,16 @@ def test_lightning_shared_outer_vllm_codec_trims_and_repads(tmp_path: Path) -> N
         with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
             NEMOTRON_H_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
 
+    for tensors, suffix in (
+        (art_compact, "up_proj.lora_B.weight"),
+        (vllm_tensors, "w2.lora_A.weight"),
+    ):
+        key = next(k for k in tensors if k.endswith(suffix))
+        with pytest.raises(ValueError, match=f"expected all {e} routed experts"):
+            NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                {**tensors, key: tensors[key][:1]}, adapter_config=cfg
+            )
+
     exp_prefix = "base_model.model.model.layers.1.mixer.experts"
     assert vllm_tensors[f"{exp_prefix}.w1.lora_A.weight"].shape == (1, r, h)
     assert vllm_tensors[f"{exp_prefix}.w1.lora_B.weight"].shape == (e, logical, r)
@@ -683,6 +693,20 @@ def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
         assert exported_packed[f"{vllm_prefix}.{e}.down_proj.lora_B.weight"].shape == (
             hidden,
             r,
+        )
+
+    # Complete key sets can still hide incomplete or oversized expert stacks.
+    for key, value in packed_tensors.items():
+        for malformed in (value[:-1], torch.cat([value, value[:1]])):
+            with pytest.raises(ValueError, match="expected all 4 routed experts"):
+                NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                    {**packed_tensors, key: malformed}, adapter_config=per_expert_cfg
+                )
+
+    with pytest.raises(ValueError, match="distinct"):
+        NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+            {**packed_tensors, f"{art_prefix}.up_proj.lora_A.weight": up_a_e[:1]},
+            adapter_config=per_expert_cfg,
         )
 
     # 2b. Per-expert 2D ART input -> 2D per-expert output, round-tripping losslessly via from_vllm_lora_tensors

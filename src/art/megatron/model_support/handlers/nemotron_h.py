@@ -223,6 +223,18 @@ def _is_shared_outer_config(adapter_config: dict[str, Any]) -> bool:
     return False
 
 
+def _validate_expert_axis(
+    tensor: torch.Tensor, *, key: str, experts: int, outer: bool
+) -> None:
+    # Only up.A and down.B can be shared across experts.
+    if outer and (tensor.ndim == 2 or (tensor.ndim == 3 and tensor.shape[0] == 1)):
+        return
+    if tensor.ndim != 3 or tensor.shape[0] != experts:
+        raise ValueError(
+            f"{key}: expected all {experts} routed experts, got shape {tuple(tensor.shape)}"
+        )
+
+
 def _maybe_fold_shared_outer(
     tensor: torch.Tensor,
     *,
@@ -232,8 +244,12 @@ def _maybe_fold_shared_outer(
         return tensor.unsqueeze(0).contiguous()
     if tensor.shape[0] <= 1:
         return tensor.contiguous()
-    if shared_outer or bool(torch.equal(tensor, tensor[:1].expand_as(tensor))):
+    if torch.equal(tensor, tensor[:1].expand_as(tensor)):
         return tensor[:1].contiguous()
+    if shared_outer:
+        raise ValueError(
+            "Cannot fold distinct Nemotron-H expert weights into a shared outer factor"
+        )
     return tensor.contiguous()
 
 
@@ -368,6 +384,13 @@ def _nemotron_to_vllm_lora_tensors(
             ("shared", "down_proj", "lora_B"),
         }:
             raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
+        for (storage, proj, factor), tensor in entries.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{storage}.{proj}.{factor}",
+                experts=experts,
+                outer=storage == "shared",
+            )
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -424,6 +447,13 @@ def _nemotron_to_vllm_lora_tensors(
             for (proj, factor), tensor in entries.items()
         }
         outer = {("up_proj", "lora_A"), ("down_proj", "lora_B")}
+        for (proj, factor), tensor in unpacked.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}",
+                experts=experts,
+                outer=(proj, factor) in outer,
+            )
         is_packed_shared_outer = shared_outer or (
             experts > 1
             and any(
@@ -552,6 +582,13 @@ def _nemotron_to_vllm_lora_tensors(
             ("w2", "lora_B"),
         }:
             raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
+        for (proj, factor), tensor in entries.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}",
+                experts=experts,
+                outer=(proj, factor) in {("w1", "lora_A"), ("w2", "lora_B")},
+            )
         art_prefix = _from_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
