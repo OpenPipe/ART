@@ -8,7 +8,8 @@ architecture differences handled cleanly:
      because HC-4's `attn_hyper_connection` already normalizes).
   2. `_apply_gated_norm` uses Qwen4's `Qwen4MoeTextRMSNormGated` formula:
      `(weight * rsqrt(var + eps).to(in_dtype)) * sigmoid(gate.float())` cast to `in_dtype`
-     (standard `weight` with NO `1 + weight`, and **`sigmoid(gate)`** instead of `silu(gate)`!).
+     (standard `weight` with NO `1 + weight`, and **`sigmoid(gate)`** instead of `silu(gate)`!),
+     executed via a single-pass fused Triton fwd+bwd kernel when `ART_QWEN4_FUSED_HC=1`.
 """
 
 from __future__ import annotations
@@ -18,6 +19,12 @@ from typing import Any
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 import torch
 from torch import Tensor
+
+from art.megatron.qwen4.hc import (
+    Qwen4RMSNormGatedWeight,
+    fused_rmsnorm_sigmoid_gate,
+    qwen4_fused_hc_enabled,
+)
 
 
 class Qwen4GatedDeltaNet(GatedDeltaNet):
@@ -34,6 +41,16 @@ class Qwen4GatedDeltaNet(GatedDeltaNet):
 
     def _apply_gated_norm(self, x: Tensor, gate: Tensor) -> Tensor:
         """Exact HF `Qwen4MoeTextRMSNormGated`: `(w * rmsnorm(x)) * sigmoid(gate)`."""
+        if (
+            qwen4_fused_hc_enabled()
+            and isinstance(self.out_norm, Qwen4RMSNormGatedWeight)
+            and x.is_cuda
+            and gate.is_cuda
+            and x.shape == gate.shape
+        ):
+            return fused_rmsnorm_sigmoid_gate(
+                x, gate, self.out_norm.weight, self.out_norm.eps
+            )
         in_dtype = x.dtype
         orig_shape = x.shape
         y = self.out_norm(x.flatten(0, -2)).reshape(orig_shape)
