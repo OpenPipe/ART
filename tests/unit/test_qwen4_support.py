@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -885,6 +886,10 @@ def test_qwen4_split_expert_roundtrip_preserves_targets_and_equal_factors(projec
             key = f"{prefix}.{expert}.{proj}"
             raw[f"{key}.lora_A.weight"] = torch.randn(2, 5) if down else a.clone()
             raw[f"{key}.lora_B.weight"] = torch.randn(7 if down else 5, 2)
+    if len(projections) != 3:
+        with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+            QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=config)
+        return
     published, cfg = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=config)
     assert "experts" in cfg["target_modules"]
     assert "gate_up_proj" not in cfg["target_modules"]
@@ -894,40 +899,92 @@ def test_qwen4_split_expert_roundtrip_preserves_targets_and_equal_factors(projec
     torch.testing.assert_close(restored, raw, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("proj", ["gate_up_proj", "down_proj"])
-def test_qwen4_compact_partial_roundtrip(proj: str) -> None:
+def test_qwen4_compact_export_requires_both_projections() -> None:
     prefix = "base_model.model.model.layers.1.mlp.experts"
-    down = proj == "down_proj"
-    shared = torch.randn(7, 2) if down else torch.randn(2, 7)
-    stacked = torch.randn(3, 2, 5) if down else torch.randn(3, 10, 2)
-    outer, inner = ("B", "A") if down else ("A", "B")
-    packed = {
-        f"{prefix}.shared.{proj}.lora_{outer}.weight": shared,
-        f"{prefix}.stacked.{proj}.lora_{inner}.weight": stacked,
+    gate_up = {
+        f"{prefix}.shared.gate_up_proj.lora_A.weight": torch.randn(2, 7),
+        f"{prefix}.stacked.gate_up_proj.lora_B.weight": torch.randn(3, 10, 2),
+    }
+    down = {
+        f"{prefix}.stacked.down_proj.lora_A.weight": torch.randn(3, 2, 5),
+        f"{prefix}.shared.down_proj.lora_B.weight": torch.randn(7, 2),
     }
     cfg = {
         "r": 2,
-        "target_modules": [proj],
+        "target_modules": ["gate_up_proj", "down_proj"],
         "art_lora_layout": {
             "expert": "shared_outer",
             "qwen_parameterization": "tied_v0",
         },
     }
+    for partial in (gate_up, down):
+        with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+            QWEN4_MOE_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
+
+    packed = gate_up | down
     published, config = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
         packed, adapter_config=cfg
     )
-    expected_targets = ["down_proj", "experts"] if down else ["experts"]
-    assert config["target_modules"] == expected_targets
-    assert config["art_lora_layout"] == cfg["art_lora_layout"]
+    assert config["target_modules"] == ["down_proj", "experts"]
     restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
         published, adapter_config=config
     )
-    assert len(restored) == 6
-    for e in range(3):
-        assert torch.equal(restored[f"{prefix}.{e}.{proj}.lora_{outer}.weight"], shared)
-        assert torch.equal(
-            restored[f"{prefix}.{e}.{proj}.lora_{inner}.weight"], stacked[e]
+    for key, tensor in packed.items():
+        for expert in range(3):
+            name = key.replace(".shared.", f".{expert}.").replace(
+                ".stacked.", f".{expert}."
+            )
+            assert torch.equal(
+                restored[name], tensor if ".shared." in key else tensor[expert]
+            )
+
+
+@pytest.mark.parametrize(
+    "targets", [["gate_proj"], ["up_proj"], ["down_proj"], ["gate_proj", "up_proj"]]
+)
+def test_qwen4_rejects_partial_routed_targets_before_wrapping(targets):
+    with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+        QWEN4_MOE_HANDLER.apply_lora_adapters(
+            [],
+            None,
+            target_modules=targets,
+            rank=2,
+            alpha=2,
+            lora_layout=cast(Any, SimpleNamespace(qwen_parameterization="tinker_v1")),
         )
+
+
+@pytest.mark.parametrize(
+    "mode,targets",
+    [
+        ("tied_v0", ["down_proj"]),
+        ("tinker_v1", ["experts", "up_proj"]),
+        ("tinker_v1", ["gate_proj", "down_proj"]),
+        ("tinker_v1", ["q_proj"]),
+        ("tinker_v1", []),
+    ],
+)
+def test_qwen4_accepts_complete_or_unselected_routed_targets(
+    mode, targets, monkeypatch
+):
+    import sys
+    from unittest.mock import Mock
+
+    apply = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "art.megatron.qwen4.lora",
+        SimpleNamespace(apply_qwen4_lora_adapters=apply),
+    )
+    QWEN4_MOE_HANDLER.apply_lora_adapters(
+        [],
+        None,
+        target_modules=targets,
+        rank=2,
+        alpha=2,
+        lora_layout=cast(Any, SimpleNamespace(qwen_parameterization=mode)),
+    )
+    apply.assert_called_once()
 
 
 def test_qwen4_tied_v0_rejects_half_blocks_and_handles_null_layout() -> None:
