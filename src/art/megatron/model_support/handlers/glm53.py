@@ -205,6 +205,23 @@ def _glm53_from_vllm_lora_tensors(
             int(w2_a.shape[0]),
             int(w2_b.shape[0]),
         )
+        # The fused Megatron projection has only one A factor. An omitted
+        # w3 A means tied weights, but a distinct A cannot be represented.
+        w3_a = slots.get(("w3", "lora_A"))
+        if w3_a is not None and not (
+            w1_a.ndim == 3
+            and w3_a.ndim == 3
+            and w1_a.dtype == w3_a.dtype
+            and w1_a.shape[1:] == w3_a.shape[1:]
+            and w3_a.shape[0] in (1, num_experts)
+            and w1_a.shape[0] in (1, num_experts)
+            and torch.equal(
+                w1_a.expand(num_experts, -1, -1), w3_a.expand(num_experts, -1, -1)
+            )
+        ):
+            raise ValueError(
+                f"{prefix}: GLM-5.3 gate_up_proj requires matching w1 and w3 LoRA-A factors"
+            )
         gate_up_b_3d = torch.cat((w1_b, w3_b), dim=1).contiguous()
         art_prefix = _from_vllm_key(prefix)
         for expert in range(num_experts):

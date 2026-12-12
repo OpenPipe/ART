@@ -2913,3 +2913,60 @@ def test_resolve_dsv41_tokenizer_source_downloads_when_missing_and_fails_loud(
             types.SimpleNamespace(model_name_or_path=str(tmp_path), tokenizer=None),
             tmp_path,
         )
+
+
+@pytest.mark.parametrize("layout", ["per_expert", "shared_outer"])
+def test_dsv41_packed_expert_codec(layout: str) -> None:
+    (group,) = DSV41_HANDLER.expert_packed_lora_groups()
+    prefix = "base_model.model.model.layers.1.ffn.experts"
+    packed = {}
+    expected = {}
+    for slot in group.slots:
+        assert slot.pack_layout == "compact_expert_3d"
+        down = slot.source_projection == "down_proj"
+        is_a = slot.source_lora == "lora_A"
+        shared = layout == "shared_outer" and (is_a != down)
+        count = 1 if shared else 3
+        shape = (2, 5 if down else 7) if is_a else (7 if down else 5, 2)
+        block = torch.randn(count, *shape)
+        packed[f"{prefix}.{slot.output_suffix}"] = block
+        for e in range(3):
+            expected[
+                f"{prefix}.{e}.{slot.source_projection}.{slot.source_lora}.weight"
+            ] = block[0 if shared else e]
+    published, config = DSV41_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config={"r": 2, "art_lora_layout": {"expert": layout}}
+    )
+    assert len(published) == 6
+    assert all(t.ndim == 3 for t in published.values())
+    restored = DSV41_HANDLER.from_vllm_lora_tensors(published, adapter_config=config)
+    torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+
+def test_dsv41_default_lora_layout_is_shared_outer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("megatron") is not None:
+        from art.megatron.lora import LoraLayout
+
+        assert DSV41_HANDLER.default_lora_layout() == LoraLayout(expert="shared_outer")
+        return
+
+    import sys
+    import types
+
+    recorded: list[dict[str, Any]] = []
+
+    def _fake_lora_layout(**kwargs: Any) -> dict[str, Any]:
+        recorded.append(kwargs)
+        return kwargs
+
+    monkeypatch.setitem(
+        sys.modules,
+        "art.megatron.lora",
+        types.SimpleNamespace(LoraLayout=_fake_lora_layout),
+    )
+    assert DSV41_HANDLER.default_lora_layout() == {"expert": "shared_outer"}
+    assert recorded == [{"expert": "shared_outer"}]

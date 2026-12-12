@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("megatron.core")
 from art.megatron import lora as lm
 from art.megatron.model_support.handlers import qwen3_5 as qwen
+from art.megatron.model_support.handlers.dsv41 import DSV41_HANDLER
 from art.megatron.weights import adapter_export, lora_publish
 from art.trainer_rank import _checkpoint as cp
 from art.trainer_rank._impl import TrainerRank, _distributed_grad_norms
@@ -42,6 +43,62 @@ def expert_lora(projection="gate_up_proj", layout=None, *, rank=2):
         num_local_experts=3,
         lora_layout=layout,
     )
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_dsv41_two_rank_packed_publish_roundtrip(monkeypatch, shared):
+    layout = DSV41_HANDLER.default_lora_layout() if shared else lm.LoraLayout()
+    assert layout == lm.LoraLayout(expert="shared_outer" if shared else "per_expert")
+    metadata = []
+    owners: dict[tuple[int, str], torch.Tensor] = {}
+    expected = {}
+    for rank in range(2):
+        monkeypatch.setattr(
+            lm.ps, "get_expert_model_parallel_rank", lambda rank=rank: rank
+        )
+        modules = []
+        for index, projection in enumerate(("gate_proj", "up_proj", "down_proj")):
+            down = projection == "down_proj"
+            module = lm.LoRA(
+                f"base_model.model.model.layers.1.ffn.experts.{{expert}}.{projection}",
+                5 if down else 7,
+                7 if down else 5,
+                2,
+                2,
+                torch.float32,
+                torch.device("cpu"),
+                num_local_experts=2,
+                lora_layout=layout,
+            )
+            # Replicated factors match across ranks. Distinguish all other
+            # factors so swapping experts or projections breaks the round trip.
+            with torch.no_grad():
+                for param in module.parameters():
+                    offset = (
+                        0 if getattr(param, "lora_shared_expert", False) else rank * 100
+                    )
+                    param.copy_(
+                        torch.arange(param.numel()).reshape(param.shape)
+                        + index * 1000
+                        + offset
+                    )
+            modules.append(module)
+            expected.update(module.sharded_lora_state_dict())
+        values, entries = lora_publish.collect_local_packed_expert_entries(
+            modules,
+            {},
+            owner_rank=rank,
+            packed_expert_groups=DSV41_HANDLER.expert_packed_lora_groups(),
+        )
+        metadata.extend(entries)
+        owners.update({(rank, key): value for key, value in values.items()})
+    packed = lora_publish.merge_packed_expert_adapter_entries(metadata, owners)
+    published, config = DSV41_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config=layout.record_config({"r": 2})
+    )
+    restored = DSV41_HANDLER.from_vllm_lora_tensors(published, adapter_config=config)
+    assert len(expected) == 24
+    torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -858,3 +859,164 @@ def test_qwen4_prefix_tree_state_custom_ngram_and_conv_sizes() -> None:
     # ngram lags 0..3 -> [6, 5, 4, 3]; conv taps (kernel=5, dilation=2) -> [-1, 0, 2, 4, 6]
     assert row.ple_ngram_ancestors[6].tolist() == [6, 5, 4, 3]
     assert row.ple_conv_ancestors[6].tolist() == [-1, 0, 2, 4, 6]
+
+
+@pytest.mark.parametrize(
+    "projections",
+    [
+        ("gate_proj",),
+        ("up_proj",),
+        ("down_proj",),
+        ("gate_proj", "up_proj"),
+        ("gate_proj", "up_proj", "down_proj"),
+    ],
+)
+def test_qwen4_split_expert_roundtrip_preserves_targets_and_equal_factors(projections):
+    prefix = "base_model.model.model.layers.1.mlp.experts"
+    config = {
+        "r": 2,
+        "target_modules": list(projections),
+        "art_lora_layout": {"qwen_parameterization": "tinker_v1"},
+    }
+    raw = {}
+    for expert in range(3):
+        a = torch.randn(2, 7)
+        for proj in projections:
+            down = proj == "down_proj"
+            key = f"{prefix}.{expert}.{proj}"
+            raw[f"{key}.lora_A.weight"] = torch.randn(2, 5) if down else a.clone()
+            raw[f"{key}.lora_B.weight"] = torch.randn(7 if down else 5, 2)
+    if len(projections) != 3:
+        with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+            QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=config)
+        return
+    published, cfg = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=config)
+    assert "experts" in cfg["target_modules"]
+    assert "gate_up_proj" not in cfg["target_modules"]
+    for proj in projections:
+        assert proj in cfg["target_modules"]
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(published, adapter_config=cfg)
+    torch.testing.assert_close(restored, raw, rtol=0, atol=0)
+
+
+def test_qwen4_compact_export_requires_both_projections() -> None:
+    prefix = "base_model.model.model.layers.1.mlp.experts"
+    gate_up = {
+        f"{prefix}.shared.gate_up_proj.lora_A.weight": torch.randn(2, 7),
+        f"{prefix}.stacked.gate_up_proj.lora_B.weight": torch.randn(3, 10, 2),
+    }
+    down = {
+        f"{prefix}.stacked.down_proj.lora_A.weight": torch.randn(3, 2, 5),
+        f"{prefix}.shared.down_proj.lora_B.weight": torch.randn(7, 2),
+    }
+    cfg = {
+        "r": 2,
+        "target_modules": ["gate_up_proj", "down_proj"],
+        "art_lora_layout": {
+            "expert": "shared_outer",
+            "qwen_parameterization": "tied_v0",
+        },
+    }
+    for partial in (gate_up, down):
+        with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+            QWEN4_MOE_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
+
+    packed = gate_up | down
+    published, config = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config=cfg
+    )
+    assert config["target_modules"] == ["down_proj", "experts"]
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        published, adapter_config=config
+    )
+    for key, tensor in packed.items():
+        for expert in range(3):
+            name = key.replace(".shared.", f".{expert}.").replace(
+                ".stacked.", f".{expert}."
+            )
+            assert torch.equal(
+                restored[name], tensor if ".shared." in key else tensor[expert]
+            )
+
+
+@pytest.mark.parametrize(
+    "targets", [["gate_proj"], ["up_proj"], ["down_proj"], ["gate_proj", "up_proj"]]
+)
+def test_qwen4_rejects_partial_routed_targets_before_wrapping(targets):
+    with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+        QWEN4_MOE_HANDLER.apply_lora_adapters(
+            [],
+            None,
+            target_modules=targets,
+            rank=2,
+            alpha=2,
+            lora_layout=cast(Any, SimpleNamespace(qwen_parameterization="tinker_v1")),
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,targets",
+    [
+        ("tied_v0", ["down_proj"]),
+        ("tinker_v1", ["experts", "up_proj"]),
+        ("tinker_v1", ["gate_proj", "down_proj"]),
+        ("tinker_v1", ["q_proj"]),
+        ("tinker_v1", []),
+    ],
+)
+def test_qwen4_accepts_complete_or_unselected_routed_targets(
+    mode, targets, monkeypatch
+):
+    import sys
+    from unittest.mock import Mock
+
+    apply = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "art.megatron.qwen4.lora",
+        SimpleNamespace(apply_qwen4_lora_adapters=apply),
+    )
+    QWEN4_MOE_HANDLER.apply_lora_adapters(
+        [],
+        None,
+        target_modules=targets,
+        rank=2,
+        alpha=2,
+        lora_layout=cast(Any, SimpleNamespace(qwen_parameterization=mode)),
+    )
+    apply.assert_called_once()
+
+
+def test_qwen4_tied_v0_rejects_half_blocks_and_handles_null_layout() -> None:
+    vllm_prefix = "base_model.model.model.language_model.layers.1.mlp.experts"
+    art_prefix = "base_model.model.model.layers.1.mlp.experts"
+    tied_cfg = {
+        "r": 2,
+        "art_lora_layout": {"qwen_parameterization": "tied_v0"},
+    }
+    w1_only = {
+        f"{vllm_prefix}.w1.lora_A.weight": torch.randn(1, 2, 7),
+        f"{vllm_prefix}.w1.lora_B.weight": torch.randn(3, 5, 2),
+    }
+    with pytest.raises(ValueError, match="requires both w1 and w3"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(w1_only, adapter_config=tied_cfg)
+
+    w3_only = {
+        f"{vllm_prefix}.w3.lora_A.weight": torch.randn(1, 2, 7),
+        f"{vllm_prefix}.w3.lora_B.weight": torch.randn(3, 5, 2),
+    }
+    with pytest.raises(ValueError, match="requires both w1 and w3"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(w3_only, adapter_config=tied_cfg)
+
+    mismatched_a = {
+        **w1_only,
+        f"{vllm_prefix}.w3.lora_A.weight": torch.randn(1, 2, 7),
+        f"{vllm_prefix}.w3.lora_B.weight": torch.randn(3, 5, 2),
+    }
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(mismatched_a, adapter_config=tied_cfg)
+
+    null_layout_restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        w1_only, adapter_config={"r": 2, "art_lora_layout": None}
+    )
+    assert f"{art_prefix}.0.gate_proj.lora_A.weight" in null_layout_restored

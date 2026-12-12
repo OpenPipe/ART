@@ -53,6 +53,15 @@ def _from_vllm_key(key: str) -> str:
     return key
 
 
+def _require_complete_experts(prefix: str, projections: set[str]) -> None:
+    # vLLM's pack_moe_stacked requires all three slots for gated MoE.
+    if projections not in (
+        {"gate_up_proj", "down_proj"},
+        {"gate_proj", "up_proj", "down_proj"},
+    ):
+        raise ValueError(f"{prefix}: Qwen4 vLLM export requires w1, w2 and w3")
+
+
 def _qwen4_to_vllm_lora_tensors(
     tensors: dict[str, torch.Tensor],
     *,
@@ -61,6 +70,21 @@ def _qwen4_to_vllm_lora_tensors(
     """Export Qwen4 ART LoRA tensors to vLLM `Qwen4Exp` canonical 3D PEFT format."""
     transformed: dict[str, torch.Tensor] = {}
     used_keys: set[str] = set()
+
+    def emit_projection(
+        vllm_prefix: str, proj: str, a: torch.Tensor, b: torch.Tensor
+    ) -> None:
+        a, b = a.contiguous(), b.contiguous()
+        if proj == "gate_up_proj":
+            b1, b3 = torch.chunk(b, 2, dim=1)
+            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = a
+            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = b1.contiguous()
+            transformed[f"{vllm_prefix}.w3.lora_A.weight"] = a.clone()
+            transformed[f"{vllm_prefix}.w3.lora_B.weight"] = b3.contiguous()
+        else:
+            slot = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[proj]
+            transformed[f"{vllm_prefix}.{slot}.lora_A.weight"] = a
+            transformed[f"{vllm_prefix}.{slot}.lora_B.weight"] = b
 
     # 1. Compact `shared_outer` (`mlp.experts.{shared,stacked}.*`) -> canonical 3D `w1/w2/w3`
     compact_groups: dict[str, dict[tuple[str, str, str], torch.Tensor]] = {}
@@ -74,17 +98,22 @@ def _qwen4_to_vllm_lora_tensors(
 
     for prefix, entries in compact_groups.items():
         vllm_prefix = _to_vllm_key(prefix)
-        a13 = entries[("shared", "gate_up_proj", "lora_A")].contiguous()
-        b13 = entries[("stacked", "gate_up_proj", "lora_B")].contiguous()
-        a2 = entries[("stacked", "down_proj", "lora_A")].contiguous()
-        b2 = entries[("shared", "down_proj", "lora_B")].contiguous()
-        b1, b3 = torch.chunk(b13, 2, dim=1)
-        transformed[f"{vllm_prefix}.w1.lora_A.weight"] = a13.unsqueeze(0).contiguous()
-        transformed[f"{vllm_prefix}.w1.lora_B.weight"] = b1.contiguous()
-        transformed[f"{vllm_prefix}.w3.lora_A.weight"] = a13.unsqueeze(0).contiguous()
-        transformed[f"{vllm_prefix}.w3.lora_B.weight"] = b3.contiguous()
-        transformed[f"{vllm_prefix}.w2.lora_A.weight"] = a2.contiguous()
-        transformed[f"{vllm_prefix}.w2.lora_B.weight"] = b2.unsqueeze(0).contiguous()
+        projections = {proj for _, proj, _ in entries}
+        _require_complete_experts(prefix, projections)
+        for proj in sorted(projections):
+            down = proj == "down_proj"
+            a = entries.get(("stacked" if down else "shared", proj, "lora_A"))
+            b = entries.get(("shared" if down else "stacked", proj, "lora_B"))
+            if a is None or b is None:
+                raise ValueError(
+                    f"{prefix}.{proj}: expected shared and stacked LoRA factors"
+                )
+            emit_projection(
+                vllm_prefix,
+                proj,
+                a if down else a.unsqueeze(0),
+                b.unsqueeze(0) if down else b,
+            )
 
     # 2. Per-expert (`mlp.experts.{e}.{gate_up_proj,down_proj}.*`) -> canonical 3D `w1/w2/w3`
     per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
@@ -108,66 +137,29 @@ def _qwen4_to_vllm_lora_tensors(
     for prefix, experts_map in per_expert.items():
         vllm_prefix = _to_vllm_key(prefix)
         num_experts = max(experts_map) + 1
-        first = experts_map[0]
-        if ("gate_up_proj", "lora_A") in first:
-            w1_a = _maybe_fold_shared(
-                torch.stack(
-                    [
-                        experts_map[e][("gate_up_proj", "lora_A")]
-                        for e in range(num_experts)
-                    ],
-                    dim=0,
-                )
+        if num_experts != len(experts_map):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
+        slots = set(experts_map[0])
+        if any(set(group) != slots for group in experts_map.values()):
+            raise ValueError(f"{prefix}: expert projections differ across experts")
+        projections = {proj for proj, _ in slots}
+        if "gate_up_proj" in projections and projections & {"gate_proj", "up_proj"}:
+            raise ValueError(f"{prefix}: mixed fused and split expert projections")
+        _require_complete_experts(prefix, projections)
+        for proj in sorted(projections):
+            if (proj, "lora_A") not in slots or (proj, "lora_B") not in slots:
+                raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
+            a = torch.stack(
+                [experts_map[e][proj, "lora_A"] for e in range(num_experts)]
             )
-            w13_b = torch.stack(
-                [
-                    experts_map[e][("gate_up_proj", "lora_B")]
-                    for e in range(num_experts)
-                ],
-                dim=0,
-            ).contiguous()
-            w1_b, w3_b = torch.chunk(w13_b, 2, dim=1)
-            w3_a = w1_a.clone()
-        else:
-            w1_a = _maybe_fold_shared(
-                torch.stack(
-                    [
-                        experts_map[e][("gate_proj", "lora_A")]
-                        for e in range(num_experts)
-                    ],
-                    dim=0,
-                )
+            b = torch.stack(
+                [experts_map[e][proj, "lora_B"] for e in range(num_experts)]
             )
-            w1_b = torch.stack(
-                [experts_map[e][("gate_proj", "lora_B")] for e in range(num_experts)],
-                dim=0,
-            ).contiguous()
-            w3_a = _maybe_fold_shared(
-                torch.stack(
-                    [experts_map[e][("up_proj", "lora_A")] for e in range(num_experts)],
-                    dim=0,
-                )
-            )
-            w3_b = torch.stack(
-                [experts_map[e][("up_proj", "lora_B")] for e in range(num_experts)],
-                dim=0,
-            ).contiguous()
-        w2_a = torch.stack(
-            [experts_map[e][("down_proj", "lora_A")] for e in range(num_experts)],
-            dim=0,
-        ).contiguous()
-        w2_b = _maybe_fold_shared(
-            torch.stack(
-                [experts_map[e][("down_proj", "lora_B")] for e in range(num_experts)],
-                dim=0,
-            )
-        )
-        transformed[f"{vllm_prefix}.w1.lora_A.weight"] = w1_a
-        transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b.contiguous()
-        transformed[f"{vllm_prefix}.w3.lora_A.weight"] = w3_a
-        transformed[f"{vllm_prefix}.w3.lora_B.weight"] = w3_b.contiguous()
-        transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
-        transformed[f"{vllm_prefix}.w2.lora_B.weight"] = w2_b
+            if proj == "down_proj":
+                b = _maybe_fold_shared(b)
+            else:
+                a = _maybe_fold_shared(a)
+            emit_projection(vllm_prefix, proj, a, b)
 
     # 3. All remaining projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`,
     #    `in_proj_qkv`, `in_proj_z`, `out_proj`, `shared_expert.*`, `lm_head`)
@@ -194,6 +186,8 @@ def _qwen4_to_vllm_lora_tensors(
 
 def _qwen4_from_vllm_lora_tensors(
     tensors: dict[str, torch.Tensor],
+    *,
+    adapter_config: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
     """Import vLLM `Qwen4Exp` 3D PEFT LoRA tensors back into ART canonical keys."""
     transformed: dict[str, torch.Tensor] = {}
@@ -208,77 +202,53 @@ def _qwen4_from_vllm_lora_tensors(
             ] = tensor
             used_keys.add(key)
 
+    layout = adapter_config.get("art_lora_layout")
+    parameterization = (
+        layout.get("qwen_parameterization") if isinstance(layout, dict) else None
+    )
     for prefix, entries in expert_groups.items():
         art_prefix = _from_vllm_key(prefix)
-        w1_a = entries[("w1", "lora_A")]
-        w1_b = entries[("w1", "lora_B")]
-        w3_a = entries.get(("w3", "lora_A"))
-        w3_b = entries[("w3", "lora_B")]
-        w2_a = entries[("w2", "lora_A")]
-        w2_b = entries[("w2", "lora_B")]
-        num_experts = max(
-            int(w1_a.shape[0]),
-            int(w1_b.shape[0]),
-            int(w3_a.shape[0]) if w3_a is not None else 0,
-            int(w3_b.shape[0]),
-            int(w2_a.shape[0]),
-            int(w2_b.shape[0]),
-        )
-        same_gate_up_a = w3_a is None or bool(
-            w1_a.dtype == w3_a.dtype
-            and w1_a.shape[1:] == w3_a.shape[1:]
-            and torch.equal(
-                w1_a.expand(num_experts, -1, -1) if w1_a.shape[0] == 1 else w1_a,
-                w3_a.expand(num_experts, -1, -1) if w3_a.shape[0] == 1 else w3_a,
+        num_experts = max(int(t.shape[0]) for t in entries.values())
+        factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for slot, proj in (("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")):
+            a = entries.get((slot, "lora_A"))
+            b = entries.get((slot, "lora_B"))
+            if a is None and b is None:
+                continue
+            if slot == "w3" and a is None:
+                a = entries.get(("w1", "lora_A"))
+            if a is None or b is None:
+                raise ValueError(f"{prefix}.{slot}: expected both LoRA factors")
+            factors[proj] = (
+                a.expand(num_experts, -1, -1),
+                b.expand(num_experts, -1, -1),
             )
-        )
-        if same_gate_up_a:
-            w1_b_exp = w1_b.expand(num_experts, -1, -1) if w1_b.shape[0] == 1 else w1_b
-            w3_b_exp = w3_b.expand(num_experts, -1, -1) if w3_b.shape[0] == 1 else w3_b
-            gate_up_b_3d = torch.cat((w1_b_exp, w3_b_exp), dim=1).contiguous()
+
+        # Equal values do not imply tied parameters. Only infer the layout
+        # for external adapters that have no recorded parameterization.
+        if parameterization == "tied_v0" and ("gate_proj" in factors) != (
+            "up_proj" in factors
+        ):
+            raise ValueError(f"{prefix}: tied_v0 requires both w1 and w3 LoRA factors")
+        if (
+            "gate_proj" in factors
+            and "up_proj" in factors
+            and parameterization != "tinker_v1"
+        ):
+            gate_a, gate_b = factors["gate_proj"]
+            up_a, up_b = factors["up_proj"]
+            if gate_a.dtype == up_a.dtype and torch.equal(gate_a, up_a):
+                del factors["gate_proj"], factors["up_proj"]
+                factors["gate_up_proj"] = (gate_a, torch.cat((gate_b, up_b), dim=1))
+            elif parameterization == "tied_v0":
+                raise ValueError(
+                    f"{prefix}: tied_v0 requires matching w1 and w3 LoRA-A factors"
+                )
+        for proj, (a, b) in factors.items():
             for expert in range(num_experts):
-                a_idx = 0 if w1_a.shape[0] == 1 else expert
-                a2_idx = 0 if w2_a.shape[0] == 1 else expert
-                b2_idx = 0 if w2_b.shape[0] == 1 else expert
-                transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_A.weight"] = (
-                    w1_a[a_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.gate_up_proj.lora_B.weight"] = (
-                    gate_up_b_3d[expert].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
-                    w2_a[a2_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                    w2_b[b2_idx].clone().contiguous()
-                )
-        else:
-            assert w3_a is not None
-            for expert in range(num_experts):
-                a1_idx = 0 if w1_a.shape[0] == 1 else expert
-                b1_idx = 0 if w1_b.shape[0] == 1 else expert
-                a3_idx = 0 if w3_a.shape[0] == 1 else expert
-                b3_idx = 0 if w3_b.shape[0] == 1 else expert
-                a2_idx = 0 if w2_a.shape[0] == 1 else expert
-                b2_idx = 0 if w2_b.shape[0] == 1 else expert
-                transformed[f"{art_prefix}.{expert}.gate_proj.lora_A.weight"] = (
-                    w1_a[a1_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.gate_proj.lora_B.weight"] = (
-                    w1_b[b1_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.up_proj.lora_A.weight"] = (
-                    w3_a[a3_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.up_proj.lora_B.weight"] = (
-                    w3_b[b3_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.down_proj.lora_A.weight"] = (
-                    w2_a[a2_idx].clone().contiguous()
-                )
-                transformed[f"{art_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                    w2_b[b2_idx].clone().contiguous()
-                )
+                key = f"{art_prefix}.{expert}.{proj}"
+                transformed[f"{key}.lora_A.weight"] = a[expert].clone().contiguous()
+                transformed[f"{key}.lora_B.weight"] = b[expert].clone().contiguous()
 
     for key, tensor in tensors.items():
         if key in used_keys:
@@ -655,6 +625,18 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         alpha: int,
         lora_layout: LoraLayout | None = None,
     ) -> None:
+        # Split FC1 wraps gate and up together. In tied mode only "experts"
+        # selects routed weights, so individual targets can be shared-only.
+        if lora_layout is not None and lora_layout.qwen_parameterization == "tinker_v1":
+            targets = set(target_modules)
+            if "experts" not in targets and bool(
+                targets & {"gate_proj", "up_proj"}
+            ) != ("down_proj" in targets):
+                raise ValueError(
+                    "Qwen4 vLLM export requires w1, w2 and w3. "
+                    "Use 'experts' to select the full routed block."
+                )
+
         from art.megatron.qwen4.lora import apply_qwen4_lora_adapters
 
         apply_qwen4_lora_adapters(
@@ -727,8 +709,7 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         *,
         adapter_config: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
-        del adapter_config
-        return _qwen4_from_vllm_lora_tensors(tensors)
+        return _qwen4_from_vllm_lora_tensors(tensors, adapter_config=adapter_config)
 
 
 def ensure_qwen4_bridge_registered() -> None:
