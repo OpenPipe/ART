@@ -3,6 +3,8 @@ and dynamic selective activation checkpointing."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
 import gc
 import os
 from types import SimpleNamespace
@@ -29,7 +31,6 @@ from art.megatron.qwen4.hc import (  # noqa: E402
 from art.megatron.qwen4.ple import (  # noqa: E402
     QWEN4_PLE_OPT_ENV,
     Qwen4PLELayer,
-    _build_ple_cp_halo_plan,
     _PleCpHaloExchangeFn,
     fused_ple_gate,
     qwen4_ple_opt_enabled,
@@ -698,32 +699,37 @@ def test_ple_cp_halo_cache_unbounded_and_recycled_id_safe() -> None:
         build_calls += 1
         return dummy_plan
 
-    class _DummyRowPlan:
-        pass
-
-    live_plans = [_DummyRowPlan() for _ in range(24)]
     dev = torch.device("cpu")
-    with patch(
-        "art.megatron.qwen4.ple._build_ple_cp_halo_plan", side_effect=_fake_build
+    live_plans = [
+        _make_branching_prefix_tree_state(80, device=dev).rows[0] for _ in range(24)
+    ]
+    cp_state = SimpleNamespace(cp_group=None)
+    with (
+        patch(
+            "art.megatron.qwen4.ple._build_ple_cp_halo_plan", side_effect=_fake_build
+        ),
+        patch("torch.distributed.all_reduce"),
     ):
         for rp in live_plans:
-            assert ple._get_or_build_cp_halo_plan(rp, None, dev) is dummy_plan  # type: ignore[arg-type]
+            assert ple._get_or_build_cp_halo_plan(rp, cp_state, dev) is dummy_plan
         assert build_calls == 24
         assert len(ple._cp_halo_plan_cache) == 24
 
         # All 24 live entries (> old 16-entry LRU cap) must still hit without rebuilding!
         for rp in live_plans:
-            assert ple._get_or_build_cp_halo_plan(rp, None, dev) is dummy_plan  # type: ignore[arg-type]
+            assert ple._get_or_build_cp_halo_plan(rp, cp_state, dev) is dummy_plan
         assert build_calls == 24
 
         # Delayed finalizer with stale token for recycled id(row_plan) MUST NOT evict live entry.
         ple._evict_cp_halo_plan(id(live_plans[0]), object())
         assert id(live_plans[0]) in ple._cp_halo_plan_cache
-        assert ple._get_or_build_cp_halo_plan(live_plans[0], None, dev) is dummy_plan  # type: ignore[arg-type]
+        assert (
+            ple._get_or_build_cp_halo_plan(live_plans[0], cp_state, dev) is dummy_plan
+        )
         assert build_calls == 24
 
     # Dropping strong refs reclaims every entry cleanly via weakref.finalize.
-    del live_plans
+    del live_plans, rp
     gc.collect()
     assert len(ple._cp_halo_plan_cache) == 0
 
@@ -762,6 +768,7 @@ def _cp4_halo_worker(
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     torch.distributed.init_process_group(
         backend="gloo",
+        timeout=timedelta(seconds=45),
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
@@ -870,7 +877,13 @@ def _cp4_halo_worker(
 
         # 2. Lean CP=4 halo path (`ART_QWEN4_PLE_OPT=1`)
         os.environ[QWEN4_PLE_OPT_ENV] = "1"
-        plan = _build_ple_cp_halo_plan(local_row, cp_state, torch.device("cpu"))
+        device = torch.device("cpu")
+        plan = ple._get_or_build_cp_halo_plan(local_row, cp_state, device)
+        assert ple._get_or_build_cp_halo_plan(local_row, cp_state, device) is plan
+        # Recreate the same layout on only one rank. The other ranks must
+        # join plan construction even though their local cache entries survive.
+        if rank == 0:
+            state_cp = replace(state_cp, rows=(replace(local_row),))
         x_local = torch.zeros((1, local_seq_len, channels), dtype=dtype)
         dy_local = torch.zeros((1, local_seq_len, channels), dtype=dtype)
         if valid_n > 0:
@@ -1182,80 +1195,71 @@ def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
     assert b_mlp_ckpt < b_fused < b_unfused
 
 
-def test_install_qwen4_dynamic_selective_ac_noop_on_full(
+@pytest.mark.parametrize("policy", ["0", "full"])
+def test_full_ac_leaves_decoder_unmodified(
+    monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("triton")  # QSA imports the Triton range kernels.
+    from megatron.core.transformer import transformer_block
+
+    from art.megatron.qwen4.layer import QWEN4_SELECTIVE_AC_ENV, Qwen4TransformerLayer
+    from art.megatron.selective_recompute import install_selective_recompute
+
+    decoder = transformer_block.TransformerBlock.__new__(
+        transformer_block.TransformerBlock
+    )
+    nn.Module.__init__(decoder)
+    decoder.layers = [Qwen4TransformerLayer.__new__(Qwen4TransformerLayer)]
+    decoder.config = SimpleNamespace(recompute_granularity="full")
+    monkeypatch.setenv(QWEN4_SELECTIVE_AC_ENV, policy)
+    original = transformer_block.checkpointed_forward
+    assert (
+        install_selective_recompute(
+            [SimpleNamespace(decoder=decoder)], SimpleNamespace()
+        )
+        is None
+    )
+    assert not hasattr(decoder, "_art_qwen4_dynamic_ac_controller")
+    assert transformer_block.checkpointed_forward is original
+
+    # Prove this decoder is eligible and the disabled check isn't vacuous.
+    monkeypatch.setenv(QWEN4_SELECTIVE_AC_ENV, "auto")
+    with patch(
+        "art.megatron.selective_recompute._install_selective_checkpointed_forward_dispatch"
+    ):
+        plan = install_selective_recompute(
+            [SimpleNamespace(decoder=decoder)], SimpleNamespace()
+        )
+    assert plan is not None and plan.policy == "qwen4_dynamic"
+
+
+def test_checkpointed_mlp_replays_routes_without_lora(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`ART_QWEN4_SELECTIVE_AC=0`/`full` leaves decoder unwrapped and returns None."""
+    pytest.importorskip("megatron.core")
+    from megatron.core import tensor_parallel
+
     from art.megatron.qwen4.layer import Qwen4TransformerLayer
-    from art.megatron.selective_recompute import _install_qwen4_dynamic_selective_ac
+    from art.megatron.routed_experts import CURRENT_ROUTES, RoutingContext, use_routes
 
-    class _FakeQwen4Layer(Qwen4TransformerLayer):
-        def __init__(self) -> None:
-            nn.Module.__init__(self)
-            self.self_attention = SimpleNamespace()
-            self.ple_layer = None
+    routes = RoutingContext(targets={})
 
-    class _FakeDecoder(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.layers = nn.ModuleList([_FakeQwen4Layer()])
-            self.config = SimpleNamespace(recompute_granularity="full")
+    def mlp(x: Tensor, padding_mask: Any) -> Tensor:
+        return x * (3 if CURRENT_ROUTES.get() is routes else 1)
 
-        def _checkpointed_forward(self, *args: Any, **kwargs: Any) -> Any:
-            return args
+    def checkpoint(fn: Any, distribute: bool, *args: Tensor) -> Tensor:
+        return torch_ckpt.checkpoint(fn, *args, use_reentrant=True)
 
-    monkeypatch.setenv("ART_QWEN4_SELECTIVE_AC", "0")
-    decoder = _FakeDecoder()
-    model = SimpleNamespace(decoder=decoder)
-    orig_ckpt_fwd = decoder._checkpointed_forward
-    ctrl = _install_qwen4_dynamic_selective_ac([model])
-    assert ctrl is None
-    assert not hasattr(decoder, "_qwen4_dynamic_ac_controller")
-    assert decoder._checkpointed_forward == orig_ckpt_fwd
-
-
-def test_run_checkpointed_mlp_wraps_with_capture_routes() -> None:
-    """`_run_checkpointed_mlp` wraps `_mlp_fwd` with `capture_routes` before checkpointing."""
-    from art.megatron.qwen4.layer import Qwen4TransformerLayer
-
-    captured: dict[str, Any] = {}
-
-    def _fake_capture_routes(fn: Any) -> Any:
-        captured["wrapped"] = fn
-        return lambda *args: ("wrapped_called", fn(*args))
-
-    def _fake_checkpoint(fn: Any, distribute: bool, *args: Any) -> Any:
-        captured["distribute"] = distribute
-        return fn(*args)
-
-    layer = object.__new__(Qwen4TransformerLayer)
+    monkeypatch.setattr(tensor_parallel, "checkpoint", checkpoint)
+    layer = Qwen4TransformerLayer.__new__(Qwen4TransformerLayer)
     nn.Module.__init__(layer)
-    layer.config = SimpleNamespace(distribute_saved_activations=False)
-    layer.pre_mlp_layernorm = lambda x: x
-    layer.mlp = lambda x: (x * 2.0, None)
-    layer.hc_mlp = SimpleNamespace(
-        compute_weights=lambda h: (
-            torch.ones(h.shape[:-1]),
-            torch.ones(h.shape[:-1]),
-            torch.eye(h.shape[-2]).expand(*h.shape[:-2], -1, -1),
-        )
-    )
-
-    h = torch.ones((2, 1, 4, 8), dtype=torch.float32)
-    with (
-        patch(
-            "art.megatron.qwen4.layer.capture_routes", side_effect=_fake_capture_routes
-        ),
-        patch(
-            "art.megatron.qwen4.layer.tensor_parallel.checkpoint",
-            side_effect=_fake_checkpoint,
-        ),
-    ):
-        out = layer._run_checkpointed_mlp(h, None, None)
-
-    assert "wrapped" in captured
-    assert captured["distribute"] is False
-    assert out[0] == "wrapped_called"
+    layer.mlp = mlp
+    x = torch.ones(2, requires_grad=True)
+    with use_routes(routes):
+        out = layer._run_checkpointed_mlp(x)
+    out.sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 3))
 
 
 # Keep `_PleCpHaloExchangeFn` imported cleanly for direct symbol availability check

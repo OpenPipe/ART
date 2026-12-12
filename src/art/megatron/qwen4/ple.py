@@ -2090,12 +2090,20 @@ class Qwen4PLELayer(nn.Module):
         if entry is not None:
             _token, ref, cached_by_device = entry
             if ref() is row_plan:
-                plan = cached_by_device.get(device)
-                if plan is not None:
-                    return plan
                 by_device = cached_by_device
             else:
                 del self._cp_halo_plan_cache[plan_id]
+
+        # Row lifetimes can differ across ranks even without LRU eviction.
+        # Plan construction uses collectives, so a single miss requires every
+        # peer to rebuild before entering the halo exchange.
+        cached = by_device.get(device) if by_device is not None else None
+        miss = torch.tensor(int(cached is None), device=device, dtype=torch.int32)
+        torch.distributed.all_reduce(
+            miss, op=torch.distributed.ReduceOp.MAX, group=cp_state.cp_group
+        )
+        if cached is not None and not miss.item():
+            return cached
 
         plan = _build_ple_cp_halo_plan(row_plan, cp_state, device)
         if by_device is not None:
