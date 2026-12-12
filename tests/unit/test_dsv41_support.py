@@ -2941,3 +2941,32 @@ def test_dsv41_packed_expert_codec(layout: str) -> None:
     assert all(t.ndim == 3 for t in published.values())
     restored = DSV41_HANDLER.from_vllm_lora_tensors(published, adapter_config=config)
     torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+
+def test_dsv41_default_lora_layout_is_shared_outer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("megatron") is not None:
+        from art.megatron.lora import LoraLayout
+
+        assert DSV41_HANDLER.default_lora_layout() == LoraLayout(expert="shared_outer")
+        return
+
+    import sys
+    import types
+
+    recorded: list[dict[str, Any]] = []
+
+    def _fake_lora_layout(**kwargs: Any) -> dict[str, Any]:
+        recorded.append(kwargs)
+        return kwargs
+
+    monkeypatch.setitem(
+        sys.modules,
+        "art.megatron.lora",
+        types.SimpleNamespace(LoraLayout=_fake_lora_layout),
+    )
+    assert DSV41_HANDLER.default_lora_layout() == {"expert": "shared_outer"}
+    assert recorded == [{"expert": "shared_outer"}]

@@ -172,6 +172,14 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
     peft_3d[w3_key][1, 0, 0] += 1
     with pytest.raises(ValueError, match="matching w1 and w3"):
         GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    w1_key = (
+        "base_model.model.model.language_model.layers.3.mlp.experts.w1.lora_A.weight"
+    )
+    bad_2d = dict(peft_3d)
+    bad_2d[w1_key] = w1_a[0]
+    bad_2d[w3_key] = w1_a[0].clone()
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        GLM53_HANDLER.from_vllm_lora_tensors(bad_2d, adapter_config=cfg)
     peft_3d[w3_key] = tied
     unpacked = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
     for e in range(2):

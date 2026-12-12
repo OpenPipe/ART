@@ -14,8 +14,9 @@ def apply_lm_head_lora(
     rank: int,
     alpha: int,
     lora_layout: LoraLayout | None = None,
+    adapter_model_prefix: str = "base_model.model.lm_head",
 ) -> None:
-    """Attach `base_model.model.lm_head` LoRA on `output_layer` with selective_lm_head safety."""
+    """Attach `lm_head` LoRA on `output_layer` with selective_lm_head safety."""
     from megatron.core.tensor_parallel.mappings import (
         copy_to_tensor_model_parallel_region,
         gather_from_sequence_parallel_region,
@@ -36,6 +37,7 @@ def apply_lm_head_lora(
             continue
         lm_head_lora = build_lm_head_lora(
             output_layer,
+            adapter_model_prefix=adapter_model_prefix,
             rank=rank,
             alpha=alpha,
             lora_layout=lora_layout,

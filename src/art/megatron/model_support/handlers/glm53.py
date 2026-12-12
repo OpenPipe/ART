@@ -209,7 +209,9 @@ def _glm53_from_vllm_lora_tensors(
         # w3 A means tied weights, but a distinct A cannot be represented.
         w3_a = slots.get(("w3", "lora_A"))
         if w3_a is not None and not (
-            w1_a.dtype == w3_a.dtype
+            w1_a.ndim == 3
+            and w3_a.ndim == 3
+            and w1_a.dtype == w3_a.dtype
             and w1_a.shape[1:] == w3_a.shape[1:]
             and w3_a.shape[0] in (1, num_experts)
             and w1_a.shape[0] in (1, num_experts)

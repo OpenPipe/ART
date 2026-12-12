@@ -87,11 +87,9 @@ def _qwen4_to_vllm_lora_tensors(
             ] = tensor
             used_keys.add(key)
 
-    full_expert_block = False
     for prefix, entries in compact_groups.items():
         vllm_prefix = _to_vllm_key(prefix)
         projections = {proj for _, proj, _ in entries}
-        full_expert_block |= len(projections) == 2
         for proj in sorted(projections):
             down = proj == "down_proj"
             a = entries.get(("stacked" if down else "shared", proj, "lora_A"))
@@ -137,9 +135,6 @@ def _qwen4_to_vllm_lora_tensors(
         projections = {proj for proj, _ in slots}
         if "gate_up_proj" in projections and projections & {"gate_proj", "up_proj"}:
             raise ValueError(f"{prefix}: mixed fused and split expert projections")
-        full_expert_block |= "down_proj" in projections and (
-            "gate_up_proj" in projections or {"gate_proj", "up_proj"} <= projections
-        )
         for proj in sorted(projections):
             if (proj, "lora_A") not in slots or (proj, "lora_B") not in slots:
                 raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
@@ -170,7 +165,7 @@ def _qwen4_to_vllm_lora_tensors(
 
     vllm_config = dict(adapter_config)
     raw_targets = list(vllm_config.get("target_modules") or [])
-    if full_expert_block:
+    if compact_groups or per_expert:
         filtered = [t for t in raw_targets if t != "gate_up_proj"]
         if "experts" not in filtered:
             filtered.append("experts")
@@ -196,8 +191,9 @@ def _qwen4_from_vllm_lora_tensors(
             ] = tensor
             used_keys.add(key)
 
-    parameterization = adapter_config.get("art_lora_layout", {}).get(
-        "qwen_parameterization"
+    layout = adapter_config.get("art_lora_layout")
+    parameterization = (
+        layout.get("qwen_parameterization") if isinstance(layout, dict) else None
     )
     for prefix, entries in expert_groups.items():
         art_prefix = _from_vllm_key(prefix)
@@ -219,6 +215,10 @@ def _qwen4_from_vllm_lora_tensors(
 
         # Equal values do not imply tied parameters. Only infer the layout
         # for external adapters that have no recorded parameterization.
+        if parameterization == "tied_v0" and ("gate_proj" in factors) != (
+            "up_proj" in factors
+        ):
+            raise ValueError(f"{prefix}: tied_v0 requires both w1 and w3 LoRA factors")
         if (
             "gate_proj" in factors
             and "up_proj" in factors
