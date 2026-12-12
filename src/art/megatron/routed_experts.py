@@ -341,11 +341,6 @@ def _inferred_total_layers(bindings, explicit_total: int | None) -> int | None:
         config = getattr(router, "config", None)
         if config is None:
             continue
-        # Fused-wave callers only supply bindings. A looped model reuses
-        # physical layers, but each logical visit owns a route column.
-        visits = getattr(config, "art_num_route_layers", None)
-        if isinstance(visits, int) and visits > 0:
-            return visits
         pattern = _clean_hybrid_pattern(config)
         if pattern is not None:
             return len(pattern)
@@ -393,21 +388,45 @@ def _resolve_route_layer_map(
 ) -> dict[int, int]:
     """Map router target layer indices into axis-1 indices of ``routes``.
 
-    Unambiguously accepts both:
+    Looped routers index the full visit schedule directly. Pass the global
+    visit count as ``total_layers`` or on the router config if the bindings
+    omit the last visit.
+
+    Physical-layer routers accept both:
       - Full-layer-indexed routes: ``routes.shape[1] == total_layers``
         (indexed directly by ``layer_number - 1``).
       - MoE-only compacted routes: ``routes.shape[1] == len(moe_layers)``
         (mapped in ascending global half-layer order, e.g. ``23`` for
         Nemotron-3.5-Lightning and ``40`` for Nemotron-3.5-Super-VL).
     """
-    inferred_total = _inferred_total_layers(bindings, total_layers)
-    moe_layers = _global_moe_layer_indices(bindings, inferred_total)
-
     all_targets = [
         target_idx
         for router, layer in bindings
         for target_idx in _router_target_indices(router, layer)
     ]
+    if any(
+        getattr(router, "_art_route_visit_indices", None) is not None
+        for router, _ in bindings
+    ):
+        # Looped routers address the replay tensor by execution visit. Physical
+        # num_layers and moe_layer_freq cannot describe or compact that axis.
+        inferred_total = total_layers
+        if inferred_total is None:
+            # Stark's five-argument call may only see a partial pipeline stage.
+            # Standalone callers with the full schedule can use the last visit.
+            for router, _ in bindings:
+                visits = getattr(
+                    getattr(router, "config", None), "art_num_route_layers", None
+                )
+                if isinstance(visits, int) and visits > 0:
+                    inferred_total = visits
+                    break
+            else:
+                inferred_total = max(all_targets) + 1
+        moe_layers = ()
+    else:
+        inferred_total = _inferred_total_layers(bindings, total_layers)
+        moe_layers = _global_moe_layer_indices(bindings, inferred_total)
 
     if inferred_total is not None and route_layers == inferred_total:
         layer_map: dict[int, int] = {}
@@ -469,7 +488,7 @@ def _resolve_route_layer_map(
 def validate_routes(
     routes: torch.Tensor,
     length: int,
-    layers: int,
+    layers: int | None,
     bindings,
     *,
     reference_prefix: tuple[torch.Tensor, int] | None = None,
@@ -587,8 +606,8 @@ def prepare_routes(
 ) -> RoutingContext | None:
     """Prepare replay using logical visits when supplied.
 
-    When omitted, infer the count from the router config, preferring the
-    provider's logical visit count over its physical layer count.
+    Looped routers use the configured visit count or the full visit schedule
+    when the caller omits the count. Physical routers retain MoE compaction.
     """
     if not items or items[0].routed_experts is None:
         return None

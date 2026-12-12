@@ -16,7 +16,7 @@ import triton.language as tl
 
 from art.megatron.canonical.layout import current_layout
 
-from .conv_gelu import packed_varlen_causal_conv
+from .conv_gelu import PackedConvActivation, packed_varlen_causal_conv
 from .fla_autotune import ensure_blackwell_fwd_h_configs
 from .fla_cp import (
     chunk_gated_delta_rule_native_cp,
@@ -3093,13 +3093,24 @@ def _causal_conv1d_packed_varlen_with_state(
 ) -> tuple[Tensor, Tensor | None]:
     weight = gdn.conv1d.weight.squeeze(1)
     bias = gdn.conv1d.bias
+    raw_activation = str(getattr(gdn, "activation", "gelu"))
+    # vLLM's causal_conv1d Triton kernel applies SiLU directly on the FP32
+    # conv accumulator before rounding once to BF16. Mapping silu/swish to
+    # SILU_FP32 removes the extra pre-SiLU BF16 truncation that otherwise
+    # shifts ~24% of q/k/v elements by 1 ULP and amplifies across deep GDN
+    # stacks (e.g. 48 GDN layers in Qwen3.8-27B).
+    activation: str | PackedConvActivation = (
+        PackedConvActivation.SILU_FP32
+        if raw_activation in ("silu", "swish")
+        else raw_activation
+    )
     return packed_varlen_causal_conv(
         qkv,
         cu_seqlens,
         conv_initial,
         weight,
         bias,
-        activation=str(getattr(gdn, "activation", "gelu")),
+        activation=activation,
         output_final_state=output_final_state,
     )
 
