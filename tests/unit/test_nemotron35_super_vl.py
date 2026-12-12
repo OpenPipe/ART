@@ -284,6 +284,11 @@ def test_lightning_shared_outer_vllm_codec_trims_and_repads(tmp_path: Path) -> N
     assert "experts" in vllm_cfg["target_modules"]
     assert not any(".w3." in k for k in vllm_tensors)
 
+    for tensors, missing in ((art_compact, ".up_proj."), (vllm_tensors, ".w2.")):
+        partial = {k: v for k, v in tensors.items() if missing not in k}
+        with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+            NEMOTRON_H_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
+
     exp_prefix = "base_model.model.model.layers.1.mixer.experts"
     assert vllm_tensors[f"{exp_prefix}.w1.lora_A.weight"].shape == (1, r, h)
     assert vllm_tensors[f"{exp_prefix}.w1.lora_B.weight"].shape == (e, logical, r)
@@ -603,7 +608,10 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
 
 
 @pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
-def test_partial_shared_outer_rejected_before_training(projection: str) -> None:
+@pytest.mark.parametrize("layout", [None, "per_expert", "shared_outer"])
+def test_partial_experts_rejected_before_training(
+    projection: str, layout: str | None
+) -> None:
     with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
         NEMOTRON_H_HANDLER.apply_lora_adapters(
             [],
@@ -611,37 +619,8 @@ def test_partial_shared_outer_rejected_before_training(projection: str) -> None:
             target_modules=[projection],
             rank=4,
             alpha=8,
-            lora_layout=cast(Any, SimpleNamespace(expert="shared_outer")),
+            lora_layout=cast(Any, SimpleNamespace(expert=layout)) if layout else None,
         )
-
-
-@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
-def test_partial_packed_expert_export(tmp_path: Path, projection: str) -> None:
-    payload = _lightning_config_payload()
-    payload["n_routed_experts"] = 2
-    config = {
-        "base_model_name_or_path": _write_config_dir(tmp_path, "partial", payload),
-        "r": 4,
-        "target_modules": [projection],
-    }
-    prefix = "base_model.model.backbone.layers.1.mixer.experts"
-    in_dim, out_dim = (16, 1920) if projection == "up_proj" else (1920, 16)
-    factors = {
-        "lora_A": torch.randn(2, 4, in_dim),
-        "lora_B": torch.randn(2, out_dim, 4),
-    }
-    packed = {
-        f"{prefix}.{projection}.{name}.weight": value for name, value in factors.items()
-    }
-    exported, cfg = NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
-        packed, adapter_config=config
-    )
-    assert cfg["target_modules"] == [projection]
-    assert len(exported) == 4
-    for name, value in factors.items():
-        for expert in range(2):
-            key = f"base_model.model.model.layers.1.mixer.experts.{expert}.{projection}.{name}.weight"
-            assert torch.equal(exported[key], value[expert, :1856, :1856])
 
 
 def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
@@ -718,6 +697,24 @@ def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
     )
     for k, v in exported_packed.items():
         torch.testing.assert_close(exported_2d[k], v)
+
+    # Reject either missing projection even if only the last expert is partial.
+    for proj in ("up_proj", "down_proj"):
+        for tensors, missing in (
+            (packed_tensors, f".{proj}."),
+            (art_2d, f".{num_experts - 1}.{proj}."),
+        ):
+            partial = {k: v for k, v in tensors.items() if missing not in k}
+            with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+                NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                    partial, adapter_config=per_expert_cfg
+                )
+
+    missing_expert = {k: v for k, v in art_2d.items() if ".experts.3." not in k}
+    with pytest.raises(ValueError, match="expected all 4 routed experts"):
+        NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+            missing_expert, adapter_config=per_expert_cfg
+        )
 
     reimported_2d = NEMOTRON_H_HANDLER.from_vllm_lora_tensors(
         exported_2d, adapter_config=per_expert_cfg

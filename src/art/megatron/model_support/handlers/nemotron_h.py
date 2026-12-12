@@ -289,6 +289,14 @@ _PACKED_EXPERT_LORA_SLOTS = tuple(
 )
 
 
+# vLLM pads the unused w3 slot for non-gated MoE, but pack_moe still needs
+# complete w1 and w2 factors for every routed expert.
+_EXPERT_FACTORS = {
+    (slot.source_projection, slot.source_lora) for slot in _PACKED_EXPERT_LORA_SLOTS
+}
+_EXPERT_ERROR = "Nemotron-H vLLM export requires both up_proj and down_proj with LoRA A and B factors"
+
+
 def _unpack_packed_3d_or_2d(
     value: torch.Tensor,
     *,
@@ -353,6 +361,13 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in compact_groups.items():
+        if entries.keys() != {
+            ("shared", "up_proj", "lora_A"),
+            ("stacked", "up_proj", "lora_B"),
+            ("stacked", "down_proj", "lora_A"),
+            ("shared", "down_proj", "lora_B"),
+        }:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -393,6 +408,8 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in packed_groups.items():
+        if entries.keys() != _EXPERT_FACTORS:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -414,15 +431,7 @@ def _nemotron_to_vllm_lora_tensors(
                 for key, tensor in unpacked.items()
             )
         )
-        if is_packed_shared_outer and len(unpacked) != 4:
-            raise ValueError(
-                f"{prefix}: shared_outer requires both up_proj and down_proj"
-            )
         for proj, slot in (("up_proj", "w1"), ("down_proj", "w2")):
-            if (proj, "lora_A") not in unpacked and (proj, "lora_B") not in unpacked:
-                continue
-            if (proj, "lora_A") not in unpacked or (proj, "lora_B") not in unpacked:
-                raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
             for factor in ("lora_A", "lora_B"):
                 value = unpacked[proj, factor]
                 if (proj, factor) not in outer:
@@ -456,25 +465,25 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, experts_map in per_expert.items():
+        if experts_map.keys() != set(range(experts)):
+            raise ValueError(f"{prefix}: expected all {experts} routed experts")
+        for expert, factors in experts_map.items():
+            if factors.keys() != _EXPERT_FACTORS:
+                raise ValueError(f"{prefix}.{expert}: {_EXPERT_ERROR}")
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
         if shared_outer:
-            num_experts = max(experts_map) + 1
-            if len(experts_map) != num_experts:
-                raise RuntimeError(
-                    f"Missing experts in Nemotron-H LoRA block: {prefix}"
-                )
             w1_a = _maybe_fold_shared_outer(
                 torch.stack(
-                    [experts_map[e][("up_proj", "lora_A")] for e in range(num_experts)],
+                    [experts_map[e][("up_proj", "lora_A")] for e in range(experts)],
                     dim=0,
                 ),
                 shared_outer=True,
             )
             w1_b = _trim_expert_intermediate(
                 torch.stack(
-                    [experts_map[e][("up_proj", "lora_B")] for e in range(num_experts)],
+                    [experts_map[e][("up_proj", "lora_B")] for e in range(experts)],
                     dim=0,
                 ),
                 dim=1,
@@ -483,10 +492,7 @@ def _nemotron_to_vllm_lora_tensors(
             )
             w2_a = _trim_expert_intermediate(
                 torch.stack(
-                    [
-                        experts_map[e][("down_proj", "lora_A")]
-                        for e in range(num_experts)
-                    ],
+                    [experts_map[e][("down_proj", "lora_A")] for e in range(experts)],
                     dim=0,
                 ),
                 dim=2,
@@ -495,10 +501,7 @@ def _nemotron_to_vllm_lora_tensors(
             )
             w2_b = _maybe_fold_shared_outer(
                 torch.stack(
-                    [
-                        experts_map[e][("down_proj", "lora_B")]
-                        for e in range(num_experts)
-                    ],
+                    [experts_map[e][("down_proj", "lora_B")] for e in range(experts)],
                     dim=0,
                 ),
                 shared_outer=True,
@@ -542,6 +545,13 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in vllm_3d_groups.items():
+        if entries.keys() != {
+            ("w1", "lora_A"),
+            ("w1", "lora_B"),
+            ("w2", "lora_A"),
+            ("w2", "lora_B"),
+        }:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
         art_prefix = _from_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -1374,14 +1384,12 @@ class NemotronHHandler(DefaultMoeHandler):
         alpha: int,
         lora_layout: LoraLayout | None = None,
     ) -> None:
-        # The shared_outer wire format requires both w1 and w2. Fail before training.
-        if (
-            lora_layout is not None
-            and lora_layout.expert == "shared_outer"
-            and "experts" not in target_modules
-            and ("up_proj" in target_modules) != ("down_proj" in target_modules)
+        # "experts" selects both routed projections regardless of layout.
+        targets = set(target_modules)
+        if "experts" not in targets and ("up_proj" in targets) != (
+            "down_proj" in targets
         ):
-            raise ValueError("shared_outer requires both up_proj and down_proj")
+            raise ValueError(_EXPERT_ERROR)
 
         from megatron.core.ssm.mamba_layer import MambaLayer
         from megatron.core.transformer.transformer_layer import (
@@ -1402,7 +1410,6 @@ class NemotronHHandler(DefaultMoeHandler):
         inner = heads * int(provider.mamba_head_dim)
         state = int(provider.mamba_num_groups) * int(provider.mamba_state_dim)
         components = (inner, inner, state, state, heads)
-        targets = set(target_modules)
         for chunk in model_chunks:
             for module in chunk.modules():
                 if not isinstance(module, (MambaLayer, TransformerLayer)):

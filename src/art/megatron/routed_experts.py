@@ -341,6 +341,11 @@ def _inferred_total_layers(bindings, explicit_total: int | None) -> int | None:
         config = getattr(router, "config", None)
         if config is None:
             continue
+        # Fused-wave callers only supply bindings. A looped model reuses
+        # physical layers, but each logical visit owns a route column.
+        visits = getattr(config, "art_num_route_layers", None)
+        if isinstance(visits, int) and visits > 0:
+            return visits
         pattern = _clean_hybrid_pattern(config)
         if pattern is not None:
             return len(pattern)
@@ -582,8 +587,8 @@ def prepare_routes(
 ) -> RoutingContext | None:
     """Prepare replay using logical visits when supplied.
 
-    Fused-wave callers can omit the count for ordinary models. Looped models
-    need the provider's logical count because routers describe physical layers.
+    When omitted, infer the count from the router config, preferring the
+    provider's logical visit count over its physical layer count.
     """
     if not items or items[0].routed_experts is None:
         return None

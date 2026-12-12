@@ -116,13 +116,18 @@ def test_prepare_routes_infers_full_and_compact_layers_for_fused_waves(width, ex
     ]
 
 
-def test_looped_replay_indexes_logical_visits_on_a_partial_pipeline_stage():
+@pytest.mark.parametrize("explicit", [True, False])
+def test_looped_replay_indexes_logical_visits_on_a_partial_pipeline_stage(explicit):
     rank = TrainerRank.__new__(TrainerRank)
     rank.runtime = SimpleNamespace(
         provider=SimpleNamespace(num_layers=4, art_num_route_layers=6)
     )
     binding = router(layers=4, num_moe_experts=8)
     binding.config.moe_layer_freq = [1] * 4
+    if not explicit:
+        # Stark calls prepare_routes with five arguments. Only the router
+        # config exposes the global visit count on this partial stage.
+        binding.config.art_num_route_layers = 6
     binding._art_route_visit_indices = (2, 4)
     rank._routing_bindings = [(binding, 2)]
     tokens = torch.tensor([1, 2])
@@ -140,7 +145,7 @@ def test_looped_replay_indexes_logical_visits_on_a_partial_pipeline_stage():
         prepared,
         rank._routing_bindings,
         "cpu",
-        total_layers=rank._num_route_layers(),
+        **({"total_layers": rank._num_route_layers()} if explicit else {}),
     )
     assert context is not None and context.visit_targets is not None
     visits = context.visit_targets[id(binding)]
