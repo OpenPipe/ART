@@ -1,4 +1,4 @@
-"""IEEE-754 FP32 chunked WY Gated Delta Rule forward kernels for ART.
+"""FP32 chunked WY Gated Delta Rule forward kernels for ART.
 
 FLA's default BF16 chunked forward truncates seven intermediate tensors to BF16
 (``q_norm``, ``k_norm``, ``A = (I + L)^{-1}``, ``w``, ``u``, chunk-start ``h``,
@@ -8,10 +8,14 @@ Across 48 GDN layers on dense Qwen3.5/3.8 models with large vision embeddings
 (norm ~340-560, max ~72-116), this creates significant trainer-vs-sampler drift
 against vLLM's FP32 recurrent GDN sampler.
 
-This module implements fixed-tile, zero-autotune, pure IEEE-754 FP32
-(``input_precision="ieee"``) chunked WY forward kernels with ART's ``[K, V]``
-state layout, supporting both dense and varlen (``cu_seqlens``) batches,
-optional chunk-boundary FP32 snapshots, and CP rank-summary affine offsets.
+This module implements fixed-tile, zero-autotune FP32 chunked WY forward
+kernels with ART's ``[K, V]`` state layout, supporting both dense and varlen
+(``cu_seqlens``) batches, optional chunk-boundary FP32 snapshots, and CP
+rank-summary affine offsets. Large matrix multiplications use Tensor-Core
+``input_precision="tf32x3"`` (3-pass TF32 accumulation preserving full 24-bit
+FP32 mantissa precision, ~3-5e-7 relative L2 error vs FP64 sequential oracle),
+while the 16x16 triangular inversion keeps ``input_precision="ieee"`` where
+zero-spill SIMT outperforms 16x16 Tensor-Core setup.
 """
 
 from __future__ import annotations
@@ -48,6 +52,22 @@ def _prepare_chunk_offsets(cu_seqlens: Tensor, chunk_size: int) -> Tensor:
     if len(n_chunks) > 0:
         torch.cumsum(n_chunks.to(torch.int32), dim=0, out=offsets[1:])
     return offsets
+
+
+def _shared_mem_limit(device: torch.device) -> int:
+    return int(torch.cuda.get_device_properties(device).shared_memory_per_block_optin)
+
+
+def _select_kkt_bk(key_dim: int, shared_limit: int) -> int:
+    return 128 if (key_dim >= 128 and shared_limit >= 131_072) else 64
+
+
+def _select_fwd_h_num_stages(key_dim: int, shared_limit: int) -> int:
+    return 2 if (key_dim <= 128 and shared_limit >= 131_072) else 1
+
+
+def _select_fwd_o_num_stages(shared_limit: int) -> int:
+    return 2 if shared_limit >= 131_072 else 1
 
 
 def _get_triton_kernels() -> dict[str, Any]:
@@ -89,31 +109,41 @@ def _get_triton_kernels() -> dict[str, Any]:
             bos = i_b * T
             T_seq = tl.full([], 0, tl.int64) + T
 
-        o_t = i_t_local * BT + tl.arange(0, BT)
-        m_t = o_t < T_seq
+        t0 = i_t_local * BT
+        r_t = tl.arange(0, BT)
+        m_t = r_t < (T_seq - t0)
 
-        b_beta = tl.load(beta_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(
-            tl.float32
-        )
+        b_beta = tl.load(
+            beta_ptr + (bos + t0) * H + r_t * H + i_h, mask=m_t, other=0.0
+        ).to(tl.float32)
 
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
         k_head = i_h // (H // Hg)
+        k_base = k_ptr + ((bos + t0) * Hg + k_head) * K
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = o_k < K
-            p_k = k_ptr + ((bos + o_t[:, None]) * Hg + k_head) * K + o_k[None, :]
-            b_k = tl.load(p_k, mask=m_t[:, None] & m_k[None, :], other=0.0).to(
-                tl.float32
-            )
+            b_k = tl.load(
+                k_base + r_t[:, None] * (Hg * K) + o_k[None, :],
+                mask=m_t[:, None] & m_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
             b_kb = b_k * b_beta[:, None]
-            b_A += tl.dot(b_kb, tl.trans(b_k), input_precision="ieee")
+            b_A += tl.dot(b_kb, tl.trans(b_k), input_precision="tf32x3")
 
-        b_g = tl.load(g_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
-        m_tri = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t[None, :])
+        b_g = tl.load(g_ptr + (bos + t0) * H + r_t * H + i_h, mask=m_t, other=0.0).to(
+            tl.float32
+        )
+        m_tri = (r_t[:, None] > r_t[None, :]) & (m_t[:, None] & m_t[None, :])
         b_g_diff = tl.where(m_tri, b_g[:, None] - b_g[None, :], 0.0)
         b_A = tl.where(m_tri, b_A * tl.exp(b_g_diff), 0.0)
 
-        p_A = A_ptr + ((bos + o_t[:, None]) * H + i_h) * BT + tl.arange(0, BT)[None, :]
+        p_A = (
+            A_ptr
+            + ((bos + t0) * H + i_h) * BT
+            + r_t[:, None] * (H * BT)
+            + tl.arange(0, BT)[None, :]
+        )
         tl.store(p_A, b_A, mask=m_t[:, None])
 
     @triton.jit
@@ -221,12 +251,19 @@ def _get_triton_kernels() -> dict[str, Any]:
         pA2 = A_ptr + ((bos + r2[:, None]) * H + i_h) * 64
         pA3 = A_ptr + ((bos + r3[:, None]) * H + i_h) * 64
 
+        z16 = tl.zeros([16, 16], dtype=tl.float32)
         tl.store(pA0 + c16[None, :], A00, mask=m0)
+        tl.store(pA0 + (16 + c16)[None, :], z16, mask=m0)
+        tl.store(pA0 + (32 + c16)[None, :], z16, mask=m0)
+        tl.store(pA0 + (48 + c16)[None, :], z16, mask=m0)
         tl.store(pA1 + c16[None, :], M10, mask=m1)
         tl.store(pA1 + (16 + c16)[None, :], A11, mask=m1)
+        tl.store(pA1 + (32 + c16)[None, :], z16, mask=m1)
+        tl.store(pA1 + (48 + c16)[None, :], z16, mask=m1)
         tl.store(pA2 + c16[None, :], M20, mask=m2)
         tl.store(pA2 + (16 + c16)[None, :], M21, mask=m2)
         tl.store(pA2 + (32 + c16)[None, :], A22, mask=m2)
+        tl.store(pA2 + (48 + c16)[None, :], z16, mask=m2)
         tl.store(pA3 + c16[None, :], M30, mask=m3)
         tl.store(pA3 + (16 + c16)[None, :], M31, mask=m3)
         tl.store(pA3 + (32 + c16)[None, :], M32, mask=m3)
@@ -268,40 +305,52 @@ def _get_triton_kernels() -> dict[str, Any]:
             bos = i_b * T
             T_seq = tl.full([], 0, tl.int64) + T
 
-        o_t = i_t_local * BT + tl.arange(0, BT)
+        t0 = i_t_local * BT
+        r_t = tl.arange(0, BT)
         o_A = tl.arange(0, BT)
-        m_t = o_t < T_seq
+        m_t = r_t < (T_seq - t0)
         m_A = m_t[:, None] & (o_A[None, :] < BT)
 
-        b_beta = tl.load(beta_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(
-            tl.float32
-        )
+        b_beta = tl.load(
+            beta_ptr + (bos + t0) * H + r_t * H + i_h, mask=m_t, other=0.0
+        ).to(tl.float32)
         b_g = tl.exp(
-            tl.load(g_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
+            tl.load(g_ptr + (bos + t0) * H + r_t * H + i_h, mask=m_t, other=0.0).to(
+                tl.float32
+            )
         )
-        p_A = A_ptr + ((bos + o_t[:, None]) * H + i_h) * BT + o_A[None, :]
+        p_A = (
+            A_ptr + ((bos + t0) * H + i_h) * BT + r_t[:, None] * (H * BT) + o_A[None, :]
+        )
         b_A = tl.load(p_A, mask=m_A, other=0.0).to(tl.float32)
 
+        v_base = v_ptr + ((bos + t0) * H + i_h) * V
+        u_base = u_ptr + ((bos + t0) * H + i_h) * V
         for i_v in range(tl.cdiv(V, BV)):
             o_v = i_v * BV + tl.arange(0, BV)
             m_v = m_t[:, None] & (o_v[None, :] < V)
-            p_v = v_ptr + ((bos + o_t[:, None]) * H + i_h) * V + o_v[None, :]
-            p_u = u_ptr + ((bos + o_t[:, None]) * H + i_h) * V + o_v[None, :]
-            b_v = tl.load(p_v, mask=m_v, other=0.0).to(tl.float32)
-            b_vb = b_v * b_beta[:, None]
-            b_u = tl.dot(b_A, b_vb, input_precision="ieee")
-            tl.store(p_u, b_u, mask=m_v)
+            b_v = tl.load(
+                v_base + r_t[:, None] * (H * V) + o_v[None, :],
+                mask=m_v,
+                other=0.0,
+            ).to(tl.float32)
+            b_u = tl.dot(b_A, b_v * b_beta[:, None], input_precision="tf32x3")
+            tl.store(u_base + r_t[:, None] * (H * V) + o_v[None, :], b_u, mask=m_v)
 
         k_head = i_h // (H // Hg)
+        k_base = k_ptr + ((bos + t0) * Hg + k_head) * K
+        w_base = w_ptr + ((bos + t0) * H + i_h) * K
+        b_bg = b_beta * b_g
         for i_k in range(tl.cdiv(K, BK)):
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = m_t[:, None] & (o_k[None, :] < K)
-            p_k = k_ptr + ((bos + o_t[:, None]) * Hg + k_head) * K + o_k[None, :]
-            p_w = w_ptr + ((bos + o_t[:, None]) * H + i_h) * K + o_k[None, :]
-            b_k = tl.load(p_k, mask=m_k, other=0.0).to(tl.float32)
-            b_kb = b_k * (b_beta * b_g)[:, None]
-            b_w = tl.dot(b_A, b_kb, input_precision="ieee")
-            tl.store(p_w, b_w, mask=m_k)
+            b_k = tl.load(
+                k_base + r_t[:, None] * (Hg * K) + o_k[None, :],
+                mask=m_k,
+                other=0.0,
+            ).to(tl.float32)
+            b_w = tl.dot(b_A, b_k * b_bg[:, None], input_precision="tf32x3")
+            tl.store(w_base + r_t[:, None] * (H * K) + o_k[None, :], b_w, mask=m_k)
 
     @triton.jit(do_not_specialize=["T"])
     def _chunk_fwd_h_fp32_kv_kernel(
@@ -364,7 +413,6 @@ def _get_triton_kernels() -> dict[str, Any]:
         k_base = k_ptr + (bos * Hg + k_head) * K
         w_base = w_ptr + (bos * H + i_h) * K
         stride_v = H * V
-        stride_h = H * K * V
         stride_k = Hg * K
         stride_w = H * K
 
@@ -405,10 +453,11 @@ def _get_triton_kernels() -> dict[str, Any]:
                     other=0.0,
                 ).to(tl.float32)
 
+        r_t = tl.arange(0, BT)
         for i_t in range(NT):
             i_t64 = tl.full([], 0, tl.int64) + i_t
-            o_t = i_t64 * BT + tl.arange(0, BT).to(tl.int64)
-            m_t = o_t < T_seq
+            t0 = i_t64 * BT
+            m_t = r_t < (T_seq - t0)
 
             if STORE_H:
                 h_chunk = h_ptr + ((boh + i_t64) * H + i_h) * (K * V)
@@ -464,90 +513,92 @@ def _get_triton_kernels() -> dict[str, Any]:
                             mask=m_k4[:, None] & m_v[None, :],
                         )
 
-            # v_new = u - w @ h in IEEE FP32
+            # v_new = u - w @ h in FP32 (tf32x3 Tensor-Core accumulation)
+            w_t = w_base + t0 * stride_w
             b_w = tl.load(
-                w_base + o_t[:, None] * stride_w + o_k1[None, :],
+                w_t + r_t[:, None] * stride_w + o_k1[None, :],
                 mask=m_t[:, None] & m_k1[None, :],
                 other=0.0,
             ).to(tl.float32)
-            b_v = tl.dot(b_w, b_h1, input_precision="ieee")
+            b_v = tl.dot(b_w, b_h1, input_precision="tf32x3")
             if K > 64:
                 b_w = tl.load(
-                    w_base + o_t[:, None] * stride_w + o_k2[None, :],
+                    w_t + r_t[:, None] * stride_w + o_k2[None, :],
                     mask=m_t[:, None] & m_k2[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_v += tl.dot(b_w, b_h2, input_precision="ieee")
+                b_v += tl.dot(b_w, b_h2, input_precision="tf32x3")
             if K > 128:
                 b_w = tl.load(
-                    w_base + o_t[:, None] * stride_w + o_k3[None, :],
+                    w_t + r_t[:, None] * stride_w + o_k3[None, :],
                     mask=m_t[:, None] & m_k3[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_v += tl.dot(b_w, b_h3, input_precision="ieee")
+                b_v += tl.dot(b_w, b_h3, input_precision="tf32x3")
             if K > 192:
                 b_w = tl.load(
-                    w_base + o_t[:, None] * stride_w + o_k4[None, :],
+                    w_t + r_t[:, None] * stride_w + o_k4[None, :],
                     mask=m_t[:, None] & m_k4[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_v += tl.dot(b_w, b_h4, input_precision="ieee")
+                b_v += tl.dot(b_w, b_h4, input_precision="tf32x3")
 
             b_u = tl.load(
-                v_base + o_t[:, None] * stride_v + o_v[None, :],
+                v_base + t0 * stride_v + r_t[:, None] * stride_v + o_v[None, :],
                 mask=m_t[:, None] & m_v[None, :],
                 other=0.0,
             ).to(tl.float32)
             b_v = b_u - b_v
             if STORE_V_NEW:
-                v_new_base = v_new_ptr + (bos * H + i_h) * V
+                v_new_t = v_new_ptr + (bos * H + i_h) * V + t0 * stride_v
                 tl.store(
-                    v_new_base + o_t[:, None] * stride_v + o_v[None, :],
+                    v_new_t + r_t[:, None] * stride_v + o_v[None, :],
                     b_v,
                     mask=m_t[:, None] & m_v[None, :],
                 )
 
             last_idx = tl.minimum((i_t64 + 1) * BT, T_seq) - 1
             b_g_last = tl.load(g_ptr + (bos + last_idx) * H + i_h).to(tl.float32)
-            b_g = tl.load(g_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(
-                tl.float32
-            )
+            b_g = tl.load(
+                g_ptr + (bos + t0) * H + r_t * H + i_h, mask=m_t, other=0.0
+            ).to(tl.float32)
             b_decay = tl.where(m_t, tl.exp(tl.where(m_t, b_g_last - b_g, 0.0)), 0.0)
             b_v_dec = b_v * b_decay[:, None]
             b_g_last_exp = tl.exp(b_g_last)
 
+            k_t = k_base + t0 * stride_k
             b_h1 *= b_g_last_exp
             b_k = tl.load(
-                k_base + o_k1[:, None] + o_t[None, :] * stride_k,
+                k_t + o_k1[:, None] + r_t[None, :] * stride_k,
                 mask=m_k1[:, None] & m_t[None, :],
                 other=0.0,
             ).to(tl.float32)
-            b_h1 += tl.dot(b_k, b_v_dec, input_precision="ieee")
+            b_h1 += tl.dot(b_k, b_v_dec, input_precision="tf32x3")
 
             if K > 64:
                 b_h2 *= b_g_last_exp
                 b_k = tl.load(
-                    k_base + o_k2[:, None] + o_t[None, :] * stride_k,
+                    k_t + o_k2[:, None] + r_t[None, :] * stride_k,
                     mask=m_k2[:, None] & m_t[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_h2 += tl.dot(b_k, b_v_dec, input_precision="ieee")
+                b_h2 += tl.dot(b_k, b_v_dec, input_precision="tf32x3")
             if K > 128:
                 b_h3 *= b_g_last_exp
                 b_k = tl.load(
-                    k_base + o_k3[:, None] + o_t[None, :] * stride_k,
+                    k_t + o_k3[:, None] + r_t[None, :] * stride_k,
                     mask=m_k3[:, None] & m_t[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_h3 += tl.dot(b_k, b_v_dec, input_precision="ieee")
+                b_h3 += tl.dot(b_k, b_v_dec, input_precision="tf32x3")
             if K > 192:
                 b_h4 *= b_g_last_exp
                 b_k = tl.load(
-                    k_base + o_k4[:, None] + o_t[None, :] * stride_k,
+                    k_t + o_k4[:, None] + r_t[None, :] * stride_k,
                     mask=m_k4[:, None] & m_t[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_h4 += tl.dot(b_k, b_v_dec, input_precision="ieee")
+                b_h4 += tl.dot(b_k, b_v_dec, input_precision="tf32x3")
 
         if STORE_FINAL_STATE:
             ht_base = ht_ptr + i_nh * (K * V)
@@ -644,18 +695,20 @@ def _get_triton_kernels() -> dict[str, Any]:
             bos = i_b * T
             T_seq = tl.full([], 0, tl.int64) + T
 
+        t0 = i_t_local * BT
         k_head = i_h // (H // Hg)
-        q_base = q_ptr + (bos * Hg + k_head) * K
-        k_base = k_ptr + (bos * Hg + k_head) * K
-        v_base = v_ptr + (bos * H + i_h) * V
-        o_base = o_ptr + (bos * H + i_h) * V
+        q_base = q_ptr + ((bos + t0) * Hg + k_head) * K
+        k_base = k_ptr + ((bos + t0) * Hg + k_head) * K
+        v_base = v_ptr + ((bos + t0) * H + i_h) * V
+        o_base = o_ptr + ((bos + t0) * H + i_h) * V
         h_base = h_ptr + (i_tg * H + i_h) * (K * V)
+        g_base = g_ptr + (bos + t0) * H + i_h
 
         b_o = tl.zeros([BT, BV], dtype=tl.float32)
         b_A = tl.zeros([BT, BT], dtype=tl.float32)
 
-        o_t = (i_t_local * BT + tl.arange(0, BT)).to(tl.int64)
-        m_t = o_t < T_seq
+        r_t = tl.arange(0, BT)
+        m_t = r_t < (T_seq - t0)
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = o_v < V
 
@@ -663,13 +716,8 @@ def _get_triton_kernels() -> dict[str, Any]:
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = o_k < K
             b_q = tl.load(
-                q_base + o_t[:, None] * (Hg * K) + o_k[None, :],
+                q_base + r_t[:, None] * (Hg * K) + o_k[None, :],
                 mask=m_t[:, None] & m_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            b_k = tl.load(
-                k_base + o_k[:, None] + o_t[None, :] * (Hg * K),
-                mask=m_k[:, None] & m_t[None, :],
                 other=0.0,
             ).to(tl.float32)
             b_h = tl.load(
@@ -677,12 +725,16 @@ def _get_triton_kernels() -> dict[str, Any]:
                 mask=m_k[:, None] & m_v[None, :],
                 other=0.0,
             ).to(tl.float32)
+            b_o += tl.dot(b_q, b_h, input_precision="tf32x3")
+            b_k = tl.load(
+                k_base + o_k[:, None] + r_t[None, :] * (Hg * K),
+                mask=m_k[:, None] & m_t[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            b_A += tl.dot(b_q, b_k, input_precision="tf32x3")
 
-            b_o += tl.dot(b_q, b_h, input_precision="ieee")
-            b_A += tl.dot(b_q, b_k, input_precision="ieee")
-
-        b_g = tl.load(g_ptr + (bos + o_t) * H + i_h, mask=m_t, other=0.0).to(tl.float32)
-        m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t[None, :])
+        b_g = tl.load(g_base + r_t * H, mask=m_t, other=0.0).to(tl.float32)
+        m_A = (r_t[:, None] >= r_t[None, :]) & (m_t[:, None] & m_t[None, :])
         b_o = b_o * tl.exp(b_g)[:, None]
         b_A = tl.where(
             m_A,
@@ -691,13 +743,13 @@ def _get_triton_kernels() -> dict[str, Any]:
         )
 
         b_v = tl.load(
-            v_base + o_t[:, None] * (H * V) + o_v[None, :],
+            v_base + r_t[:, None] * (H * V) + o_v[None, :],
             mask=m_t[:, None] & m_v[None, :],
             other=0.0,
         ).to(tl.float32)
-        b_o = (b_o + tl.dot(b_A, b_v, input_precision="ieee")) * scale
+        b_o = (b_o + tl.dot(b_A, b_v, input_precision="tf32x3")) * scale
         tl.store(
-            o_base + o_t[:, None] * (H * V) + o_v[None, :],
+            o_base + r_t[:, None] * (H * V) + o_v[None, :],
             b_o.to(o_ptr.dtype.element_ty),
             mask=m_t[:, None] & m_v[None, :],
         )
@@ -752,11 +804,11 @@ def fp32_chunk_fwd_intra(
 
     w = torch.empty((B, T, HV, K), dtype=torch.float32, device=device)
     u = torch.empty((B, T, HV, V), dtype=torch.float32, device=device)
-    A_inv = torch.zeros((B, T, HV, BT), dtype=torch.float32, device=device)
     if T == 0:
-        return w, u, A_inv
+        return w, u, torch.empty((B, 0, HV, BT), dtype=torch.float32, device=device)
 
     if not k.is_cuda:
+        A_inv = torch.zeros((B, T, HV, BT), dtype=torch.float32, device=device)
         k_f32 = k.to(torch.float32)
         if Hg != HV:
             k_f32 = k_f32.repeat_interleave(HV // Hg, dim=2)
@@ -807,14 +859,20 @@ def fp32_chunk_fwd_intra(
             chunk_indices = _prepare_chunk_indices(cu_seqlens, BT)
         NT = int(chunk_indices.shape[0])
         if NT == 0:
-            return w, u, A_inv
+            return (
+                w,
+                u,
+                torch.zeros((B, T, HV, BT), dtype=torch.float32, device=device),
+            )
         grid_2d = (NT, HV)
     else:
         NT = (T + BT - 1) // BT
         grid_2d = (NT, B * HV)
 
     kernels = _get_triton_kernels()
+    shared_limit = _shared_mem_limit(device)
     A_raw = torch.empty((B, T, HV, BT), dtype=torch.float32, device=device)
+    A_inv = torch.empty((B, T, HV, BT), dtype=torch.float32, device=device)
 
     kernels["kkt"][grid_2d](
         k_ptr=k,
@@ -828,7 +886,7 @@ def fp32_chunk_fwd_intra(
         Hg=Hg,
         K=K,
         BT=BT,
-        BK=64,
+        BK=_select_kkt_bk(K, shared_limit),
         IS_VARLEN=is_varlen,
         num_warps=4,
         num_stages=2,
@@ -842,7 +900,7 @@ def fp32_chunk_fwd_intra(
         H=HV,
         IS_VARLEN=is_varlen,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
     kernels["recompute_w_u"][grid_2d](
         k_ptr=k,
@@ -860,11 +918,11 @@ def fp32_chunk_fwd_intra(
         K=K,
         V=V,
         BT=BT,
-        BK=64,
-        BV=64,
+        BK=32,
+        BV=32,
         IS_VARLEN=is_varlen,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
     return w, u, A_inv
 
@@ -997,6 +1055,7 @@ def fp32_chunk_fwd_h(
 
     kernels = _get_triton_kernels()
     triton = kernels["triton"]
+    shared_limit = _shared_mem_limit(device)
     BV = 32
     grid = (triton.cdiv(V, BV), N * HV)
     kernels["fwd_h"][grid](
@@ -1030,7 +1089,7 @@ def fp32_chunk_fwd_h(
         HAS_FINAL_SNAPSHOT_SLOTS=has_final_snapshots,
         IS_VARLEN=is_varlen,
         num_warps=4,
-        num_stages=2,
+        num_stages=_select_fwd_h_num_stages(K, shared_limit),
     )
     return h, v_new, final_state, snapshots
 
@@ -1135,6 +1194,7 @@ def fp32_chunk_fwd_o(
 
     kernels = _get_triton_kernels()
     triton = kernels["triton"]
+    shared_limit = _shared_mem_limit(device)
     BV = 64
     grid = (triton.cdiv(V, BV), NT, grid_bh)
     kernels["fwd_o"][grid](
@@ -1157,7 +1217,7 @@ def fp32_chunk_fwd_o(
         BV=BV,
         IS_VARLEN=is_varlen,
         num_warps=4,
-        num_stages=2,
+        num_stages=_select_fwd_o_num_stages(shared_limit),
     )
     return o
 

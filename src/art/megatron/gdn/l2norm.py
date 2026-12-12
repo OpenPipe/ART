@@ -81,17 +81,138 @@ def dynamic_l2norm(x: Tensor, eps: float = 1e-6) -> Tensor:
     return _DynamicL2Norm.apply(x, eps)
 
 
+_FP32_L2NORM_KERNELS: dict[str, Any] | None = None
+_TRITON_L2NORM_MAX_WIDTH = 2048
+_TRITON_L2NORM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _select_l2norm_block_rows(block_width: int) -> int:
+    if block_width <= 128:
+        return 32
+    if block_width <= 256:
+        return 16
+    if block_width <= 512:
+        return 8
+    return 1
+
+
+def _get_fp32_l2norm_kernels() -> dict[str, Any]:
+    global _FP32_L2NORM_KERNELS
+    if _FP32_L2NORM_KERNELS is not None:
+        return _FP32_L2NORM_KERNELS
+
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=["T"])
+    def _l2norm_fp32_fwd_kernel(
+        x_ptr,
+        y_ptr,
+        rstd_ptr,
+        eps,
+        T,
+        D: tl.constexpr,
+        BT: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        i_t = tl.program_id(0).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        o_d = tl.arange(0, BD)
+        m_t = o_t < T
+        m_d = o_d < D
+        mask = m_t[:, None] & m_d[None, :]
+        b_x = tl.load(x_ptr + o_t[:, None] * D + o_d[None, :], mask=mask, other=0.0).to(
+            tl.float32
+        )
+        b_rstd = tl.rsqrt(tl.sum(b_x * b_x, axis=1) + eps)
+        b_y = b_x * b_rstd[:, None]
+        tl.store(y_ptr + o_t[:, None] * D + o_d[None, :], b_y, mask=mask)
+        tl.store(rstd_ptr + o_t, b_rstd, mask=m_t)
+
+    @triton.jit(do_not_specialize=["T"])
+    def _l2norm_fp32_bwd_kernel(
+        y_ptr,
+        rstd_ptr,
+        dy_ptr,
+        dx_ptr,
+        T,
+        D: tl.constexpr,
+        BT: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        i_t = tl.program_id(0).to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        o_d = tl.arange(0, BD)
+        m_t = o_t < T
+        m_d = o_d < D
+        mask = m_t[:, None] & m_d[None, :]
+        b_y = tl.load(y_ptr + o_t[:, None] * D + o_d[None, :], mask=mask, other=0.0).to(
+            tl.float32
+        )
+        b_dy = tl.load(
+            dy_ptr + o_t[:, None] * D + o_d[None, :], mask=mask, other=0.0
+        ).to(tl.float32)
+        b_rstd = tl.load(rstd_ptr + o_t, mask=m_t, other=0.0).to(tl.float32)
+        b_dot = tl.sum(b_dy * b_y, axis=1)
+        b_dx = b_rstd[:, None] * (b_dy - b_y * b_dot[:, None])
+        tl.store(
+            dx_ptr + o_t[:, None] * D + o_d[None, :],
+            b_dx.to(dx_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    _FP32_L2NORM_KERNELS = {
+        "triton": triton,
+        "fwd": _l2norm_fp32_fwd_kernel,
+        "bwd": _l2norm_fp32_bwd_kernel,
+    }
+    return _FP32_L2NORM_KERNELS
+
+
 class _DynamicL2NormFp32(torch.autograd.Function):
     """Exact IEEE-754 FP32 L2-normalization preserving full mantissa for FP32 GDN."""
 
     @staticmethod
     def forward(ctx: Any, x: Tensor, eps: float) -> Tensor:
         ctx.input_dtype = x.dtype
+        ctx.input_shape = x.shape
         if x.numel() == 0:
+            ctx.used_triton = False
             empty_y = x.new_empty(x.shape, dtype=torch.float32)
             empty_r = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
             ctx.save_for_backward(empty_y, empty_r)
             return empty_y
+
+        width = int(x.shape[-1])
+        if (
+            x.is_cuda
+            and width <= _TRITON_L2NORM_MAX_WIDTH
+            and x.dtype in _TRITON_L2NORM_DTYPES
+        ):
+            kernels = _get_fp32_l2norm_kernels()
+            triton = kernels["triton"]
+            x_flat = x.contiguous().view(-1, width)
+            rows = int(x_flat.shape[0])
+            block_width = triton.next_power_of_2(width)
+            block_rows = _select_l2norm_block_rows(block_width)
+            y_flat = torch.empty((rows, width), dtype=torch.float32, device=x.device)
+            rstd = torch.empty((rows,), dtype=torch.float32, device=x.device)
+            kernels["fwd"][(triton.cdiv(rows, block_rows),)](
+                x_ptr=x_flat,
+                y_ptr=y_flat,
+                rstd_ptr=rstd,
+                eps=float(eps),
+                T=rows,
+                D=width,
+                BT=block_rows,
+                BD=block_width,
+                num_warps=4,
+            )
+            ctx.used_triton = True
+            ctx.save_for_backward(y_flat, rstd)
+            return y_flat.view(x.shape)
+
+        ctx.used_triton = False
         x_f32 = x.to(torch.float32)
         rstd = torch.rsqrt((x_f32 * x_f32).sum(dim=-1, keepdim=True) + float(eps))
         y_f32 = x_f32 * rstd
@@ -104,6 +225,29 @@ class _DynamicL2NormFp32(torch.autograd.Function):
         y_f32, rstd = ctx.saved_tensors
         if y_f32.numel() == 0:
             return dy.to(dtype=ctx.input_dtype), None
+        if ctx.used_triton:
+            kernels = _get_fp32_l2norm_kernels()
+            triton = kernels["triton"]
+            rows, width = int(y_f32.shape[0]), int(y_f32.shape[1])
+            dy_flat = dy.contiguous().view(rows, width)
+            block_width = triton.next_power_of_2(width)
+            block_rows = _select_l2norm_block_rows(block_width)
+            dx_flat = torch.empty(
+                (rows, width), dtype=ctx.input_dtype, device=y_f32.device
+            )
+            kernels["bwd"][(triton.cdiv(rows, block_rows),)](
+                y_ptr=y_f32,
+                rstd_ptr=rstd,
+                dy_ptr=dy_flat,
+                dx_ptr=dx_flat,
+                T=rows,
+                D=width,
+                BT=block_rows,
+                BD=block_width,
+                num_warps=4,
+            )
+            return dx_flat.view(ctx.input_shape), None
+
         dy_f32 = dy.to(torch.float32)
         dot = (dy_f32 * y_f32).sum(dim=-1, keepdim=True)
         dx_f32 = rstd * (dy_f32 - y_f32 * dot)
