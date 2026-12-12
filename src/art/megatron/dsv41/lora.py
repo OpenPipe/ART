@@ -842,7 +842,6 @@ def apply_dsv41_megatron_lora(
     by `dsv41_to_vllm_lora_tensors` and Stark's `peft_codec.py`).
     """
     from art.megatron.lora import (
-        GRAD_SYNC_OP_NONE,
         GRAD_SYNC_OP_SUM,
         TP_DEFAULT_GRAD_SYNC_DOMAIN,
         LoRA,
@@ -1009,87 +1008,20 @@ def apply_dsv41_megatron_lora(
                     experts, fc1_lora.gate_lora, fc1_lora.up_lora, fc2_lora.lora
                 )
 
-        # Unembed (`lm_head`) with active forward hook (TP-safe, matching `glm53/lora.py`).
-        output_layer = getattr(lang, "output_layer", None)
-        if _target_enabled(target_modules, "lm_head") and output_layer is not None:
-            weight = getattr(output_layer, "weight", None)
-            if (
-                isinstance(weight, Tensor)
-                and weight.ndim == 2
-                and not hasattr(output_layer, "_stark_unembed")
-                and not hasattr(output_layer, "lm_head_lora")
-            ):
-                tp_group = getattr(output_layer, "tp_group", None)
-                tp_size = (
-                    int(tp_group.size())
-                    if tp_group is not None and hasattr(tp_group, "size")
-                    else 1
-                )
-                a_spec = LoRAParallelSpec(
-                    shard_domain="tp",
-                    sharded=False,
-                    shard_dim=None,
-                    grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-                    grad_sync_op=(
-                        GRAD_SYNC_OP_SUM if tp_size > 1 else GRAD_SYNC_OP_NONE
-                    ),
-                )
-                b_spec = LoRAParallelSpec(
-                    shard_domain="tp",
-                    sharded=tp_size > 1,
-                    shard_dim=-1 if tp_size > 1 else None,
-                    grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-                    grad_sync_op=GRAD_SYNC_OP_NONE,
-                )
-                output_layer.lm_head_lora = LoRA(
-                    adapter_model_prefix=_lm_head_prefix(
-                        language_model_only=language_model_only
-                    ),
-                    in_features=int(weight.shape[1]),
-                    out_features=int(weight.shape[0]),
-                    rank=rank,
-                    alpha=alpha,
-                    dtype=weight.dtype,
-                    device=weight.device,
-                    a_parallel_spec=a_spec,
-                    b_parallel_spec=b_spec,
-                    allreduce=True,
-                    lora_layout=layout,
-                )
+    if _target_enabled(target_modules, "lm_head"):
+        from art.megatron.lm_head_lora import apply_lm_head_lora
 
-                def _lm_head_hook(
-                    module: Any,
-                    args: tuple[Any, ...],
-                    result: Any,
-                    _tp_group: Any = tp_group,
-                    _tp_size: int = tp_size,
-                ) -> Any:
-                    lora_mod = getattr(module, "lm_head_lora", None)
-                    if lora_mod is None or not args:
-                        return result
-                    inp = args[0]
-                    if _tp_size > 1 and _tp_group is not None:
-                        from megatron.core.tensor_parallel.mappings import (
-                            copy_to_tensor_model_parallel_region,
-                            gather_from_sequence_parallel_region,
-                        )
+        apply_lm_head_lora(
+            model_chunks,
+            rank=rank,
+            alpha=alpha,
+            lora_layout=layout,
+            adapter_model_prefix=_lm_head_prefix(
+                language_model_only=language_model_only
+            ),
+        )
 
-                        if bool(getattr(module, "sequence_parallel", False)):
-                            inp = gather_from_sequence_parallel_region(
-                                inp, group=_tp_group
-                            )
-                        else:
-                            inp = copy_to_tensor_model_parallel_region(
-                                inp, group=_tp_group
-                            )
-                    delta = lora_mod(inp)
-                    if isinstance(result, tuple):
-                        logits, bias = result
-                        return logits + delta.to(dtype=logits.dtype), bias
-                    return result + delta.to(dtype=result.dtype)
-
-                output_layer.register_forward_hook(_lm_head_hook)
-
+    for chunk in model_chunks:
         for module in chunk.modules():
             if isinstance(module, LoRA):
                 module.lora_layout = layout
