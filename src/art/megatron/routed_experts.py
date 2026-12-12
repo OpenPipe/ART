@@ -388,21 +388,34 @@ def _resolve_route_layer_map(
 ) -> dict[int, int]:
     """Map router target layer indices into axis-1 indices of ``routes``.
 
-    Unambiguously accepts both:
+    Looped routers index the full visit schedule directly. Pass the global
+    visit count as ``total_layers`` if the bindings omit the last visit.
+
+    Physical-layer routers accept both:
       - Full-layer-indexed routes: ``routes.shape[1] == total_layers``
         (indexed directly by ``layer_number - 1``).
       - MoE-only compacted routes: ``routes.shape[1] == len(moe_layers)``
         (mapped in ascending global half-layer order, e.g. ``23`` for
         Nemotron-3.5-Lightning and ``40`` for Nemotron-3.5-Super-VL).
     """
-    inferred_total = _inferred_total_layers(bindings, total_layers)
-    moe_layers = _global_moe_layer_indices(bindings, inferred_total)
-
     all_targets = [
         target_idx
         for router, layer in bindings
         for target_idx in _router_target_indices(router, layer)
     ]
+    if any(
+        getattr(router, "_art_route_visit_indices", None) is not None
+        for router, _ in bindings
+    ):
+        # Looped routers address the replay tensor by execution visit. Physical
+        # num_layers and moe_layer_freq cannot describe or compact that axis.
+        inferred_total = (
+            total_layers if total_layers is not None else max(all_targets) + 1
+        )
+        moe_layers = ()
+    else:
+        inferred_total = _inferred_total_layers(bindings, total_layers)
+        moe_layers = _global_moe_layer_indices(bindings, inferred_total)
 
     if inferred_total is not None and route_layers == inferred_total:
         layer_map: dict[int, int] = {}
@@ -464,7 +477,7 @@ def _resolve_route_layer_map(
 def validate_routes(
     routes: torch.Tensor,
     length: int,
-    layers: int,
+    layers: int | None,
     bindings,
     *,
     reference_prefix: tuple[torch.Tensor, int] | None = None,
@@ -577,7 +590,9 @@ def validate_routes(
     return owned
 
 
-def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext | None:
+def prepare_routes(
+    items, packed, prepared, bindings, device, *, total_layers: int | None = None
+) -> RoutingContext | None:
     if not items or items[0].routed_experts is None:
         return None
     from .routing_replay import MoeRoutingReplayController
@@ -592,7 +607,7 @@ def prepare_routes(items, packed, prepared, bindings, device) -> RoutingContext 
     if len({segment.dtype for segment in segments}) > 1:
         segments = [segment.to(dtype=torch.int64) for segment in segments]
     routes = torch.cat(segments, dim=0)
-    layer_map = _resolve_route_layer_map(int(routes.shape[1]), None, bindings)
+    layer_map = _resolve_route_layer_map(int(routes.shape[1]), total_layers, bindings)
     uid_sets = _routing_replay_token_uid_sets(
         prepared.token_uids
         if prepared.token_uids is not None

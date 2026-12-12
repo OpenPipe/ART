@@ -58,6 +58,27 @@ def test_replay_uses_all_model_layers_and_owns_input_snapshot():
     assert owned[:, 1].tolist() == [[1, 2], [2, 3]]
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_sharded_replay_uses_global_moe_frequency_and_negative_indices(compact):
+    # This rank owns the last two of three global MoE layers.
+    bindings = [(router(layers=6), layer) for layer in (3, -1)]
+    for binding, _ in bindings:
+        binding.config.moe_layer_freq = [0, 1, 0, 1, 0, 1]
+    routes = torch.tensor([[[0], [1], [0], [2], [0], [3]]])
+    if compact:
+        routes = routes[:, 1::2]
+    owned = validate_routes(routes, 1, 6, bindings)
+    ctx = prepare_routes(
+        [SimpleNamespace(routed_experts=owned)],
+        prefix_tree_pack([torch.tensor([1])], max_depth=2),
+        SimpleNamespace(token_uids=None, attention_state=None),
+        bindings,
+        "cpu",
+    )
+    assert ctx is not None and ctx.visit_targets is None
+    assert [ctx.targets[id(r)]["attention"].item() for r, _ in bindings] == [2, 3]
+
+
 def test_forward_routes_align_with_inputs_without_shift_and_group_separately():
     rank = TrainerRank.__new__(TrainerRank)
     rank.runtime = SimpleNamespace(provider=SimpleNamespace(num_layers=1))
