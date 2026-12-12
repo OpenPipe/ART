@@ -223,6 +223,18 @@ def _is_shared_outer_config(adapter_config: dict[str, Any]) -> bool:
     return False
 
 
+def _validate_expert_axis(
+    tensor: torch.Tensor, *, key: str, experts: int, outer: bool
+) -> None:
+    # Only up.A and down.B can be shared across experts.
+    if outer and (tensor.ndim == 2 or (tensor.ndim == 3 and tensor.shape[0] == 1)):
+        return
+    if tensor.ndim != 3 or tensor.shape[0] != experts:
+        raise ValueError(
+            f"{key}: expected all {experts} routed experts, got shape {tuple(tensor.shape)}"
+        )
+
+
 def _maybe_fold_shared_outer(
     tensor: torch.Tensor,
     *,
@@ -232,8 +244,12 @@ def _maybe_fold_shared_outer(
         return tensor.unsqueeze(0).contiguous()
     if tensor.shape[0] <= 1:
         return tensor.contiguous()
-    if shared_outer or bool(torch.equal(tensor, tensor[:1].expand_as(tensor))):
+    if torch.equal(tensor, tensor[:1].expand_as(tensor)):
         return tensor[:1].contiguous()
+    if shared_outer:
+        raise ValueError(
+            "Cannot fold distinct Nemotron-H expert weights into a shared outer factor"
+        )
     return tensor.contiguous()
 
 
@@ -287,6 +303,14 @@ _PACKED_EXPERT_LORA_SLOTS = tuple(
     for projection in ("up_proj", "down_proj")
     for lora in ("lora_A", "lora_B")
 )
+
+
+# vLLM pads the unused w3 slot for non-gated MoE, but pack_moe still needs
+# complete w1 and w2 factors for every routed expert.
+_EXPERT_FACTORS = {
+    (slot.source_projection, slot.source_lora) for slot in _PACKED_EXPERT_LORA_SLOTS
+}
+_EXPERT_ERROR = "Nemotron-H vLLM export requires both up_proj and down_proj with LoRA A and B factors"
 
 
 def _unpack_packed_3d_or_2d(
@@ -353,6 +377,20 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in compact_groups.items():
+        if entries.keys() != {
+            ("shared", "up_proj", "lora_A"),
+            ("stacked", "up_proj", "lora_B"),
+            ("stacked", "down_proj", "lora_A"),
+            ("shared", "down_proj", "lora_B"),
+        }:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
+        for (storage, proj, factor), tensor in entries.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{storage}.{proj}.{factor}",
+                experts=experts,
+                outer=storage == "shared",
+            )
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -393,70 +431,56 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in packed_groups.items():
+        if entries.keys() != _EXPERT_FACTORS:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
-        raw_w1_a = _unpack_packed_3d_or_2d(
-            entries[("up_proj", "lora_A")],
-            key=f"{prefix}.up_proj.lora_A.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=True,
-        )
-        raw_w2_a = _unpack_packed_3d_or_2d(
-            entries[("down_proj", "lora_A")],
-            key=f"{prefix}.down_proj.lora_A.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=True,
-        )
-        raw_w1_b = _unpack_packed_3d_or_2d(
-            entries[("up_proj", "lora_B")],
-            key=f"{prefix}.up_proj.lora_B.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=False,
-        )
-        raw_w2_b = _unpack_packed_3d_or_2d(
-            entries[("down_proj", "lora_B")],
-            key=f"{prefix}.down_proj.lora_B.weight",
-            experts=experts,
-            rank=rank,
-            is_lora_a=False,
-        )
-        w1_b = _trim_expert_intermediate(
-            raw_w1_b, dim=1, logical=logical, internal=internal
-        )
-        w2_a = _trim_expert_intermediate(
-            raw_w2_a, dim=2, logical=logical, internal=internal
-        )
+        unpacked = {
+            (proj, factor): _unpack_packed_3d_or_2d(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}.weight",
+                experts=experts,
+                rank=rank,
+                is_lora_a=factor == "lora_A",
+            )
+            for (proj, factor), tensor in entries.items()
+        }
+        outer = {("up_proj", "lora_A"), ("down_proj", "lora_B")}
+        for (proj, factor), tensor in unpacked.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}",
+                experts=experts,
+                outer=(proj, factor) in outer,
+            )
         is_packed_shared_outer = shared_outer or (
-            experts > 1 and (int(raw_w1_a.shape[0]) == 1 or int(raw_w2_b.shape[0]) == 1)
+            experts > 1
+            and any(
+                key in outer and tensor.shape[0] == 1
+                for key, tensor in unpacked.items()
+            )
         )
-        if is_packed_shared_outer:
-            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = _maybe_fold_shared_outer(
-                raw_w1_a, shared_outer=True
-            )
-            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = w1_b
-            transformed[f"{vllm_prefix}.w2.lora_A.weight"] = w2_a
-            transformed[f"{vllm_prefix}.w2.lora_B.weight"] = _maybe_fold_shared_outer(
-                raw_w2_b, shared_outer=True
-            )
-            emitted_3d = True
-        else:
-            for expert in range(int(w1_b.shape[0])):
-                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_A.weight"] = raw_w1_a[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.up_proj.lora_B.weight"] = w1_b[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_A.weight"] = w2_a[
-                    expert
-                ].contiguous()
-                transformed[f"{vllm_prefix}.{expert}.down_proj.lora_B.weight"] = (
-                    raw_w2_b[expert].contiguous()
-                )
+        for proj, slot in (("up_proj", "w1"), ("down_proj", "w2")):
+            for factor in ("lora_A", "lora_B"):
+                value = unpacked[proj, factor]
+                if (proj, factor) not in outer:
+                    value = _trim_expert_intermediate(
+                        value,
+                        dim=1 if proj == "up_proj" else 2,
+                        logical=logical,
+                        internal=internal,
+                    )
+                elif is_packed_shared_outer:
+                    value = _maybe_fold_shared_outer(value, shared_outer=True)
+                if is_packed_shared_outer:
+                    transformed[f"{vllm_prefix}.{slot}.{factor}.weight"] = value
+                    emitted_3d = True
+                else:
+                    for expert, matrix in enumerate(value.unbind(0)):
+                        transformed[
+                            f"{vllm_prefix}.{expert}.{proj}.{factor}.weight"
+                        ] = matrix.contiguous()
 
     # 3. Per-expert ART keys: `.mixer.experts.{e}.{up_proj,down_proj}.lora_{A,B}.weight`
     per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
@@ -471,25 +495,25 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, experts_map in per_expert.items():
+        if experts_map.keys() != set(range(experts)):
+            raise ValueError(f"{prefix}: expected all {experts} routed experts")
+        for expert, factors in experts_map.items():
+            if factors.keys() != _EXPERT_FACTORS:
+                raise ValueError(f"{prefix}.{expert}: {_EXPERT_ERROR}")
         vllm_prefix = _to_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
         if shared_outer:
-            num_experts = max(experts_map) + 1
-            if len(experts_map) != num_experts:
-                raise RuntimeError(
-                    f"Missing experts in Nemotron-H LoRA block: {prefix}"
-                )
             w1_a = _maybe_fold_shared_outer(
                 torch.stack(
-                    [experts_map[e][("up_proj", "lora_A")] for e in range(num_experts)],
+                    [experts_map[e][("up_proj", "lora_A")] for e in range(experts)],
                     dim=0,
                 ),
                 shared_outer=True,
             )
             w1_b = _trim_expert_intermediate(
                 torch.stack(
-                    [experts_map[e][("up_proj", "lora_B")] for e in range(num_experts)],
+                    [experts_map[e][("up_proj", "lora_B")] for e in range(experts)],
                     dim=0,
                 ),
                 dim=1,
@@ -498,10 +522,7 @@ def _nemotron_to_vllm_lora_tensors(
             )
             w2_a = _trim_expert_intermediate(
                 torch.stack(
-                    [
-                        experts_map[e][("down_proj", "lora_A")]
-                        for e in range(num_experts)
-                    ],
+                    [experts_map[e][("down_proj", "lora_A")] for e in range(experts)],
                     dim=0,
                 ),
                 dim=2,
@@ -510,10 +531,7 @@ def _nemotron_to_vllm_lora_tensors(
             )
             w2_b = _maybe_fold_shared_outer(
                 torch.stack(
-                    [
-                        experts_map[e][("down_proj", "lora_B")]
-                        for e in range(num_experts)
-                    ],
+                    [experts_map[e][("down_proj", "lora_B")] for e in range(experts)],
                     dim=0,
                 ),
                 shared_outer=True,
@@ -557,6 +575,20 @@ def _nemotron_to_vllm_lora_tensors(
             used_keys.add(key)
 
     for prefix, entries in vllm_3d_groups.items():
+        if entries.keys() != {
+            ("w1", "lora_A"),
+            ("w1", "lora_B"),
+            ("w2", "lora_A"),
+            ("w2", "lora_B"),
+        }:
+            raise ValueError(f"{prefix}: {_EXPERT_ERROR}")
+        for (proj, factor), tensor in entries.items():
+            _validate_expert_axis(
+                tensor,
+                key=f"{prefix}.{proj}.{factor}",
+                experts=experts,
+                outer=(proj, factor) in {("w1", "lora_A"), ("w2", "lora_B")},
+            )
         art_prefix = _from_vllm_key(
             prefix, layer_prefix=layer_prefix, lm_head_prefix=lm_head_prefix
         )
@@ -1389,6 +1421,13 @@ class NemotronHHandler(DefaultMoeHandler):
         alpha: int,
         lora_layout: LoraLayout | None = None,
     ) -> None:
+        # "experts" selects both routed projections regardless of layout.
+        targets = set(target_modules)
+        if "experts" not in targets and ("up_proj" in targets) != (
+            "down_proj" in targets
+        ):
+            raise ValueError(_EXPERT_ERROR)
+
         from megatron.core.ssm.mamba_layer import MambaLayer
         from megatron.core.transformer.transformer_layer import (
             MoETransformerLayer,
@@ -1408,7 +1447,6 @@ class NemotronHHandler(DefaultMoeHandler):
         inner = heads * int(provider.mamba_head_dim)
         state = int(provider.mamba_num_groups) * int(provider.mamba_state_dim)
         components = (inner, inner, state, state, heads)
-        targets = set(target_modules)
         for chunk in model_chunks:
             for module in chunk.modules():
                 if not isinstance(module, (MambaLayer, TransformerLayer)):

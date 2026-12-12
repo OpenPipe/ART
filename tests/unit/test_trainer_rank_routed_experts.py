@@ -97,6 +97,83 @@ def test_forward_routes_align_with_inputs_without_shift_and_group_separately():
     assert [indices for _key, indices in groups] == [(0, 2), (1,)]
 
 
+def test_group_compact_and_full_routes_separately():
+    rank = TrainerRank.__new__(TrainerRank)
+    rank._resolve_slot_ref = lambda *_args, **_kwargs: None
+    requests = [
+        ForwardInput(
+            input_tokens=torch.arange(length),
+            routed_experts=torch.zeros(length, width, 1, dtype=torch.long),
+            hidden_states=True,
+        )
+        for length, width in [(2, 23), (2, 52), (3, 23)]
+    ]
+    groups = rank._group_active_request_indices(requests, ensure_slots=False)
+    assert [indices for _, indices in groups] == [(0, 2), (1,)]
+
+
+@pytest.mark.parametrize("items", [[], [SimpleNamespace(routed_experts=None)]])
+def test_prepare_routes_skips_unrouted_waves(items):
+    assert prepare_routes(items, None, None, (), "cpu") is None
+
+
+@pytest.mark.parametrize("width, expected", [(4, 3), (2, 1)])
+def test_prepare_routes_infers_full_and_compact_layers_for_fused_waves(width, expected):
+    binding = router(layers=4)
+    binding.config.moe_layer_freq = [0, 1, 0, 1]
+    tokens = torch.tensor([1, 2])
+    item = SimpleNamespace(
+        routed_experts=torch.arange(width).view(1, width, 1).expand(2, width, 1)
+    )
+    prepared = SimpleNamespace(token_uids=torch.tensor([[0, 1]]), attention_state=None)
+    # Stark's fused-wave engine only has the local router on this pipeline stage.
+    context = prepare_routes(
+        [item], prefix_tree_pack([tokens], max_depth=2), prepared, [(binding, 3)], "cpu"
+    )
+    assert context is not None
+    assert context.targets[id(binding)]["attention"].tolist() == [
+        [expected],
+        [expected],
+    ]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_looped_replay_indexes_logical_visits_on_a_partial_pipeline_stage(explicit):
+    rank = TrainerRank.__new__(TrainerRank)
+    rank.runtime = SimpleNamespace(
+        provider=SimpleNamespace(num_layers=4, art_num_route_layers=6)
+    )
+    binding = router(layers=4, num_moe_experts=8)
+    binding.config.moe_layer_freq = [1] * 4
+    if not explicit:
+        # Stark calls prepare_routes with five arguments. Only the router
+        # config exposes the global visit count on this partial stage.
+        binding.config.art_num_route_layers = 6
+    binding._art_route_visit_indices = (2, 4)
+    rank._routing_bindings = [(binding, 2)]
+    tokens = torch.tensor([1, 2])
+    item = rank._forward_item(
+        ForwardInput(
+            input_tokens=tokens,
+            routed_experts=torch.arange(6).view(1, 6, 1).expand(2, 6, 1),
+            hidden_states=True,
+        )
+    )
+    prepared = SimpleNamespace(token_uids=torch.tensor([[0, 1]]), attention_state=None)
+    context = prepare_routes(
+        [item],
+        prefix_tree_pack([tokens], max_depth=2),
+        prepared,
+        rank._routing_bindings,
+        "cpu",
+        **({"total_layers": rank._num_route_layers()} if explicit else {}),
+    )
+    assert context is not None and context.visit_targets is not None
+    visits = context.visit_targets[id(binding)]
+    assert visits[2]["attention"].tolist() == [[2], [2]]
+    assert visits[4]["attention"].tolist() == [[4], [4]]
+
+
 def test_prefix_routes_use_reference_sequence_and_cp_padding_is_explicit():
     tokens = [torch.tensor([1, 2, 3]), torch.tensor([1, 2, 4])]
     routes = [torch.tensor([[[0]], [[1]], [[2]]]), torch.tensor([[[2]], [[3]], [[3]]])]
@@ -112,7 +189,9 @@ def test_prefix_routes_use_reference_sequence_and_cp_padding_is_explicit():
             gdn_execution_plan=SimpleNamespace(gdn_token_indices=[3, 0, 1])
         ),
     )
-    context = prepare_routes(items, packed, prepared, [(binding, 0)], "cpu")
+    context = prepare_routes(
+        items, packed, prepared, [(binding, 0)], "cpu", total_layers=1
+    )
     assert context is not None
     assert context.targets[id(binding)]["attention"].flatten().tolist() == [
         2,
@@ -467,7 +546,9 @@ def test_prepare_routes_compact_dtypes_emit_exact_int64_targets():
         for t, r in zip(tokens, u8_routes)
     ]
     binding_u8 = router(topk=2, num_moe_experts=256)
-    ctx_u8 = prepare_routes(u8_items, packed, prepared, [(binding_u8, 0)], "cpu")
+    ctx_u8 = prepare_routes(
+        u8_items, packed, prepared, [(binding_u8, 0)], "cpu", total_layers=1
+    )
     assert ctx_u8 is not None
     attn_u8 = ctx_u8.targets[id(binding_u8)]["attention"]
     gdn_u8 = ctx_u8.targets[id(binding_u8)]["gdn"]
@@ -489,7 +570,9 @@ def test_prepare_routes_compact_dtypes_emit_exact_int64_targets():
             for t, r in zip(tokens, route_pair)
         ]
         binding_u16 = router(topk=2, num_moe_experts=65535)
-        ctx = prepare_routes(items, packed, prepared, [(binding_u16, 0)], "cpu")
+        ctx = prepare_routes(
+            items, packed, prepared, [(binding_u16, 0)], "cpu", total_layers=1
+        )
         assert ctx is not None
         attn = ctx.targets[id(binding_u16)]["attention"]
         gdn = ctx.targets[id(binding_u16)]["gdn"]

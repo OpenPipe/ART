@@ -389,7 +389,8 @@ def _resolve_route_layer_map(
     """Map router target layer indices into axis-1 indices of ``routes``.
 
     Looped routers index the full visit schedule directly. Pass the global
-    visit count as ``total_layers`` if the bindings omit the last visit.
+    visit count as ``total_layers`` or on the router config if the bindings
+    omit the last visit.
 
     Physical-layer routers accept both:
       - Full-layer-indexed routes: ``routes.shape[1] == total_layers``
@@ -409,9 +410,19 @@ def _resolve_route_layer_map(
     ):
         # Looped routers address the replay tensor by execution visit. Physical
         # num_layers and moe_layer_freq cannot describe or compact that axis.
-        inferred_total = (
-            total_layers if total_layers is not None else max(all_targets) + 1
-        )
+        inferred_total = total_layers
+        if inferred_total is None:
+            # Stark's five-argument call may only see a partial pipeline stage.
+            # Standalone callers with the full schedule can use the last visit.
+            for router, _ in bindings:
+                visits = getattr(
+                    getattr(router, "config", None), "art_num_route_layers", None
+                )
+                if isinstance(visits, int) and visits > 0:
+                    inferred_total = visits
+                    break
+            else:
+                inferred_total = max(all_targets) + 1
         moe_layers = ()
     else:
         inferred_total = _inferred_total_layers(bindings, total_layers)
@@ -593,6 +604,11 @@ def validate_routes(
 def prepare_routes(
     items, packed, prepared, bindings, device, *, total_layers: int | None = None
 ) -> RoutingContext | None:
+    """Prepare replay using logical visits when supplied.
+
+    Looped routers use the configured visit count or the full visit schedule
+    when the caller omits the count. Physical routers retain MoE compaction.
+    """
     if not items or items[0].routed_experts is None:
         return None
     from .routing_replay import MoeRoutingReplayController

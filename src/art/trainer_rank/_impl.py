@@ -4030,7 +4030,7 @@ class TrainerRank:
     ) -> tuple[tuple[tuple["LoRASlotRef | None", bool], tuple[int, ...]], ...]:
         if ensure_slots:
             self._ensure_checkpoint_slots_for(requests, checkpoint=checkpoint)
-        groups: dict[tuple[LoRASlotRef | None, bool, bool], list[int]] = {}
+        groups: dict[tuple[LoRASlotRef | None, bool, torch.Size | None], list[int]] = {}
         for index, request in enumerate(requests):
             if (
                 request.target_tokens is not None
@@ -4046,13 +4046,16 @@ class TrainerRank:
                             if request.no_grad is None
                             else not request.no_grad
                         ),
-                        request.routed_experts is not None,
+                        # Packed segments concatenate on the token axis only.
+                        request.routed_experts.shape[1:]
+                        if request.routed_experts is not None
+                        else None,
                     ),
                     [],
                 ).append(index)
         return tuple(
             ((slot, grad), tuple(indices))
-            for (slot, grad, _routed), indices in groups.items()
+            for (slot, grad, _route_shape), indices in groups.items()
         )
 
     @_backward_region
@@ -4334,16 +4337,16 @@ class TrainerRank:
                             use_routes,
                         )
 
-                        routes = prepare_routes(
-                            group.items,
-                            group.packed,
-                            prepared,
-                            getattr(self, "_routing_bindings", ()),
-                            self.device,
-                            total_layers=getattr(
-                                self.runtime.provider, "art_num_route_layers", None
-                            ),
-                        )
+                        routes = None
+                        if group.items and group.items[0].routed_experts is not None:
+                            routes = prepare_routes(
+                                group.items,
+                                group.packed,
+                                prepared,
+                                self._routing_bindings,
+                                self.device,
+                                total_layers=self._num_route_layers(),
+                            )
                         with use_routes(routes):
                             item_outputs = self._forward_packed(group.items, prepared)
                     item_outputs = [
@@ -4987,6 +4990,13 @@ class TrainerRank:
         )
         return bool(value.item())
 
+    def _num_route_layers(self) -> int:
+        # Looped models index replay by logical visits, even on partial PP stages.
+        provider = self.runtime.provider
+        return int(
+            getattr(provider, "art_num_route_layers", None) or provider.num_layers
+        )
+
     def _forward_item(self, request: AnyForwardInput) -> _ForwardItem:
         if request.top_k is not None:
             _validate_top_k(request.top_k, _language_model(self.runtime.model[0]))
@@ -5038,14 +5048,10 @@ class TrainerRank:
             validate_kwargs = (
                 {"reference_prefix": ref_prefix} if ref_prefix is not None else {}
             )
-            num_route_layers = int(
-                getattr(self.runtime.provider, "art_num_route_layers", None)
-                or self.runtime.provider.num_layers
-            )
             routes = validate_routes(
                 routes,
                 int(input_ids.numel()),
-                num_route_layers,
+                self._num_route_layers(),
                 self._routing_bindings,
                 **validate_kwargs,
             )
