@@ -26,6 +26,12 @@ QWEN4_SELECTIVE_AC_ENV = "ART_QWEN4_SELECTIVE_AC"
 # Minimum CP-local tokens before "auto" selective AC skips recompute (guards
 # tiny shapes against slope distortion while still joining MP MAX reduction).
 _QWEN4_SELECTIVE_AC_AUTO_MIN_CP_TOKENS = 512
+# Target global packed context horizon divided by cp_size (131K @ CP<=4,
+# 262K @ CP>=8 -> 32,768 tok/GPU on 4x/8xH200) to cap per-token activation
+# slope so TrainerRank's linear memory planner (fit_points/predict) never
+# over-predicts OOM at 65K/131K/262K or sees a non-monotone peak at 35K.
+_QWEN4_SELECTIVE_AC_SLOPE_HORIZON_131K = 131072
+_QWEN4_SELECTIVE_AC_SLOPE_HORIZON_262K = 262144
 # Guarantee >= 18 GiB free NVML HBM headroom at every length up to 131K/4xH200
 # and 262K/8xH200 (22 GiB min floor + 16% GPU fraction covers allocator reserve).
 _QWEN4_SELECTIVE_AC_MIN_SAFETY_BYTES = 22 * (1024**3)
@@ -355,32 +361,28 @@ def resolve_qwen4_selective_ac_plan(
     if cp_tokens < _QWEN4_SELECTIVE_AC_AUTO_MIN_CP_TOKENS:
         local_level = 0
     else:
+        cp_size = max(1, int(getattr(cfg, "context_parallel_size", 1) or 1))
         etp_size = max(
             1, int(getattr(cfg, "expert_tensor_parallel_size", None) or tp_size or 1)
         )
         fused_hc = qwen4_fused_hc_enabled()
-        mlp_only_bytes = [
-            max(
-                1,
-                cp_tokens
-                * _estimate_qwen4_layer_activation_bytes_per_cp_tok(
-                    cfg=cfg,
-                    is_qsa=layer_is_qsa[i],
-                    has_ple=layer_has_ple[i],
-                    tp_size=tp_size,
-                    etp_size=etp_size,
-                    sequence_parallel=sp,
-                    fused_hc=fused_hc,
-                    mlp_checkpointed=True,
-                ),
+        mlp_only_per_tok = [
+            _estimate_qwen4_layer_activation_bytes_per_cp_tok(
+                cfg=cfg,
+                is_qsa=layer_is_qsa[i],
+                has_ple=layer_has_ple[i],
+                tp_size=tp_size,
+                etp_size=etp_size,
+                sequence_parallel=sp,
+                fused_hc=fused_hc,
+                mlp_checkpointed=True,
             )
             for i in range(num_layers)
         ]
-        full_layer_bytes = [
+        full_layer_per_tok = [
             max(
-                mlp_only_bytes[i],
-                cp_tokens
-                * _estimate_qwen4_layer_activation_bytes_per_cp_tok(
+                mlp_only_per_tok[i],
+                _estimate_qwen4_layer_activation_bytes_per_cp_tok(
                     cfg=cfg,
                     is_qsa=layer_is_qsa[i],
                     has_ple=layer_has_ple[i],
@@ -393,9 +395,6 @@ def resolve_qwen4_selective_ac_plan(
             )
             for i in range(num_layers)
         ]
-        mlp_extra_bytes = [
-            max(0, full_layer_bytes[i] - mlp_only_bytes[i]) for i in range(num_layers)
-        ]
 
         avail_bytes, total_bytes = _available_cuda_hbm(device)
         safety_margin = max(
@@ -405,42 +404,64 @@ def resolve_qwen4_selective_ac_plan(
         local_vocab = max(
             1, int(getattr(cfg, "qwen4_vocab_size", 248320) or 248320) // tp_size
         )
-        # Transient baseline peak above static pre-forward HBM:
-        # chunked fp32 logits + loss scratch + HybridEP/active-layer workspace + reserve.
-        transient_reserve = (
-            min(cp_tokens, 8192) * local_vocab * 4
-            + cp_tokens * local_vocab
-            + cp_tokens * 1_050_000
-            + 2 * (1024**3)
-        )
-        base_budget = max(0, avail_bytes - safety_margin - transient_reserve)
 
-        if not r3_recompute and sum(full_layer_bytes) <= base_budget:
-            local_level = 2 * num_layers
-        else:
+        def _plan_upgrade_level(plan_tokens: int) -> int:
+            mlp_only_bytes = [
+                max(1, plan_tokens * per_tok) for per_tok in mlp_only_per_tok
+            ]
+            full_layer_bytes = [
+                max(mlp_only_bytes[i], plan_tokens * full_layer_per_tok[i])
+                for i in range(num_layers)
+            ]
+            mlp_extra_bytes = [
+                max(0, full_layer_bytes[i] - mlp_only_bytes[i])
+                for i in range(num_layers)
+            ]
+            # Transient baseline peak above static pre-forward HBM:
+            # chunked fp32 logits + loss scratch + HybridEP/active-layer workspace + reserve.
+            transient_reserve = (
+                min(plan_tokens, 8192) * local_vocab * 4
+                + plan_tokens * local_vocab
+                + plan_tokens * 1_050_000
+                + 2 * (1024**3)
+            )
+            base_budget = max(0, avail_bytes - safety_margin - transient_reserve)
+            if not r3_recompute and sum(full_layer_bytes) <= base_budget:
+                return 2 * num_layers
             # Reserve 1 active layer's recompute scratch when any checkpoint remains.
             scratch = max(mlp_only_bytes)
             budget = max(0, base_budget - scratch)
             used = 0
-            local_level = 0
+            level = 0
             # Tier 1: `full` -> `qwen4_mlp_only` (keeps QSA/GDN/HC/PLE live)
             for idx in priority_order:
                 cost = mlp_only_bytes[idx]
                 if used + cost <= budget:
                     used += cost
-                    local_level += 1
+                    level += 1
                 else:
                     break
             # Tier 2: if all layers fit in `qwen4_mlp_only` and R3 is inactive,
             # upgrade `qwen4_mlp_only` -> `none` (also keeps MoE MLP live).
-            if local_level == num_layers and not r3_recompute:
+            if level == num_layers and not r3_recompute:
                 for idx in priority_order:
                     extra = mlp_extra_bytes[idx]
                     if used + extra <= budget:
                         used += extra
-                        local_level += 1
+                        level += 1
                     else:
                         break
+            return level
+
+        horizon_global = (
+            _QWEN4_SELECTIVE_AC_SLOPE_HORIZON_262K
+            if cp_size >= 8
+            else _QWEN4_SELECTIVE_AC_SLOPE_HORIZON_131K
+        )
+        horizon_cp_tokens = max(1, horizon_global // cp_size)
+        level_by_hbm = _plan_upgrade_level(cp_tokens)
+        level_by_slope = _plan_upgrade_level(horizon_cp_tokens)
+        local_level = min(level_by_hbm, level_by_slope)
 
     synced_level = _sync_qwen4_upgrade_level(
         local_level, decoder=decoder, device=device
@@ -628,10 +649,14 @@ class Qwen4TransformerLayer(TransformerLayer):
             _release_transient_moe_dispatcher_state(self.mlp)
             return out
 
+        from art.megatron.routed_experts import capture_routes
+
         inputs: tuple[Tensor, ...] = (
             (mlp_input, padding_mask) if padding_mask is not None else (mlp_input,)
         )
-        return cast(Tensor, tensor_parallel.checkpoint(_mlp_fwd, False, *inputs))
+        return cast(
+            Tensor, tensor_parallel.checkpoint(capture_routes(_mlp_fwd), False, *inputs)
+        )
 
     def forward(
         self,

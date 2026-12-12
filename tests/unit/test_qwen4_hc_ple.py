@@ -666,6 +666,86 @@ def test_ple_recompute_cache_1f1b_version_and_weakref_gc(
     gc.collect()
     assert len(ple._recompute_cache) == 0
 
+    # Stale finalizer token on a recycled key MUST NOT evict a newer live entry.
+    live_ids = torch.randint(0, 1024, (1, 16), device=device, dtype=torch.long)
+    live_emb = torch.zeros((16, 1, 256), device=device, dtype=dtype)
+    recycled_key = ("recycled", 1)
+    ple._recompute_cache.store(recycled_key, live_ids, None, live_emb)
+    ple._recompute_cache._evict_key(recycled_key, object())
+    assert len(ple._recompute_cache) == 1
+    assert ple._recompute_cache.pop_match(recycled_key, live_ids, None) is not None
+
+
+def test_ple_cp_halo_cache_unbounded_and_recycled_id_safe() -> None:
+    """CP halo plan cache never LRU-evicts live row_plans and ignores stale id() finalizers."""
+    from art.megatron.qwen4.ple import _PleCpHaloPlan
+
+    ple = _make_small_ple("cpu", torch.float32)
+    dummy_plan = _PleCpHaloPlan(
+        valid_n=4,
+        total_send=0,
+        total_recv=0,
+        send_splits=(0,),
+        recv_splits=(0,),
+        send_local_rows=torch.empty((0,), dtype=torch.int64),
+        local_anc_idx=torch.zeros((4, 4), dtype=torch.int64),
+        has_any_exchange=False,
+    )
+    build_calls = 0
+
+    def _fake_build(row_plan: Any, cp_state: Any, device: torch.device) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return dummy_plan
+
+    class _DummyRowPlan:
+        pass
+
+    live_plans = [_DummyRowPlan() for _ in range(24)]
+    dev = torch.device("cpu")
+    with patch(
+        "art.megatron.qwen4.ple._build_ple_cp_halo_plan", side_effect=_fake_build
+    ):
+        for rp in live_plans:
+            assert ple._get_or_build_cp_halo_plan(rp, None, dev) is dummy_plan  # type: ignore[arg-type]
+        assert build_calls == 24
+        assert len(ple._cp_halo_plan_cache) == 24
+
+        # All 24 live entries (> old 16-entry LRU cap) must still hit without rebuilding!
+        for rp in live_plans:
+            assert ple._get_or_build_cp_halo_plan(rp, None, dev) is dummy_plan  # type: ignore[arg-type]
+        assert build_calls == 24
+
+        # Delayed finalizer with stale token for recycled id(row_plan) MUST NOT evict live entry.
+        ple._evict_cp_halo_plan(id(live_plans[0]), object())
+        assert id(live_plans[0]) in ple._cp_halo_plan_cache
+        assert ple._get_or_build_cp_halo_plan(live_plans[0], None, dev) is dummy_plan  # type: ignore[arg-type]
+        assert build_calls == 24
+
+    # Dropping strong refs reclaims every entry cleanly via weakref.finalize.
+    del live_plans
+    gc.collect()
+    assert len(ple._cp_halo_plan_cache) == 0
+
+
+def test_hc_inject_broadcast_and_ple_cpu_anc_guards() -> None:
+    """Broadcast injection_weights and CPU ancestor indices stay safe without OOB Triton calls."""
+    from art.megatron.qwen4.ple import _ple_short_conv_with_ancestors
+
+    hs = torch.randn((4, 2, 4, 32), dtype=torch.float32)
+    sub = torch.randn((4, 2, 32), dtype=torch.float32)
+    # Broadcast injection_weights (1, 2, 4) != hs.shape[:-1] (4, 2, 4) must work cleanly.
+    w_bcast = torch.randn((1, 2, 4), dtype=torch.float32)
+    expected = hs + sub.unsqueeze(-2) * w_bcast.unsqueeze(-1)
+    torch.testing.assert_close(apply_hc_inject(hs, sub, w_bcast), expected)
+
+    # _ple_short_conv_with_ancestors handles CPU tensors cleanly.
+    src_x = torch.randn((8, 16), dtype=torch.float32)
+    anc_idx = torch.tensor([[0, -1, -1, -1], [1, 0, -1, -1]], dtype=torch.int64)
+    conv_w = torch.randn((16, 4), dtype=torch.float32)
+    out = _ple_short_conv_with_ancestors(src_x, anc_idx, conv_w)
+    assert out.shape == (2, 16)
+
 
 # ---------------------------------------------------------------------------
 # 5. Lean 9-Token CP Halo Exchange Equivalence (CP=1 vs CP=4, fwd + bwd)
@@ -921,6 +1001,7 @@ def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
         moe_ffn_hidden_size=512,
         moe_shared_expert_intermediate_size=512,
         qwen4_vocab_size=248320,
+        context_parallel_size=4,
         tensor_model_parallel_size=1,
         expert_tensor_parallel_size=1,
         sequence_parallel=False,
@@ -935,8 +1016,10 @@ def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
     )
 
     total_h200 = 141 * (1024**3)
-    hbm_100g = (100 * (1024**3), total_h200)
+    hbm_115g = (115 * (1024**3), total_h200)
     hbm_64g = (64 * (1024**3), total_h200)
+    total_b300 = 275 * (1024**3)
+    hbm_b300_245g = (245 * (1024**3), total_b300)
 
     def _fake_cuda_hidden(cp_tokens: int) -> Any:
         return SimpleNamespace(
@@ -953,62 +1036,108 @@ def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
     ):
         # Tiny shape (< 512 cp_tokens) -> full recompute
         with patch(
-            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_100g
+            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_115g
         ):
             modes_tiny, mlp_only = ctrl.resolve_modes(decoder, _fake_cuda_hidden(128))
         assert all(m == "full" for m in modes_tiny)
         assert mlp_only is False
 
-        # 8K global (CP=4 -> 2048 cp_tokens) with 100 GiB free -> skips ALL 40 layers!
+        # Horizon slope ceiling (131K @ CP=4 -> 32,768 cp_tokens):
+        # 8K, 35K, 65K, and 131K MUST select the identical monotone layer plan on 4xH200
+        # so TrainerRank's linear memory planner never learns an inflated slope at 8K/35K.
         with patch(
-            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_100g
+            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_115g
         ):
             modes_8k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(2048))
-        assert sum(m == "none" for m in modes_8k) == 40
-
-        # 35K global (CP=4 -> 8750 cp_tokens) with 120 GiB free -> Tier 1 covers all
-        # 40 layers in `qwen4_mlp_only` and Tier 2 promotes a subset to `none`.
-        hbm_120g = (120 * (1024**3), total_h200)
-        with patch(
-            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_120g
-        ):
-            modes_35k, any_mlp_35k = ctrl.resolve_modes(
-                decoder, _fake_cuda_hidden(8750)
-            )
-        assert sum(m == "full" for m in modes_35k) == 0
-        assert sum(m in ("qwen4_mlp_only", "none") for m in modes_35k) == 40
-        assert any_mlp_35k is True
-
-        # 65K global (CP=4 -> 16384 cp_tokens) with 120 GiB free -> prioritizes all 10 QSA + PLE
-        with patch(
-            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_120g
-        ):
+            modes_35k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(8960))
             modes_65k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(16384))
-        upgraded_65k = sum(m != "full" for m in modes_65k)
-        assert 12 <= upgraded_65k <= 32
-        assert all(modes_65k[i] != "full" for i in range(40) if layer_is_qsa[i])
+            modes_131k, any_mlp_131k = ctrl.resolve_modes(
+                decoder, _fake_cuda_hidden(32768)
+            )
+        assert modes_8k == modes_35k == modes_65k == modes_131k
+        upgraded_h200 = sum(m != "full" for m in modes_131k)
+        assert 4 <= upgraded_h200 <= 12
+        assert any_mlp_131k is True
+        # Upgraded layers strictly prioritize QSA full-attention layers first.
+        upgraded_indices = [i for i, m in enumerate(modes_131k) if m != "full"]
+        assert all(layer_is_qsa[i] for i in upgraded_indices[: min(10, upgraded_h200)])
 
-        # 131K global (CP=4 -> 32768 cp_tokens) with 64 GiB free -> respects >=22 GiB safety floor
+        # Verify TrainerRank's exact linear memory model (`fit_points` / `predict`)
+        # never poisons 65K/131K admission regardless of observation order.
+        from art.trainer_rank._memory_model import fit_points, merge_points, predict
+
+        static_bytes = 21 * (1024**3)
+        full_ac_slope_per_global_tok = 37 * (1024**3) / 131072
+        extra_per_global_tok = (
+            sum(
+                _estimate_qwen4_layer_activation_bytes_per_cp_tok(
+                    cfg=cfg,
+                    is_qsa=layer_is_qsa[i],
+                    has_ple=layer_has_ple[i],
+                    tp_size=1,
+                    etp_size=1,
+                    sequence_parallel=False,
+                    fused_hc=True,
+                    mlp_checkpointed=(modes_131k[i] == "qwen4_mlp_only"),
+                )
+                for i in upgraded_indices
+            )
+            / 4.0
+        )
+
+        def _sim_delta(global_tokens: int) -> int:
+            return int(
+                global_tokens * (full_ac_slope_per_global_tok + extra_per_global_tok)
+            )
+
+        pts = {t: (t, _sim_delta(t)) for t in (8192, 35840, 65536, 131072)}
+        for seq_order in (
+            [pts[8192]],
+            [pts[35840]],
+            [pts[131072], pts[35840]],
+            [pts[8192], pts[35840], pts[65536], pts[131072]],
+        ):
+            fixed, slope = fit_points(merge_points(seq_order))
+            pred_131k_total = static_bytes + predict(fixed, slope, 131072)
+            assert pred_131k_total <= total_h200 - 18 * (1024**3)
+
+        # Tighter HBM (64 GiB free on H200) stays conservative at full AC.
         with patch(
             "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_64g
         ):
-            modes_131k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(32768))
-        upgraded_131k = sum(m != "full" for m in modes_131k)
-        assert upgraded_131k < upgraded_65k
+            modes_tight, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(32768))
+        assert sum(m != "full" for m in modes_tight) == 0
 
-    # R3 active -> uncheckpointed layers switch to `qwen4_mlp_only` so routers run twice!
+        # Higher HBM (4xB300, 245 GiB free) upgrades significantly more layers monotonically,
+        # and scales down cleanly when cp_tokens > horizon_cp_tokens (e.g. 262K @ CP=4).
+        with patch(
+            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_b300_245g
+        ):
+            modes_b300_35k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(8960))
+            modes_b300_131k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(32768))
+            modes_b300_262k, _ = ctrl.resolve_modes(decoder, _fake_cuda_hidden(65536))
+        assert modes_b300_35k == modes_b300_131k
+        assert sum(m != "full" for m in modes_b300_131k) > upgraded_h200
+        assert sum(m != "full" for m in modes_b300_262k) < sum(
+            m != "full" for m in modes_b300_131k
+        )
+
+    # R3 active -> upgraded layers stay `qwen4_mlp_only` so routers run twice!
     with (
         patch("torch.cuda.is_available", return_value=True),
-        patch("art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_100g),
+        patch(
+            "art.megatron.qwen4.layer._available_cuda_hbm", return_value=hbm_b300_245g
+        ),
         patch(
             "art.megatron.qwen4.layer._r3_expects_recompute_reuse", return_value=True
         ),
     ):
-        modes_r3, mlp_only_r3 = ctrl.resolve_modes(decoder, _fake_cuda_hidden(2048))
+        modes_r3, mlp_only_r3 = ctrl.resolve_modes(decoder, _fake_cuda_hidden(32768))
     assert mlp_only_r3 is True
-    assert all(m == "qwen4_mlp_only" for m in modes_r3)
+    assert all(m in ("full", "qwen4_mlp_only") for m in modes_r3)
+    assert any(m == "qwen4_mlp_only" for m in modes_r3)
 
-    # Escape hatch `mode="full"` -> all 40 layers full-checkpointed
+    # Escape hatch `mode="full"` -> all 40 layers full-checkpointed AND installer returns None
     modes_full, _ = resolve_qwen4_selective_ac_plan(
         cfg=cfg,
         decoder=decoder,
@@ -1051,6 +1180,82 @@ def test_qwen4_dynamic_selective_ac_hbm_budget_and_r3() -> None:
         mlp_checkpointed=False,
     )
     assert b_mlp_ckpt < b_fused < b_unfused
+
+
+def test_install_qwen4_dynamic_selective_ac_noop_on_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ART_QWEN4_SELECTIVE_AC=0`/`full` leaves decoder unwrapped and returns None."""
+    from art.megatron.qwen4.layer import Qwen4TransformerLayer
+    from art.megatron.selective_recompute import _install_qwen4_dynamic_selective_ac
+
+    class _FakeQwen4Layer(Qwen4TransformerLayer):
+        def __init__(self) -> None:
+            nn.Module.__init__(self)
+            self.self_attention = SimpleNamespace()
+            self.ple_layer = None
+
+    class _FakeDecoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_FakeQwen4Layer()])
+            self.config = SimpleNamespace(recompute_granularity="full")
+
+        def _checkpointed_forward(self, *args: Any, **kwargs: Any) -> Any:
+            return args
+
+    monkeypatch.setenv("ART_QWEN4_SELECTIVE_AC", "0")
+    decoder = _FakeDecoder()
+    model = SimpleNamespace(decoder=decoder)
+    orig_ckpt_fwd = decoder._checkpointed_forward
+    ctrl = _install_qwen4_dynamic_selective_ac([model])
+    assert ctrl is None
+    assert not hasattr(decoder, "_qwen4_dynamic_ac_controller")
+    assert decoder._checkpointed_forward == orig_ckpt_fwd
+
+
+def test_run_checkpointed_mlp_wraps_with_capture_routes() -> None:
+    """`_run_checkpointed_mlp` wraps `_mlp_fwd` with `capture_routes` before checkpointing."""
+    from art.megatron.qwen4.layer import Qwen4TransformerLayer
+
+    captured: dict[str, Any] = {}
+
+    def _fake_capture_routes(fn: Any) -> Any:
+        captured["wrapped"] = fn
+        return lambda *args: ("wrapped_called", fn(*args))
+
+    def _fake_checkpoint(fn: Any, distribute: bool, *args: Any) -> Any:
+        captured["distribute"] = distribute
+        return fn(*args)
+
+    layer = object.__new__(Qwen4TransformerLayer)
+    nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(distribute_saved_activations=False)
+    layer.pre_mlp_layernorm = lambda x: x
+    layer.mlp = lambda x: (x * 2.0, None)
+    layer.hc_mlp = SimpleNamespace(
+        compute_weights=lambda h: (
+            torch.ones(h.shape[:-1]),
+            torch.ones(h.shape[:-1]),
+            torch.eye(h.shape[-2]).expand(*h.shape[:-2], -1, -1),
+        )
+    )
+
+    h = torch.ones((2, 1, 4, 8), dtype=torch.float32)
+    with (
+        patch(
+            "art.megatron.qwen4.layer.capture_routes", side_effect=_fake_capture_routes
+        ),
+        patch(
+            "art.megatron.qwen4.layer.tensor_parallel.checkpoint",
+            side_effect=_fake_checkpoint,
+        ),
+    ):
+        out = layer._run_checkpointed_mlp(h, None, None)
+
+    assert "wrapped" in captured
+    assert captured["distribute"] is False
+    assert out[0] == "wrapped_called"
 
 
 # Keep `_PleCpHaloExchangeFn` imported cleanly for direct symbol availability check

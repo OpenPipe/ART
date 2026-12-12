@@ -1746,7 +1746,11 @@ def apply_hc_inject(
             f"HC inject shape mismatch: hyper_streams={tuple(hyper_streams.shape)}, "
             f"sublayer_output={tuple(sublayer_output.shape)}"
         )
-    if _can_use_triton_cuda(hyper_streams, sublayer_output, injection_weights):
+    if (
+        sublayer_output.shape[-1] == hyper_streams.shape[-1]
+        and injection_weights.shape == hyper_streams.shape[:-1]
+        and _can_use_triton_cuda(hyper_streams, sublayer_output, injection_weights)
+    ):
         return cast(
             Tensor,
             _FusedHcInjectFn.apply(hyper_streams, sublayer_output, injection_weights),

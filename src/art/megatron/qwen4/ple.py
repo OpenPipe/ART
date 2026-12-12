@@ -1132,7 +1132,15 @@ def _ple_short_conv_with_ancestors(
     weight: Tensor,  # [C, K]
 ) -> Tensor:
     """Apply dilated depthwise conv1d + SiLU using an ancestor index table."""
-    if qwen4_ple_opt_enabled() and _HAS_TRITON and src_x.is_cuda and weight.is_cuda:
+    if (
+        qwen4_ple_opt_enabled()
+        and _HAS_TRITON
+        and src_x.is_cuda
+        and anc_idx.is_cuda
+        and weight.is_cuda
+        and anc_idx.device == src_x.device
+        and weight.device == src_x.device
+    ):
         return cast(
             Tensor,
             _FusedPleShortConvAncestorFn.apply(
@@ -1156,6 +1164,23 @@ def _ple_short_conv_with_ancestors(
 # ---------------------------------------------------------------------------
 # Lean CP 9-Token Boundary Halo Plan & Custom Autograd Exchange
 # ---------------------------------------------------------------------------
+
+
+def _evict_cp_halo_plan_entry(
+    cache: dict[
+        int,
+        tuple[
+            object,
+            weakref.ReferenceType[Any],
+            dict[torch.device, _PleCpHaloPlan],
+        ],
+    ],
+    plan_id: int,
+    token: object,
+) -> None:
+    entry = cache.get(plan_id)
+    if entry is not None and entry[0] is token:
+        del cache[plan_id]
 
 
 @dataclass(frozen=True)
@@ -1448,6 +1473,7 @@ class _PleEmbeddingRecomputeCache:
         self._entries: OrderedDict[
             tuple[Any, ...],
             tuple[
+                object,
                 weakref.ReferenceType[Tensor],
                 weakref.ReferenceType[Any] | None,
                 Tensor,
@@ -1455,8 +1481,9 @@ class _PleEmbeddingRecomputeCache:
         ] = OrderedDict()
         self.stats = PleRecomputeCacheStats()
 
-    def _evict_key(self, key: tuple[Any, ...]) -> None:
-        if key in self._entries:
+    def _evict_key(self, key: tuple[Any, ...], token: object) -> None:
+        entry = self._entries.get(key)
+        if entry is not None and entry[0] is token:
             del self._entries[key]
             self.stats.evictions += 1
 
@@ -1470,7 +1497,7 @@ class _PleEmbeddingRecomputeCache:
         if entry is None:
             self.stats.misses += 1
             return None
-        ids_ref, state_ref, emb = entry
+        _token, ids_ref, state_ref, emb = entry
         if ids_ref() is not input_ids or (
             state_ref is not None and state_ref() is not qwen4_state
         ):
@@ -1493,13 +1520,14 @@ class _PleEmbeddingRecomputeCache:
         while len(self._entries) >= self._max_entries:
             self._entries.popitem(last=False)
             self.stats.evictions += 1
+        token = object()
         ids_ref = weakref.ref(input_ids)
         state_ref = weakref.ref(qwen4_state) if qwen4_state is not None else None
-        self._entries[key] = (ids_ref, state_ref, embeddings.detach())
-        weakref.finalize(input_ids, self._evict_key, key)
+        self._entries[key] = (token, ids_ref, state_ref, embeddings.detach())
+        weakref.finalize(input_ids, self._evict_key, key, token)
         if qwen4_state is not None:
             try:
-                weakref.finalize(qwen4_state, self._evict_key, key)
+                weakref.finalize(qwen4_state, self._evict_key, key, token)
             except TypeError:
                 pass
         self.stats.stores += 1
@@ -1739,10 +1767,19 @@ class Qwen4PLELayer(nn.Module):
         self._recompute_cache = _PleEmbeddingRecomputeCache()
         self._pinned_staging: _PinnedPleStagingSlot | None = None
         self._h2d_copy_stream: Any = None
-        self._cp_halo_plan_cache: OrderedDict[
-            tuple[int, torch.device],
-            tuple[weakref.ReferenceType[Qwen4QsaRowPlan], _PleCpHaloPlan],
-        ] = OrderedDict()
+        # Unbounded lifetime-tied CP halo plan cache keyed by identity (`id(row_plan)`)
+        # with unique entry tokens so (a) there is no LRU cap that could cause rank-asymmetric
+        # eviction & NCCL deadlock, (b) delayed finalizers on recycled `id()` never evict a live
+        # entry, and (c) `Qwen4QsaRowPlan`'s Tensor fields never trigger `__eq__` ambiguity in
+        # `WeakKeyDictionary`.
+        self._cp_halo_plan_cache: dict[
+            int,
+            tuple[
+                object,
+                weakref.ReferenceType[Qwen4QsaRowPlan],
+                dict[torch.device, _PleCpHaloPlan],
+            ],
+        ] = {}
 
         hc_hidden_size = self.hidden_size * self.hc_count
         self.key_proj = nn.Linear(self.ple_embed_dim, hc_hidden_size, bias=False)
@@ -2032,9 +2069,14 @@ class Qwen4PLELayer(nn.Module):
         return slot
 
     def _ensure_h2d_stream(self, device: torch.device) -> Any:
-        if self._h2d_copy_stream is None and device.type == "cuda":
+        if device.type != "cuda":
+            return None
+        if self._h2d_copy_stream is None or self._h2d_copy_stream.device != device:
             self._h2d_copy_stream = torch.cuda.Stream(device=device)
         return self._h2d_copy_stream
+
+    def _evict_cp_halo_plan(self, plan_id: int, token: object) -> None:
+        _evict_cp_halo_plan_entry(self._cp_halo_plan_cache, plan_id, token)
 
     def _get_or_build_cp_halo_plan(
         self,
@@ -2042,22 +2084,34 @@ class Qwen4PLELayer(nn.Module):
         cp_state: Any,
         device: torch.device,
     ) -> _PleCpHaloPlan:
-        cache_key = (id(row_plan), device)
-        entry = self._cp_halo_plan_cache.get(cache_key)
+        plan_id = id(row_plan)
+        entry = self._cp_halo_plan_cache.get(plan_id)
+        by_device: dict[torch.device, _PleCpHaloPlan] | None = None
         if entry is not None:
-            ref, plan = entry
+            _token, ref, cached_by_device = entry
             if ref() is row_plan:
-                self._cp_halo_plan_cache.move_to_end(cache_key)
-                return plan
-            del self._cp_halo_plan_cache[cache_key]
+                plan = cached_by_device.get(device)
+                if plan is not None:
+                    return plan
+                by_device = cached_by_device
+            else:
+                del self._cp_halo_plan_cache[plan_id]
 
         plan = _build_ple_cp_halo_plan(row_plan, cp_state, device)
-        while len(self._cp_halo_plan_cache) >= 16:
-            self._cp_halo_plan_cache.popitem(last=False)
-        self._cp_halo_plan_cache[cache_key] = (weakref.ref(row_plan), plan)
+        if by_device is not None:
+            by_device[device] = plan
+            return plan
+
         try:
+            ref = weakref.ref(row_plan)
+            token = object()
+            self._cp_halo_plan_cache[plan_id] = (token, ref, {device: plan})
             weakref.finalize(
-                row_plan, lambda k=cache_key: self._cp_halo_plan_cache.pop(k, None)
+                row_plan,
+                _evict_cp_halo_plan_entry,
+                self._cp_halo_plan_cache,
+                plan_id,
+                token,
             )
         except TypeError:
             pass

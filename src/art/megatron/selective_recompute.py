@@ -991,7 +991,9 @@ def _install_qwen4_dynamic_selective_ac(
         ):
             continue
         # Validate env syntax eagerly when a Qwen4 decoder is present.
-        parse_qwen4_selective_ac_policy()
+        policy = parse_qwen4_selective_ac_policy()
+        if policy.mode == "full":
+            continue
         if getattr(decoder.config, "recompute_granularity", None) != "full":
             continue
         layer_is_qsa = tuple(
