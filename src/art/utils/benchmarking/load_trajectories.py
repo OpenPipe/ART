@@ -265,6 +265,7 @@ async def load_trajectories(
                 processed_msg = {
                     "role": msg_dict.get("role"),
                     "content": msg_dict.get("content"),
+                    "tool_call_id": msg_dict.get("tool_call_id"),
                     "trainable": msg_dict.get("trainable", False),
                 }
                 if msg_dict.get("tool_calls"):
@@ -307,15 +308,17 @@ async def load_trajectories(
                     {
                         "role": pl.Utf8,
                         "content": pl.Utf8,
+                        "tool_call_id": pl.Utf8,
                         "tool_calls": pl.List(
                             pl.Struct(
                                 {
+                                    "id": pl.Utf8,
                                     "function": pl.Struct(
                                         {
                                             "name": pl.Utf8,
                                             "arguments": pl.Utf8,
                                         }
-                                    )
+                                    ),
                                 }
                             )
                         ),
