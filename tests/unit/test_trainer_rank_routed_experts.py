@@ -91,6 +91,31 @@ def test_group_compact_and_full_routes_separately():
     assert [indices for _, indices in groups] == [(0, 2), (1,)]
 
 
+@pytest.mark.parametrize("items", [[], [SimpleNamespace(routed_experts=None)]])
+def test_prepare_routes_skips_unrouted_waves(items):
+    assert prepare_routes(items, None, None, (), "cpu") is None
+
+
+@pytest.mark.parametrize("width, expected", [(4, 3), (2, 1)])
+def test_prepare_routes_infers_full_and_compact_layers_for_fused_waves(width, expected):
+    binding = router(layers=4)
+    binding.config.moe_layer_freq = [0, 1, 0, 1]
+    tokens = torch.tensor([1, 2])
+    item = SimpleNamespace(
+        routed_experts=torch.arange(width).view(1, width, 1).expand(2, width, 1)
+    )
+    prepared = SimpleNamespace(token_uids=torch.tensor([[0, 1]]), attention_state=None)
+    # Stark's fused-wave engine only has the local router on this pipeline stage.
+    context = prepare_routes(
+        [item], prefix_tree_pack([tokens], max_depth=2), prepared, [(binding, 3)], "cpu"
+    )
+    assert context is not None
+    assert context.targets[id(binding)]["attention"].tolist() == [
+        [expected],
+        [expected],
+    ]
+
+
 def test_looped_replay_indexes_logical_visits_on_a_partial_pipeline_stage():
     rank = TrainerRank.__new__(TrainerRank)
     rank.runtime = SimpleNamespace(
