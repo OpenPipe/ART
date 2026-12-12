@@ -53,6 +53,15 @@ def _from_vllm_key(key: str) -> str:
     return key
 
 
+def _require_complete_experts(prefix: str, projections: set[str]) -> None:
+    # vLLM's pack_moe_stacked requires all three slots for gated MoE.
+    if projections not in (
+        {"gate_up_proj", "down_proj"},
+        {"gate_proj", "up_proj", "down_proj"},
+    ):
+        raise ValueError(f"{prefix}: Qwen4 vLLM export requires w1, w2 and w3")
+
+
 def _qwen4_to_vllm_lora_tensors(
     tensors: dict[str, torch.Tensor],
     *,
@@ -90,6 +99,7 @@ def _qwen4_to_vllm_lora_tensors(
     for prefix, entries in compact_groups.items():
         vllm_prefix = _to_vllm_key(prefix)
         projections = {proj for _, proj, _ in entries}
+        _require_complete_experts(prefix, projections)
         for proj in sorted(projections):
             down = proj == "down_proj"
             a = entries.get(("stacked" if down else "shared", proj, "lora_A"))
@@ -135,6 +145,7 @@ def _qwen4_to_vllm_lora_tensors(
         projections = {proj for proj, _ in slots}
         if "gate_up_proj" in projections and projections & {"gate_proj", "up_proj"}:
             raise ValueError(f"{prefix}: mixed fused and split expert projections")
+        _require_complete_experts(prefix, projections)
         for proj in sorted(projections):
             if (proj, "lora_A") not in slots or (proj, "lora_B") not in slots:
                 raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
@@ -614,6 +625,18 @@ class Qwen4MoeHandler(DefaultMoeHandler):
         alpha: int,
         lora_layout: LoraLayout | None = None,
     ) -> None:
+        # Split FC1 wraps gate and up together. In tied mode only "experts"
+        # selects routed weights, so individual targets can be shared-only.
+        if lora_layout is not None and lora_layout.qwen_parameterization == "tinker_v1":
+            targets = set(target_modules)
+            if "experts" not in targets and bool(
+                targets & {"gate_proj", "up_proj"}
+            ) != ("down_proj" in targets):
+                raise ValueError(
+                    "Qwen4 vLLM export requires w1, w2 and w3. "
+                    "Use 'experts' to select the full routed block."
+                )
+
         from art.megatron.qwen4.lora import apply_qwen4_lora_adapters
 
         apply_qwen4_lora_adapters(
