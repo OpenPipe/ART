@@ -284,6 +284,21 @@ def test_lightning_shared_outer_vllm_codec_trims_and_repads(tmp_path: Path) -> N
     assert "experts" in vllm_cfg["target_modules"]
     assert not any(".w3." in k for k in vllm_tensors)
 
+    for tensors, missing in ((art_compact, ".up_proj."), (vllm_tensors, ".w2.")):
+        partial = {k: v for k, v in tensors.items() if missing not in k}
+        with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+            NEMOTRON_H_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
+
+    for tensors, suffix in (
+        (art_compact, "up_proj.lora_B.weight"),
+        (vllm_tensors, "w2.lora_A.weight"),
+    ):
+        key = next(k for k in tensors if k.endswith(suffix))
+        with pytest.raises(ValueError, match=f"expected all {e} routed experts"):
+            NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                {**tensors, key: tensors[key][:1]}, adapter_config=cfg
+            )
+
     exp_prefix = "base_model.model.model.layers.1.mixer.experts"
     assert vllm_tensors[f"{exp_prefix}.w1.lora_A.weight"].shape == (1, r, h)
     assert vllm_tensors[f"{exp_prefix}.w1.lora_B.weight"].shape == (e, logical, r)
@@ -602,6 +617,22 @@ def test_compact_expert_3d_publish_zero_duplication_across_ep_ranks(
     )
 
 
+@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
+@pytest.mark.parametrize("layout", [None, "per_expert", "shared_outer"])
+def test_partial_experts_rejected_before_training(
+    projection: str, layout: str | None
+) -> None:
+    with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+        NEMOTRON_H_HANDLER.apply_lora_adapters(
+            [],
+            None,
+            target_modules=[projection],
+            rank=4,
+            alpha=8,
+            lora_layout=cast(Any, SimpleNamespace(expert=layout)) if layout else None,
+        )
+
+
 def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
     tmp_path: Path,
 ) -> None:
@@ -664,6 +695,20 @@ def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
             r,
         )
 
+    # Complete key sets can still hide incomplete or oversized expert stacks.
+    for key, value in packed_tensors.items():
+        for malformed in (value[:-1], torch.cat([value, value[:1]])):
+            with pytest.raises(ValueError, match="expected all 4 routed experts"):
+                NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                    {**packed_tensors, key: malformed}, adapter_config=per_expert_cfg
+                )
+
+    with pytest.raises(ValueError, match="distinct"):
+        NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+            {**packed_tensors, f"{art_prefix}.up_proj.lora_A.weight": up_a_e[:1]},
+            adapter_config=per_expert_cfg,
+        )
+
     # 2b. Per-expert 2D ART input -> 2D per-expert output, round-tripping losslessly via from_vllm_lora_tensors
     art_2d: dict[str, torch.Tensor] = {}
     for e in range(num_experts):
@@ -676,6 +721,24 @@ def test_nemotron_per_expert_2d_export_missing_base_model_and_zero_clone_import(
     )
     for k, v in exported_packed.items():
         torch.testing.assert_close(exported_2d[k], v)
+
+    # Reject either missing projection even if only the last expert is partial.
+    for proj in ("up_proj", "down_proj"):
+        for tensors, missing in (
+            (packed_tensors, f".{proj}."),
+            (art_2d, f".{num_experts - 1}.{proj}."),
+        ):
+            partial = {k: v for k, v in tensors.items() if missing not in k}
+            with pytest.raises(ValueError, match="requires both up_proj and down_proj"):
+                NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+                    partial, adapter_config=per_expert_cfg
+                )
+
+    missing_expert = {k: v for k, v in art_2d.items() if ".experts.3." not in k}
+    with pytest.raises(ValueError, match="expected all 4 routed experts"):
+        NEMOTRON_H_HANDLER.to_vllm_lora_tensors(
+            missing_expert, adapter_config=per_expert_cfg
+        )
 
     reimported_2d = NEMOTRON_H_HANDLER.from_vllm_lora_tensors(
         exported_2d, adapter_config=per_expert_cfg
@@ -862,6 +925,7 @@ def test_validate_and_prepare_routes_both_compacted_and_full_layer(
             prepared,
             bindings,
             torch.device("cpu"),
+            total_layers=total_layers,
         )
         ctx_full = prepare_routes(
             [SimpleNamespace(routed_experts=v_full)],
@@ -869,6 +933,7 @@ def test_validate_and_prepare_routes_both_compacted_and_full_layer(
             prepared,
             bindings,
             torch.device("cpu"),
+            total_layers=total_layers,
         )
         assert ctx_compact is not None and ctx_full is not None
         for router, _layer in bindings:

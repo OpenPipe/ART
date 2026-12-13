@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 from art.megatron.inkling2.ops import attn_res_mix
 from art.megatron.inkling2.spec import (
+    Inkling2LoopSpec,
     Inkling2TextSpec,
     get_inkling2_decoder_block_spec,
 )
@@ -22,9 +23,10 @@ from art.megatron.inkling2.vision import (
     _decode_preserving_alpha_image,
     _remap_inkling2_visual_state_dict,
 )
+from art.megatron.prefix_tree_packing import prefix_tree_pack
 from art.megatron.routed_experts import (
-    RoutingContext,
     capture_routes,
+    prepare_routes,
     use_route_visit,
     use_routes,
     validate_routes,
@@ -421,42 +423,75 @@ def _tiny_inkling2_spec(**overrides: Any) -> Inkling2TextSpec:
     return Inkling2TextSpec(**defaults)
 
 
-def test_per_visit_r3_validation_and_context_replay() -> None:
-    routers = []
-    for phys in range(24):
-        if phys < 6:
-            visits: tuple[int, ...] = (phys,)
-        elif phys < 18:
-            visits = (phys, phys + 12, phys + 24)
-        else:
-            visits = (phys + 24,)
-        r = SimpleNamespace(
-            topk=8,
-            config=SimpleNamespace(num_moe_experts=128),
-            _art_route_visit_indices=visits,
+@pytest.mark.parametrize("moe_layer_freq", [[1] * 24, None])
+@pytest.mark.parametrize("total_layers", [48, None])
+def test_per_visit_r3_validation_and_context_replay(
+    moe_layer_freq: list[int] | None, total_layers: int | None
+) -> None:
+    spec = _tiny_inkling2_spec(
+        num_hidden_layers=24,
+        loop=Inkling2LoopSpec(core_start=6, core_end=18, num_passes=3),
+    )
+    config = SimpleNamespace(
+        num_layers=spec.num_hidden_layers,
+        moe_layer_freq=moe_layer_freq,
+        num_moe_experts=128,
+        sequence_parallel=False,
+    )
+    routers = [
+        (
+            SimpleNamespace(
+                topk=8,
+                config=config,
+                _art_route_visit_indices=spec.layer_visit_indices(layer),
+            ),
+            layer,
         )
-        routers.append((r, phys))
-
-    routes = torch.arange(8, dtype=torch.uint8).view(1, 1, 8).expand(4, 48, 8).clone()
-    validated = validate_routes(routes, 4, 48, routers)
+        for layer in range(spec.num_hidden_layers)
+    ]
+    tokens = torch.arange(4)
+    packed = prefix_tree_pack([tokens], max_depth=2)
+    prepared = SimpleNamespace(token_uids=None, attention_state=None)
+    # Distinct expert IDs per token and visit expose physical-layer aliasing.
+    routes = (torch.arange(4 * 48).view(4, 48, 1) % 120 + torch.arange(8)).byte()
+    validated = validate_routes(routes, 4, total_layers, routers)
     assert validated.shape == (4, 48, 8)
     assert validated.dtype == torch.uint8
+
+    def prepare(values: torch.Tensor):
+        return prepare_routes(
+            [SimpleNamespace(routed_experts=values)],
+            packed,
+            prepared,
+            routers,
+            "cpu",
+            total_layers=total_layers,
+        )
+
+    ctx = prepare(validated)
+    assert ctx is not None and ctx.visit_targets is not None
+    for step in spec.visit_schedule:
+        router = routers[step.layer_index][0]
+        if step.loop_layer_index is None:
+            layouts = ctx.targets[id(router)]
+        else:
+            layouts = ctx.visit_targets[id(router)][step.visit_index]
+        torch.testing.assert_close(
+            layouts["attention"], routes[:, step.visit_index].long()
+        )
+
+    for width in (24, 47, 49):
+        bad = routes[:, :1].expand(4, width, 8)
+        expected = rf"accepted layer counts: \[48\], got {width}"
+        with pytest.raises(ValueError, match=expected):
+            validate_routes(bad, 4, total_layers, routers)
+        with pytest.raises(ValueError, match=expected):
+            prepare(bad)
 
     with pytest.raises(IndexError):
         validate_routes(routes[:, :24], 4, 24, routers)
 
     router_obj = routers[6][0]
-    visit_map = {
-        id(router_obj): {
-            6: {"attention": torch.full((4, 8), 11, dtype=torch.int64)},
-            18: {"attention": torch.full((4, 8), 22, dtype=torch.int64)},
-            30: {"attention": torch.full((4, 8), 33, dtype=torch.int64)},
-        }
-    }
-    ctx = RoutingContext(
-        targets={id(router_obj): visit_map[id(router_obj)][6]},
-        visit_targets=visit_map,
-    )
     closures = []
     with use_routes(ctx):
         for v in (6, 18, 30):
@@ -478,9 +513,9 @@ def test_per_visit_r3_validation_and_context_replay() -> None:
 
                 closures.append(_step)
 
-    assert int(closures[2]()[0, 0]) == 33
-    assert int(closures[1]()[0, 0]) == 22
-    assert int(closures[0]()[0, 0]) == 11
+    assert int(closures[2]()[0, 0]) == 30
+    assert int(closures[1]()[0, 0]) == 18
+    assert int(closures[0]()[0, 0]) == 6
 
 
 def test_vision_alpha_preservation_and_checkpoint_key_remap() -> None:

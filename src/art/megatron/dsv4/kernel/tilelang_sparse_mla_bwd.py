@@ -573,8 +573,13 @@ def preprocess_o_do(
     assert block_ND > 0 and D % block_ND == 0, (
         f"D ({D}) must be a positive multiple of block_ND ({block_ND})"
     )
-    B = T.dynamic("batch", "int64")
-    S = T.dynamic("seq_len", "int64")
+    # TileLang 0.1.10's LoopPartitioner::Partition constructs FloorDiv(extent, int32)
+    # during LayoutInference and fails with `mismatched types: int64 vs. int32` if
+    # dynamic tensor extents are declared int64. Keep standard 32-bit T.dynamic here
+    # (matching preprocess/postprocess/bwd above); `sparse_mqa_bwd_fast_64h_interface`
+    # bounds element counts below INT32_MAX via `_select_dkv_splits` + batch chunking.
+    B = T.dynamic("batch")
+    S = T.dynamic("seq_len")
     shape = [B, S, H, D]
 
     @T.prim_func
@@ -628,8 +633,8 @@ def postprocess_split(
     """Fuse split-dKV FP32 reduction across `dkv_splits` with FP32 -> BF16 cast."""
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32
-    B = T.dynamic("batch", "int64")
-    S_kv = T.dynamic("seq_len_kv", "int64")
+    B = T.dynamic("batch")
+    S_kv = T.dynamic("seq_len_kv")
 
     @T.prim_func
     def postprocess_split_kernel(
@@ -693,9 +698,9 @@ def bwd_64h(
     )
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32
-    B = T.dynamic("batch", "int64")
-    S = T.dynamic("seq_len", "int64")
-    S_kv = T.dynamic("seq_len_kv", "int64")
+    B = T.dynamic("batch")
+    S = T.dynamic("seq_len")
+    S_kv = T.dynamic("seq_len_kv")
 
     if sm_scale is None:
         sm_scale = D ** (-0.5)
@@ -755,14 +760,12 @@ def bwd_64h(
             for i_i in T.Pipelined(NS, num_stages=num_stages):
                 for bi_i in T.Parallel(BS):
                     idx = Indices[by, s_i, i_i * BS + bi_i]
-                    is_valid = (idx >= 0) & (T.cast(idx, "int64") < S_kv)
+                    is_valid = (idx >= 0) & (idx < S_kv)
                     valid_shared[bi_i] = T.if_then_else(is_valid, 1, 0)
                     safe_indices[bi_i] = T.if_then_else(is_valid, idx, 0)
 
                 for bi_i, d_i in T.Parallel(BS, D):
-                    KV_shared[bi_i, d_i] = KV[
-                        by, T.cast(safe_indices[bi_i], "int64"), d_i
-                    ]
+                    KV_shared[bi_i, d_i] = KV[by, safe_indices[bi_i], d_i]
 
                 T.gemm(
                     Q_shared,
@@ -837,7 +840,7 @@ def bwd_64h(
                                 dKV[
                                     by,
                                     s_i % dkv_splits,
-                                    T.cast(safe_indices[src_i], "int64"),
+                                    safe_indices[src_i],
                                     d_i * 4,
                                 ],
                                 acc_dkv_shared[bi_i, d_i * 4],
@@ -859,6 +862,33 @@ def sparse_mqa_bwd_fast_64h_interface(
     topk = topk_idxs.shape[-1]
     if S == 0 or S_kv == 0 or topk == 0:
         return torch.zeros_like(q), torch.zeros_like(kv), torch.zeros_like(attn_sink)
+
+    # Guard TileLang's 32-bit T.dynamic flat-index offsets against signed int32
+    # overflow on huge multi-batch inputs by executing per-batch slices (B=1).
+    _INT32_MAX = (1 << 31) - 1
+    if B > 1 and (
+        B * S_kv * D > _INT32_MAX
+        or B * S * H * D > _INT32_MAX
+        or B * S * topk > _INT32_MAX
+    ):
+        dq_out = torch.empty_like(q)
+        dkv_out = torch.empty_like(kv)
+        dsink_acc = torch.zeros(H, device=attn_sink.device, dtype=torch.float32)
+        for b in range(B):
+            dq_b, dkv_b, ds_b = sparse_mqa_bwd_fast_64h_interface(
+                q[b : b + 1].contiguous(),
+                kv[b : b + 1].contiguous(),
+                attn_sink,
+                o[b : b + 1].contiguous(),
+                do[b : b + 1].contiguous(),
+                topk_idxs[b : b + 1].contiguous(),
+                lse[b : b + 1].contiguous(),
+                sm_scale=sm_scale,
+            )
+            dq_out[b : b + 1].copy_(dq_b)
+            dkv_out[b : b + 1].copy_(dkv_b)
+            dsink_acc.add_(ds_b.float())
+        return dq_out, dkv_out, dsink_acc.to(attn_sink.dtype)
 
     dtype = _tilelang_input_dtype(q.dtype)
     assert kv.dtype == q.dtype and do.dtype == q.dtype and o.dtype == q.dtype
