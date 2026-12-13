@@ -922,6 +922,11 @@ def test_qwen4_compact_export_requires_both_projections() -> None:
             QWEN4_MOE_HANDLER.to_vllm_lora_tensors(partial, adapter_config=cfg)
 
     packed = gate_up | down
+    down_key = f"{prefix}.stacked.down_proj.lora_A.weight"
+    with pytest.raises(ValueError, match="expert count"):
+        QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
+            {**packed, down_key: packed[down_key][:1]}, adapter_config=cfg
+        )
     published, config = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
         packed, adapter_config=cfg
     )
@@ -1020,3 +1025,104 @@ def test_qwen4_tied_v0_rejects_half_blocks_and_handles_null_layout() -> None:
         w1_only, adapter_config={"r": 2, "art_lora_layout": None}
     )
     assert f"{art_prefix}.0.gate_proj.lora_A.weight" in null_layout_restored
+
+
+def _qwen4_expert_block() -> dict[str, torch.Tensor]:
+    prefix = "base_model.model.model.language_model.layers.1.mlp.experts"
+    gate_a = torch.randn(1, 2, 7)
+    return {
+        f"{prefix}.w1.lora_A.weight": gate_a,
+        f"{prefix}.w1.lora_B.weight": torch.randn(3, 5, 2),
+        f"{prefix}.w3.lora_A.weight": gate_a.clone(),
+        f"{prefix}.w3.lora_B.weight": torch.randn(3, 5, 2),
+        f"{prefix}.w2.lora_A.weight": torch.randn(3, 2, 5),
+        f"{prefix}.w2.lora_B.weight": torch.randn(1, 7, 2),
+    }
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"target_modules": ["q_proj", "experts"]},
+        {"target_modules": "experts"},
+        {"art_lora_layout": {"qwen_parameterization": "tied_v0"}},
+        {"art_lora_layout": {"qwen_parameterization": "tinker_v1"}},
+    ],
+)
+@pytest.mark.parametrize("down_only", [False, True])
+def test_qwen4_import_requires_complete_declared_experts(config, down_only):
+    partial = {
+        k: v for k, v in _qwen4_expert_block().items() if (".w2." in k) == down_only
+    }
+    with pytest.raises(ValueError, match="requires w1, w2 and w3"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(partial, adapter_config=config)
+
+
+def test_qwen4_import_omitted_up_factor_requires_tied_weights() -> None:
+    block = _qwen4_expert_block()
+    del block[
+        "base_model.model.model.language_model.layers.1.mlp.experts.w3.lora_A.weight"
+    ]
+    config: dict[str, Any] = {"r": 2, "target_modules": ["experts"]}
+    for mode in (None, "tied_v0"):
+        if mode:
+            config["art_lora_layout"] = {"qwen_parameterization": mode}
+        restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+            block, adapter_config=config
+        )
+        torch.testing.assert_close(
+            restored[
+                "base_model.model.model.layers.1.mlp.experts.2.gate_up_proj.lora_A.weight"
+            ],
+            block[
+                "base_model.model.model.language_model.layers.1.mlp.experts.w1.lora_A.weight"
+            ][0],
+        )
+
+    config["art_lora_layout"] = {"qwen_parameterization": "tinker_v1"}
+    with pytest.raises(ValueError, match="w3.*expected both LoRA factors"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(block, adapter_config=config)
+
+
+@pytest.mark.parametrize("factor", ["w1.lora_B", "w2.lora_A", "w3.lora_B"])
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_qwen4_import_rejects_truncated_expert_axes(factor, count):
+    block = _qwen4_expert_block()
+    key = f"base_model.model.model.language_model.layers.1.mlp.experts.{factor}.weight"
+    block[key] = block[key][:count]
+    with pytest.raises(ValueError, match="expert count"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+            block, adapter_config={"r": 2, "target_modules": ["experts"]}
+        )
+
+
+@pytest.mark.parametrize(
+    ("shape", "error"), [((2, 7, 2), "outer expert count"), ((7, 2), "3D LoRA")]
+)
+def test_qwen4_import_checks_shared_factor_shape(shape, error):
+    block = _qwen4_expert_block()
+    block[
+        "base_model.model.model.language_model.layers.1.mlp.experts.w2.lora_B.weight"
+    ] = torch.randn(shape)
+    with pytest.raises(ValueError, match=error):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+            block, adapter_config={"r": 2, "target_modules": ["experts"]}
+        )
+
+
+def test_qwen4_import_respects_default_tying_in_recorded_layout() -> None:
+    prefix = "base_model.model.model.language_model.layers.1.mlp.experts"
+    block = _qwen4_expert_block()
+    config = {"art_lora_layout": {"expert": "shared_outer"}}
+    block[f"{prefix}.w3.lora_A.weight"] += 1
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(block, adapter_config=config)
+
+
+def test_qwen4_import_rejects_uneven_gate_up_split() -> None:
+    prefix = "base_model.model.model.language_model.layers.1.mlp.experts"
+    block = _qwen4_expert_block()
+    block[f"{prefix}.w1.lora_B.weight"] = torch.randn(3, 4, 2)
+    block[f"{prefix}.w3.lora_B.weight"] = torch.randn(3, 6, 2)
+    with pytest.raises(ValueError, match="equal widths"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(block, adapter_config={})

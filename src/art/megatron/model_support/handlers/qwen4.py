@@ -59,7 +59,31 @@ def _require_complete_experts(prefix: str, projections: set[str]) -> None:
         {"gate_up_proj", "down_proj"},
         {"gate_proj", "up_proj", "down_proj"},
     ):
-        raise ValueError(f"{prefix}: Qwen4 vLLM export requires w1, w2 and w3")
+        raise ValueError(f"{prefix}: Qwen4 vLLM adapter requires w1, w2 and w3")
+
+
+def _check_expert_count(
+    prefix: str,
+    proj: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    expected: int | None,
+) -> int:
+    # Only the outer factors (gate/up A and down B) can be shared. Expanding
+    # a singleton inner factor would silently copy one expert to every slot.
+    inner, outer = (a, b) if proj == "down_proj" else (b, a)
+    if inner.ndim != 3 or outer.ndim != 3:
+        raise ValueError(f"{prefix}.{proj}: expected 3D LoRA factors")
+    count = int(inner.shape[0])
+    if count < 1 or (expected is not None and count != expected):
+        raise ValueError(
+            f"{prefix}.{proj}: expected expert count {expected or '>= 1'}, got {count}"
+        )
+    if outer.shape[0] not in (1, count):
+        raise ValueError(
+            f"{prefix}.{proj}: expected outer expert count 1 or {count}, got {outer.shape[0]}"
+        )
+    return count
 
 
 def _qwen4_to_vllm_lora_tensors(
@@ -100,6 +124,7 @@ def _qwen4_to_vllm_lora_tensors(
         vllm_prefix = _to_vllm_key(prefix)
         projections = {proj for _, proj, _ in entries}
         _require_complete_experts(prefix, projections)
+        num_experts = None
         for proj in sorted(projections):
             down = proj == "down_proj"
             a = entries.get(("stacked" if down else "shared", proj, "lora_A"))
@@ -108,12 +133,12 @@ def _qwen4_to_vllm_lora_tensors(
                 raise ValueError(
                     f"{prefix}.{proj}: expected shared and stacked LoRA factors"
                 )
-            emit_projection(
-                vllm_prefix,
-                proj,
-                a if down else a.unsqueeze(0),
-                b.unsqueeze(0) if down else b,
-            )
+            if down:
+                b = b.unsqueeze(0)
+            else:
+                a = a.unsqueeze(0)
+            num_experts = _check_expert_count(prefix, proj, a, b, num_experts)
+            emit_projection(vllm_prefix, proj, a, b)
 
     # 2. Per-expert (`mlp.experts.{e}.{gate_up_proj,down_proj}.*`) -> canonical 3D `w1/w2/w3`
     per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
@@ -203,22 +228,31 @@ def _qwen4_from_vllm_lora_tensors(
             used_keys.add(key)
 
     layout = adapter_config.get("art_lora_layout")
+    # Match LoraLayout's default for a recorded layout. Only unannotated
+    # adapters rely on the values of the gate and up factors to infer tying.
     parameterization = (
-        layout.get("qwen_parameterization") if isinstance(layout, dict) else None
+        layout.get("qwen_parameterization", "tied_v0")
+        if isinstance(layout, dict)
+        else None
     )
+    targets = adapter_config.get("target_modules") or ()
+    if isinstance(targets, str):
+        targets = (targets,)
+    require_complete = isinstance(layout, dict) or "experts" in targets
     for prefix, entries in expert_groups.items():
         art_prefix = _from_vllm_key(prefix)
-        num_experts = max(int(t.shape[0]) for t in entries.values())
+        num_experts = None
         factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         for slot, proj in (("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")):
             a = entries.get((slot, "lora_A"))
             b = entries.get((slot, "lora_B"))
             if a is None and b is None:
                 continue
-            if slot == "w3" and a is None:
+            if slot == "w3" and a is None and parameterization != "tinker_v1":
                 a = entries.get(("w1", "lora_A"))
             if a is None or b is None:
                 raise ValueError(f"{prefix}.{slot}: expected both LoRA factors")
+            num_experts = _check_expert_count(prefix, proj, a, b, num_experts)
             factors[proj] = (
                 a.expand(num_experts, -1, -1),
                 b.expand(num_experts, -1, -1),
@@ -238,14 +272,20 @@ def _qwen4_from_vllm_lora_tensors(
             gate_a, gate_b = factors["gate_proj"]
             up_a, up_b = factors["up_proj"]
             if gate_a.dtype == up_a.dtype and torch.equal(gate_a, up_a):
+                # Export splits the fused B in half. Unequal widths would move
+                # rows between gate and up even if the total shape is correct.
+                if gate_b.shape[1] != up_b.shape[1]:
+                    raise ValueError(f"{prefix}: w1 and w3 must have equal widths")
                 del factors["gate_proj"], factors["up_proj"]
                 factors["gate_up_proj"] = (gate_a, torch.cat((gate_b, up_b), dim=1))
             elif parameterization == "tied_v0":
                 raise ValueError(
                     f"{prefix}: tied_v0 requires matching w1 and w3 LoRA-A factors"
                 )
+        if require_complete:
+            _require_complete_experts(prefix, set(factors))
         for proj, (a, b) in factors.items():
-            for expert in range(num_experts):
+            for expert in range(a.shape[0]):
                 key = f"{art_prefix}.{expert}.{proj}"
                 transformed[f"{key}.lora_A.weight"] = a[expert].clone().contiguous()
                 transformed[f"{key}.lora_B.weight"] = b[expert].clone().contiguous()
