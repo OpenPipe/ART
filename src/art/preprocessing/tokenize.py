@@ -36,7 +36,7 @@ from ..utils.chat_template import (
     merge_chat_template_kwargs,
     normalize_tool_call_arguments_for_chat_template,
 )
-from ..utils.grpo import rewards_have_zero_variance
+from ..utils.grpo import require_finite_rewards, rewards_have_zero_variance
 from .dynamo_tokens import choice_completion_logprobs, has_completion_logprobs
 from .moe_routing import (
     MoeRouteArray,
@@ -759,9 +759,10 @@ def tokenize_trajectory_groups(
         if not group:
             continue
         results: list[TokenizedResult] = []
-        zero_variance = rewards_have_zero_variance(
-            [trajectory.reward for trajectory in group]
-        )
+        rewards = [trajectory.reward for trajectory in group]
+        zero_variance = rewards_have_zero_variance(rewards)
+        if not zero_variance:
+            require_finite_rewards(rewards)
         # Calculate GRPO group mean and standard deviation
         reward_mean = sum(trajectory.reward for trajectory in group) / len(group)
         reward_std = 0.0
