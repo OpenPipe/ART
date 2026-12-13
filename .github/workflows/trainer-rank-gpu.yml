@@ -189,9 +189,12 @@ jobs:
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
             || git fetch --no-tags origin "${BASE_SHA}"
 
-          pattern='^src/art/(trainer_rank/|megatron/(_hybrid_ep/|hybrid_ep_setup\.py|setup\.sh|prefix_tree(_packing|_state)?\.py|context_parallel/|flex_attn/|gdn/|lora\.py|megatron_patches\.py|training/(finalize_grads|microbatches)\.py))'
-          changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
-          critical="$(printf '%s\n' "${changed}" | grep -E "${pattern}" || true)"
+          # Model handlers and per-model LoRA wrappers also change the shared trainer.
+          directories='^src/art/(trainer_rank/|megatron/(_hybrid_ep|context_parallel|flex_attn|gdn|model_support)/)'
+          runtime='^src/art/megatron/(hybrid_ep_setup\.py|setup\.sh|prefix_tree(_packing|_state)?\.py|megatron_patches\.py|training/(finalize_grads|microbatches)\.py)$'
+          adapters='^src/art/megatron/(selective_lm_head|weights/adapter_export|(.*/)?([^/]+_)?lora(_[^/]+)?)\.py$'
+          changed="$(git diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")"
+          critical="$(printf '%s\n' "${changed}" | grep -E -e "${directories}" -e "${runtime}" -e "${adapters}" || true)"
           if [ -n "${critical}" ]; then
             echo "required=true" >> "${GITHUB_OUTPUT}"
             {

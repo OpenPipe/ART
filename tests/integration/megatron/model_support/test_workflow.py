@@ -12,7 +12,8 @@ from art.megatron.model_support.spec import (
 )
 from art.pipeline_tuner import PipelineTuneSettings
 
-from .validation_spec import ValidationStageResult
+from . import workflow
+from .validation_spec import ValidationReport, ValidationStageResult
 from .workflow import (
     INCLUDE_FLASH_SENSITIVITY_ENV,
     MANDATORY_VALIDATION_STAGES,
@@ -871,6 +872,13 @@ def test_build_validation_stage_names_has_fixed_order() -> None:
 
 
 def test_validated_architecture_representative_models_are_fixed() -> None:
+    assert workflow.PENDING_WORKFLOW_SPECS == {
+        "dsv41",
+        "glm53",
+        "inkling2",
+        "nemotron_35_super_vl",
+        "qwen4_moe",
+    }
     assert validated_architecture_representative_models() == [
         "meta-llama/Llama-3.2-1B-Instruct",
         "Qwen/Qwen3-30B-A3B",
@@ -884,6 +892,62 @@ def test_validated_architecture_representative_models_are_fixed() -> None:
         "openai/gpt-oss-20b",
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
     ]
+
+
+@pytest.mark.parametrize(
+    "pending, error",
+    [
+        (workflow.PENDING_WORKFLOW_SPECS - {"dsv41"}, "missing=.*dsv41"),
+        (workflow.PENDING_WORKFLOW_SPECS | {"retired"}, "unknown=.*retired"),
+        (workflow.PENDING_WORKFLOW_SPECS | {"glm52"}, "overlap=.*glm52"),
+    ],
+)
+def test_architecture_preflight_rejects_registry_drift(monkeypatch, pending, error):
+    monkeypatch.setattr(workflow, "PENDING_WORKFLOW_SPECS", pending)
+    with pytest.raises(RuntimeError, match=error):
+        validated_architecture_representative_models()
+
+
+@pytest.mark.parametrize(
+    "flags", [[], ["--stop-on-failure"]], ids=["scheduled", "sequential"]
+)
+def test_all_architectures_discloses_pending_specs(
+    monkeypatch, tmp_path, capsys, flags
+):
+    from . import workflow_scheduler
+
+    def successful_report(*, base_model, **kwargs):
+        return ValidationReport(
+            git={},
+            base_model=base_model,
+            model_key=workflow.get_model_support_spec(base_model).key,
+            passed=True,
+            complete=True,
+        )
+
+    monkeypatch.setattr(workflow, "build_validation_report", successful_report)
+    monkeypatch.setattr(
+        workflow_scheduler,
+        "build_scheduled_validation_reports",
+        lambda *, base_models, **kwargs: [
+            successful_report(base_model=m) for m in base_models
+        ],
+    )
+    output = tmp_path / "all.json"
+    assert (
+        workflow.main(["--all-architectures", "--output-json", str(output), *flags])
+        == 0
+    )
+    report = json.loads(output.read_text())
+    assert [
+        r["base_model"] for r in report["reports"]
+    ] == validated_architecture_representative_models()
+    assert report["passed"] and not report["complete"]
+    assert report["pending_architectures"] == sorted(workflow.PENDING_WORKFLOW_SPECS)
+    assert (
+        "pending_architectures=" + ",".join(report["pending_architectures"])
+        in capsys.readouterr().out
+    )
 
 
 def test_aliases_use_their_measured_throughput_fingerprints() -> None:
