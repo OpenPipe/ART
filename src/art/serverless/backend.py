@@ -853,6 +853,8 @@ class ServerlessBackend:
             verbose: Whether to print verbose output.
             delete: Whether to delete files from S3 that don't exist in source.
         """
+        import tempfile
+
         from art.utils.s3 import build_s3_path, ensure_bucket_exists, s3_sync
 
         assert model.id is not None, "Model ID is required"
@@ -875,14 +877,6 @@ class ServerlessBackend:
             if verbose:
                 print(f"Pushing checkpoint step {step} to S3...")
 
-            # Pull from W&B to local temp dir
-            checkpoint_dir = await self._experimental_pull_model_checkpoint(
-                model,
-                step=step,
-                verbose=verbose,
-            )
-
-            # Push to S3
             s3_path = build_s3_path(
                 model_name=model._storage_name(),
                 project=model.project,
@@ -890,7 +884,13 @@ class ServerlessBackend:
                 s3_bucket=s3_bucket,
                 prefix=prefix,
             )
-            await s3_sync(checkpoint_dir, s3_path, verbose=verbose, delete=delete)
+            # A direct checkpoint download can contain unrelated local files.
+            # Stage only this artifact and release the space after each sync.
+            with tempfile.TemporaryDirectory() as checkpoint_dir:
+                await self._experimental_pull_model_checkpoint(
+                    model, step=step, local_path=checkpoint_dir, verbose=verbose
+                )
+                await s3_sync(checkpoint_dir, s3_path, verbose=verbose, delete=delete)
 
         if verbose:
             print(f"Successfully pushed {len(steps)} checkpoint(s) to S3.")
