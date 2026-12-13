@@ -72,7 +72,7 @@ def test_qwen4_registry_and_handler_contract() -> None:
     assert all("ple" not in t for t in targets)
 
 
-def test_qwen4_peft_codec_shared_outer_and_per_expert_roundtrip() -> None:
+def test_qwen4_peft_codec_shared_outer_roundtrip() -> None:
     torch.manual_seed(0)
     r, h, inter, num_experts = 4, 16, 8, 6
 
@@ -109,6 +109,7 @@ def test_qwen4_peft_codec_shared_outer_and_per_expert_roundtrip() -> None:
         "r": r,
         "lora_alpha": r,
         "target_modules": ["q_proj", "gate_proj", "experts", "lm_head"],
+        "art_lora_layout": {"expert": "shared_outer"},
     }
     vllm_tensors, vllm_cfg = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
         art_shared, adapter_config=cfg
@@ -169,6 +170,14 @@ def test_qwen4_peft_codec_shared_outer_and_per_expert_roundtrip() -> None:
     assert set(rt_art.keys()) == set(art_shared.keys())
     for k in art_shared:
         assert torch.equal(rt_art[k], art_shared[k]), f"Mismatch on {k}"
+
+    # Legacy untagged stacked adapters still load even though the default
+    # per-expert trainer now publishes indexed tensors.
+    legacy = {k: v for k, v in vllm_cfg.items() if k != "art_lora_layout"}
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        vllm_tensors, adapter_config=legacy
+    )
+    torch.testing.assert_close(restored, art_shared, rtol=0, atol=0)
 
 
 def test_qwen4_hc4_and_mixer_shapes_and_grads() -> None:
@@ -468,13 +477,27 @@ def test_qwen4_peft_codec_distinct_w1_w3_lora_a_roundtrip() -> None:
             art_tensors[f"{art_prefix}.{e}.down_proj.lora_B.weight"], w2_b[0]
         )
 
-    # Lossless round-trip back to vLLM 3D format
-    vllm_out, _ = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
+    # The old 3D loader only uses the first outer factor. Republish the
+    # untagged adapter in indexed form, preserving each expert's operator.
+    vllm_out, published = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(
         art_tensors, adapter_config=cfg
     )
-    assert set(vllm_out.keys()) == set(vllm_in.keys())
-    for k in vllm_in:
-        assert torch.equal(vllm_out[k], vllm_in[k]), f"Mismatch on {k}"
+    assert len(vllm_out) == 6 * num_experts
+    for proj, expected in (
+        ("gate_proj", w1_b @ w1_a),
+        ("up_proj", w3_b @ w3_a),
+        ("down_proj", w2_b @ w2_a),
+    ):
+        for e in range(num_experts):
+            key = f"{vllm_prefix}.{e}.{proj}"
+            a = vllm_out[f"{key}.lora_A.weight"]
+            b = vllm_out[f"{key}.lora_B.weight"]
+            assert a.ndim == b.ndim == 2
+            torch.testing.assert_close(b @ a, expected[e])
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        vllm_out, adapter_config=published
+    )
+    torch.testing.assert_close(restored, art_tensors, rtol=0, atol=0)
 
 
 def test_qwen4_host_ple_table_shm_and_multirank_pp_load(
@@ -895,6 +918,12 @@ def test_qwen4_split_expert_roundtrip_preserves_targets_and_equal_factors(projec
     assert "gate_up_proj" not in cfg["target_modules"]
     for proj in projections:
         assert proj in cfg["target_modules"]
+        assert (
+            published[
+                f"base_model.model.model.language_model.layers.1.mlp.experts.2.{proj}.lora_A.weight"
+            ].ndim
+            == 2
+        )
     restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(published, adapter_config=cfg)
     torch.testing.assert_close(restored, raw, rtol=0, atol=0)
 
@@ -1038,6 +1067,120 @@ def _qwen4_expert_block() -> dict[str, torch.Tensor]:
         f"{prefix}.w2.lora_A.weight": torch.randn(3, 2, 5),
         f"{prefix}.w2.lora_B.weight": torch.randn(1, 7, 2),
     }
+
+
+@pytest.mark.parametrize("outer", ["gate_up_proj.lora_A", "down_proj.lora_B"])
+def test_qwen4_shared_outer_rejects_divergent_experts(outer):
+    cfg = {"art_lora_layout": {"expert": "shared_outer"}}
+    raw = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(
+        _qwen4_expert_block(), adapter_config=cfg
+    )
+    raw[f"base_model.model.model.layers.1.mlp.experts.1.{outer}.weight"] += 1
+    with pytest.raises(ValueError, match="shared_outer"):
+        QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=cfg)
+    indexed, _ = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config={})
+    with pytest.raises(ValueError, match="shared_outer"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(indexed, adapter_config=cfg)
+
+
+def test_qwen4_indexed_tied_resume_and_malformed_experts(tmp_path):
+    from art.megatron.model_support.lora_disk import (
+        load_lora_tensors_for_megatron,
+        save_vllm_lora_tensors,
+    )
+
+    cfg = {
+        "base_model_name_or_path": "Qwen/Qwen4-35B-A3B",
+        "r": 2,
+        "target_modules": ["experts"],
+    }
+    stacked = _qwen4_expert_block()
+    raw = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(stacked, adapter_config=cfg)
+    indexed, published = QWEN4_MOE_HANDLER.to_vllm_lora_tensors(raw, adapter_config=cfg)
+    assert published == cfg and "art_lora_layout" not in cfg
+    prefix = "base_model.model.model.language_model.layers.1.mlp.experts"
+    for expert in range(3):
+        for proj, slot in (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")):
+            for side in ("A", "B"):
+                value = indexed[f"{prefix}.{expert}.{proj}.lora_{side}.weight"]
+                expected = stacked[f"{prefix}.{slot}.lora_{side}.weight"]
+                assert torch.equal(value, expected[expert if len(expected) > 1 else 0])
+    save_vllm_lora_tensors(tmp_path, indexed, published)
+    loaded = load_lora_tensors_for_megatron(tmp_path, provider=SimpleNamespace())
+    torch.testing.assert_close(loaded, raw, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="mix indexed and stacked"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(indexed | stacked, adapter_config=cfg)
+    indexed[f"{prefix}.2.up_proj.lora_A.weight"] += 1
+    save_vllm_lora_tensors(tmp_path, indexed, published)
+    with pytest.raises(ValueError, match="tied_v0"):
+        load_lora_tensors_for_megatron(tmp_path, provider=SimpleNamespace())
+    del indexed[f"{prefix}.2.up_proj.lora_B.weight"]
+    with pytest.raises(ValueError, match="differ across experts"):
+        QWEN4_MOE_HANDLER.from_vllm_lora_tensors(indexed, adapter_config=cfg)
+
+
+def test_qwen4_runtime_publish_layout_is_stable_after_experts_diverge(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from art.megatron import lora as lm
+    from art.megatron.weights.lora_publish import snapshot_vllm_lora_from_model
+    from art.trainer_rank import _lora_export
+    from art.utils.safetensors import SafetensorsLayout
+
+    monkeypatch.setattr(lm.ps, "get_expert_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lm.ps, "get_expert_data_parallel_rank", lambda: 0)
+    device = torch.device("cpu")
+    modules = [
+        lm.LoRA(
+            f"base_model.model.model.layers.1.mlp.experts.{{expert}}.{site}",
+            inputs,
+            outputs,
+            2,
+            4,
+            torch.float32,
+            device,
+            num_local_experts=3,
+        )
+        for site, inputs, outputs in (("gate_up_proj", 7, 10), ("down_proj", 5, 7))
+    ]
+    config = {"r": 2, "lora_alpha": 4, "target_modules": ["experts"]}
+    options: dict[str, Any] = dict(
+        model=modules,
+        adapter_dtypes={},
+        handler=QWEN4_MOE_HANDLER,
+        adapter_config=config,
+        rank=0,
+        world_size=1,
+    )
+    with torch.no_grad():
+        for module in modules:
+            module.A_T.zero_()
+            module.B_T.zero_()
+        initial = snapshot_vllm_lora_from_model(**options)
+        assert initial is not None
+        layout = SafetensorsLayout(initial.tensors)
+        for module in modules:
+            module.A_T.normal_()
+            module.B_T.normal_()
+        trained = snapshot_vllm_lora_from_model(**options)
+    assert trained is not None
+    assert trained.adapter_config == initial.adapter_config == config
+    assert len(trained.tensors) == 18
+    assert all(v.ndim == 2 for v in trained.tensors.values())
+    layout.bind(trained.tensors)
+
+    plan = _lora_export._prepare_vllm_lora_publish(**options, runtime=(0, device))
+    inputs = _lora_export._exchange_vllm_lora_publish(plan)
+    assert inputs is not None
+    tensors, cfg = _lora_export._build_vllm_lora_tensors_from_inputs(inputs)
+    assert cfg == config
+    torch.testing.assert_close(tensors, trained.tensors, rtol=0, atol=0)
+    restored = QWEN4_MOE_HANDLER.from_vllm_lora_tensors(tensors, adapter_config=cfg)
+    expected = {
+        key: tensor
+        for module in modules
+        for key, tensor in module.sharded_lora_state_dict().items()
+    }
+    torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("partial", [False, True])

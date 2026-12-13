@@ -32,13 +32,16 @@ _ART_COMPACT_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.mlp\.experts)\.(?P<storage>shared|stacked)\."
     r"(?P<proj>gate_up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
 )
-_ART_PER_EXPERT_KEY_RE = re.compile(
+_INDEXED_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.mlp\.experts)\.(?P<expert>\d+)\."
     r"(?P<proj>gate_up_proj|gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
 )
 _VLLM_3D_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.mlp\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
 )
+_VLLM_SLOTS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+type _ExpertFactors = dict[tuple[str, str], torch.Tensor]
 
 
 def _to_vllm_key(key: str) -> str:
@@ -60,6 +63,55 @@ def _require_complete_experts(prefix: str, projections: set[str]) -> None:
         {"gate_proj", "up_proj", "down_proj"},
     ):
         raise ValueError(f"{prefix}: Qwen4 vLLM adapter requires w1, w2 and w3")
+
+
+def _indexed_experts(
+    tensors: dict[str, torch.Tensor], used_keys: set[str]
+) -> dict[str, dict[int, _ExpertFactors]]:
+    groups: dict[str, dict[int, _ExpertFactors]] = {}
+    for key, tensor in tensors.items():
+        match = _INDEXED_EXPERT_KEY_RE.match(key)
+        if match is None:
+            continue
+        factors = groups.setdefault(match["prefix"], {}).setdefault(
+            int(match["expert"]), {}
+        )
+        slot = (match["proj"], match["lora"])
+        if slot in factors:
+            raise ValueError(f"{key}: duplicate indexed expert factor")
+        if tensor.ndim != 2:
+            raise ValueError(f"{key}: expected a 2D indexed expert factor")
+        factors[slot] = tensor
+        used_keys.add(key)
+
+    for prefix, experts in groups.items():
+        if max(experts) + 1 != len(experts):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
+        slots = experts[0].keys()
+        if any(group.keys() != slots for group in experts.values()):
+            raise ValueError(f"{prefix}: expert projections differ across experts")
+        projections = {proj for proj, _ in slots}
+        if "gate_up_proj" in projections and projections & {"gate_proj", "up_proj"}:
+            raise ValueError(f"{prefix}: mixed fused and split expert projections")
+        _require_complete_experts(prefix, projections)
+        for proj in projections:
+            if (proj, "lora_A") not in slots or (proj, "lora_B") not in slots:
+                raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
+        for slot, first in experts[0].items():
+            if any(
+                group[slot].shape != first.shape or group[slot].dtype != first.dtype
+                for group in experts.values()
+            ):
+                raise ValueError(
+                    f"{prefix}.{slot}: inconsistent expert shapes or dtypes"
+                )
+    return groups
+
+
+def _shared_outer(prefix: str, factor: torch.Tensor) -> torch.Tensor:
+    if factor.shape[0] > 1 and not torch.equal(factor, factor[:1].expand_as(factor)):
+        raise ValueError(f"{prefix}: distinct outer factors in a shared_outer adapter")
+    return factor[:1].contiguous()
 
 
 def _check_expert_count(
@@ -91,24 +143,25 @@ def _qwen4_to_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Export Qwen4 ART LoRA tensors to vLLM `Qwen4Exp` canonical 3D PEFT format."""
+    """Export Qwen4 routed experts for vLLM's shared or indexed MoE loader."""
     transformed: dict[str, torch.Tensor] = {}
     used_keys: set[str] = set()
+    layout = adapter_config.get("art_lora_layout") or {}
 
     def emit_projection(
-        vllm_prefix: str, proj: str, a: torch.Tensor, b: torch.Tensor
+        vllm_prefix: str, proj: str, a: torch.Tensor, b: torch.Tensor, *, shared: bool
     ) -> None:
-        a, b = a.contiguous(), b.contiguous()
         if proj == "gate_up_proj":
-            b1, b3 = torch.chunk(b, 2, dim=1)
-            transformed[f"{vllm_prefix}.w1.lora_A.weight"] = a
-            transformed[f"{vllm_prefix}.w1.lora_B.weight"] = b1.contiguous()
-            transformed[f"{vllm_prefix}.w3.lora_A.weight"] = a.clone()
-            transformed[f"{vllm_prefix}.w3.lora_B.weight"] = b3.contiguous()
+            if b.size(-2) % 2:
+                raise ValueError(f"{vllm_prefix}: gate and up must have equal widths")
+            gate_b, up_b = b.chunk(2, dim=-2)
+            pairs = (("gate_proj", a, gate_b), ("up_proj", a.clone(), up_b))
         else:
-            slot = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[proj]
-            transformed[f"{vllm_prefix}.{slot}.lora_A.weight"] = a
-            transformed[f"{vllm_prefix}.{slot}.lora_B.weight"] = b
+            pairs = ((proj, a, b),)
+        for name, left, right in pairs:
+            slot = _VLLM_SLOTS[name] if shared else name
+            transformed[f"{vllm_prefix}.{slot}.lora_A.weight"] = left.contiguous()
+            transformed[f"{vllm_prefix}.{slot}.lora_B.weight"] = right.contiguous()
 
     # 1. Compact `shared_outer` (`mlp.experts.{shared,stacked}.*`) -> canonical 3D `w1/w2/w3`
     compact_groups: dict[str, dict[tuple[str, str, str], torch.Tensor]] = {}
@@ -138,42 +191,33 @@ def _qwen4_to_vllm_lora_tensors(
             else:
                 a = a.unsqueeze(0)
             num_experts = _check_expert_count(prefix, proj, a, b, num_experts)
-            emit_projection(vllm_prefix, proj, a, b)
+            emit_projection(vllm_prefix, proj, a, b, shared=True)
 
-    # 2. Per-expert (`mlp.experts.{e}.{gate_up_proj,down_proj}.*`) -> canonical 3D `w1/w2/w3`
-    per_expert: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}
-    for key, tensor in tensors.items():
-        if key in used_keys:
-            continue
-        match = _ART_PER_EXPERT_KEY_RE.match(key)
-        if match is not None:
-            per_expert.setdefault(match.group("prefix"), {}).setdefault(
-                int(match.group("expert")), {}
-            )[(match.group("proj"), match.group("lora"))] = tensor
-            used_keys.add(key)
-
-    def _maybe_fold_shared(stacked: torch.Tensor) -> torch.Tensor:
-        if stacked.shape[0] > 1 and bool(
-            torch.equal(stacked, stacked[:1].expand_as(stacked))
-        ):
-            return stacked[:1].contiguous()
-        return stacked.contiguous()
-
+    # Default LoraLayout omits its metadata. Never infer sharing from identical
+    # values: zero-initialized factors can diverge on the next optimizer step.
+    per_expert = _indexed_experts(tensors, used_keys)
+    shared = layout.get("expert") == "shared_outer"
+    if compact_groups and (
+        layout.get("expert") == "per_expert" or (per_expert and not shared)
+    ):
+        raise ValueError("Qwen4 compact experts require shared_outer")
     for prefix, experts_map in per_expert.items():
+        if prefix in compact_groups:
+            raise ValueError(f"{prefix}: mixed compact and indexed experts")
         vllm_prefix = _to_vllm_key(prefix)
-        num_experts = max(experts_map) + 1
-        if num_experts != len(experts_map):
-            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
-        slots = set(experts_map[0])
-        if any(set(group) != slots for group in experts_map.values()):
-            raise ValueError(f"{prefix}: expert projections differ across experts")
-        projections = {proj for proj, _ in slots}
-        if "gate_up_proj" in projections and projections & {"gate_proj", "up_proj"}:
-            raise ValueError(f"{prefix}: mixed fused and split expert projections")
-        _require_complete_experts(prefix, projections)
+        num_experts = len(experts_map)
+        projections = {proj for proj, _ in experts_map[0]}
         for proj in sorted(projections):
-            if (proj, "lora_A") not in slots or (proj, "lora_B") not in slots:
-                raise ValueError(f"{prefix}.{proj}: expected both LoRA factors")
+            if not shared:
+                for expert, factors in experts_map.items():
+                    emit_projection(
+                        f"{vllm_prefix}.{expert}",
+                        proj,
+                        factors[proj, "lora_A"],
+                        factors[proj, "lora_B"],
+                        shared=False,
+                    )
+                continue
             a = torch.stack(
                 [experts_map[e][proj, "lora_A"] for e in range(num_experts)]
             )
@@ -181,10 +225,10 @@ def _qwen4_to_vllm_lora_tensors(
                 [experts_map[e][proj, "lora_B"] for e in range(num_experts)]
             )
             if proj == "down_proj":
-                b = _maybe_fold_shared(b)
+                b = _shared_outer(prefix, b)
             else:
-                a = _maybe_fold_shared(a)
-            emit_projection(vllm_prefix, proj, a, b)
+                a = _shared_outer(prefix, a)
+            emit_projection(vllm_prefix, proj, a, b, shared=True)
 
     # 3. All remaining projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`,
     #    `in_proj_qkv`, `in_proj_z`, `out_proj`, `shared_expert.*`, `lm_head`)
@@ -200,7 +244,9 @@ def _qwen4_to_vllm_lora_tensors(
         transformed[vllm_key] = tensor
 
     vllm_config = dict(adapter_config)
-    raw_targets = list(vllm_config.get("target_modules") or [])
+    raw_targets = vllm_config.get("target_modules") or []
+    if isinstance(raw_targets, str):
+        raw_targets = [raw_targets]
     if compact_groups or per_expert:
         filtered = [t for t in raw_targets if t != "gate_up_proj"]
         if "experts" not in filtered:
@@ -214,11 +260,12 @@ def _qwen4_from_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
-    """Import vLLM `Qwen4Exp` 3D PEFT LoRA tensors back into ART canonical keys."""
+    """Restore indexed, shared and legacy stacked Qwen4 expert adapters."""
     transformed: dict[str, torch.Tensor] = {}
     used_keys: set[str] = set()
 
-    expert_groups: dict[str, dict[tuple[str, str], torch.Tensor]] = {}
+    indexed = _indexed_experts(tensors, used_keys)
+    expert_groups: dict[str, _ExpertFactors] = {}
     for key, tensor in tensors.items():
         match = _VLLM_3D_EXPERT_KEY_RE.match(key)
         if match is not None:
@@ -228,6 +275,9 @@ def _qwen4_from_vllm_lora_tensors(
             used_keys.add(key)
 
     layout = adapter_config.get("art_lora_layout")
+    shared = isinstance(layout, dict) and layout.get("expert") == "shared_outer"
+    if indexed and expert_groups:
+        raise ValueError("Qwen4 cannot mix indexed and stacked expert weights")
     # Match LoraLayout's default for a recorded layout. Only unannotated
     # adapters rely on the values of the gate and up factors to infer tying.
     parameterization = (
@@ -239,20 +289,40 @@ def _qwen4_from_vllm_lora_tensors(
     if isinstance(targets, str):
         targets = (targets,)
     require_complete = isinstance(layout, dict) or "experts" in targets
-    for prefix, entries in expert_groups.items():
+    for prefix in (*expert_groups, *indexed):
         art_prefix = _from_vllm_key(prefix)
         num_experts = None
         factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        for slot, proj in (("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")):
-            a = entries.get((slot, "lora_A"))
-            b = entries.get((slot, "lora_B"))
+        # Apply the same checks and tying rules to both formats. Stack only
+        # one layer at a time to bound peak memory when resuming training.
+        if prefix in indexed:
+            block = indexed[prefix]
+            entries = {
+                (proj, side): torch.stack(
+                    [block[e][proj, side] for e in range(len(block))]
+                )
+                for proj, side in block[0]
+            }
+        else:
+            entries = {
+                (proj, side): expert_groups[prefix][slot, side]
+                for proj, slot in _VLLM_SLOTS.items()
+                for side in ("lora_A", "lora_B")
+                if (slot, side) in expert_groups[prefix]
+            }
+        for proj in (*_VLLM_SLOTS, "gate_up_proj"):
+            a = entries.get((proj, "lora_A"))
+            b = entries.get((proj, "lora_B"))
             if a is None and b is None:
                 continue
-            if slot == "w3" and a is None and parameterization != "tinker_v1":
-                a = entries.get(("w1", "lora_A"))
+            if proj == "up_proj" and a is None and parameterization != "tinker_v1":
+                a = entries.get(("gate_proj", "lora_A"))
             if a is None or b is None:
+                slot = _VLLM_SLOTS.get(proj, proj)
                 raise ValueError(f"{prefix}.{slot}: expected both LoRA factors")
             num_experts = _check_expert_count(prefix, proj, a, b, num_experts)
+            if shared:
+                _shared_outer(prefix, b if proj == "down_proj" else a)
             factors[proj] = (
                 a.expand(num_experts, -1, -1),
                 b.expand(num_experts, -1, -1),
