@@ -350,7 +350,7 @@ class Qwen4PrefixTreeState:
     context_parallel_state: ArtContextParallelState | None = None
     max_logical_pos: int = -1
     # Per-microbatch AC recompute cache for frozen indexer `topk_indices`, keyed by `layer_number`.
-    _topk_cache: dict[int, tuple[tuple[int, ...], torch.device, Tensor]] = field(
+    _topk_cache: dict[int, tuple[tuple[int, ...], torch.device, Tensor] | None] = field(
         default_factory=dict, compare=False, repr=False
     )
 
@@ -368,13 +368,20 @@ def checkpointed_topk_indices(
     # standalone forwards can have identical shapes and different routes.
     if state is None:
         return compute()
+    cache = state._topk_cache
     if phase == "recompute":
-        entry = state._topk_cache.pop(layer_number, None)
-        if entry is not None and entry[:2] == (shape, device):
-            return entry[2]
+        entry = cache.get(layer_number)
+        if entry is not None:
+            del cache[layer_number]
+            if entry[:2] == (shape, device):
+                return entry[2]
     indices = compute()
     if phase == "save":
-        state._topk_cache[layer_number] = (shape, device, indices)
+        # Overlapping forwards can replay in any order. Drop the tensor and
+        # keep this layer uncached for the lifetime of the ambiguous state.
+        cache[layer_number] = (
+            None if layer_number in cache else (shape, device, indices)
+        )
     return indices
 
 
@@ -758,7 +765,9 @@ def build_qwen4_prefix_tree_state(
         groups = _batched_query_groups_to_device(
             q_rows_list, q_ends_list, p_idx_list, p_ends_list, device=device
         )
-        valid_tokens = int((g_row >= 0).sum().item())
+        # Terminal padding can repeat the root group, so count tokens from
+        # the parsed segments used to build cu_seqlens.
+        valid_tokens = segment_info[-1][1] if segment_info else 0
         cu_seqlens_t = (
             torch.from_numpy(cu_seqlens_np).to(device=device, dtype=torch.int32)
             if cu_seqlens_np is not None

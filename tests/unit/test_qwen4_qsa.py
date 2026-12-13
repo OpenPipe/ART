@@ -711,3 +711,53 @@ def test_overlapping_checkpoints_keep_their_own_indices(with_state: bool) -> Non
     assert [run(i, "recompute") for i in range(2)] == [0, 1]
     assert calls == ([0, 1] if with_state else [0, 1, 0, 1])
     assert all(state is None or not state._topk_cache for state in states)
+
+
+@pytest.mark.parametrize("second_parent", [0, 1])
+def test_qsa_terminal_padding_repeating_root(second_parent: int) -> None:
+    # ART also accepts padding that repeats the initial (group, parent) pair.
+    state = build_qwen4_prefix_tree_state(
+        group_ids=torch.tensor([[0, 0, 1, 1, 0, 0]]),
+        parent_ids=torch.tensor([[-1, -1, second_parent, second_parent, -1, -1]]),
+        device=torch.device("cpu"),
+    )
+    row = state.rows[0]
+    assert row.valid_tokens == 4
+    if second_parent == 1:
+        assert row.cu_seqlens is not None
+        assert row.cu_seqlens.tolist() == [0, 2, row.valid_tokens]
+    else:
+        assert not row.is_flat_varlen
+
+
+def test_overlapping_checkpoints_sharing_state_recompute_only_ambiguous_layer() -> None:
+    state = Qwen4PrefixTreeState(4, (), 0)
+    calls = []
+
+    def run(batch: int, phase: str, layer: int = 3) -> int:
+        def compute() -> torch.Tensor:
+            calls.append((batch, layer))
+            return torch.tensor(batch)
+
+        return int(
+            checkpointed_topk_indices(
+                state,
+                phase=phase,
+                layer_number=layer,
+                shape=(1, 2176, 256),
+                device=torch.device("cpu"),
+                compute=compute,
+            ).item()
+        )
+
+    assert run(0, "save", 7) == 0
+    assert run(0, "save") == 0
+    assert run(1, "save") == 1
+    assert run(0, "recompute") == 0
+    # The first replay cannot clear the ambiguity: batch 1 is still outstanding.
+    assert run(2, "save") == 2
+    assert run(1, "recompute") == 1
+    assert run(2, "recompute") == 2
+    assert run(0, "recompute", 7) == 0
+    assert calls.count((0, 7)) == 1
+    assert all(entry is None for entry in state._topk_cache.values())
