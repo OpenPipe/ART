@@ -181,6 +181,13 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
     with pytest.raises(ValueError, match="matching w1 and w3"):
         GLM53_HANDLER.from_vllm_lora_tensors(bad_2d, adapter_config=cfg)
     peft_3d[w3_key] = tied
+    # The fused width is still 32, but a midpoint split would move one up row
+    # into the gate projection.
+    uneven = dict(peft_3d)
+    uneven[w1_key.replace("lora_A", "lora_B")] = torch.randn(2, 15, r)
+    uneven[w3_key.replace("lora_A", "lora_B")] = torch.randn(2, 17, r)
+    with pytest.raises(ValueError, match="equal widths"):
+        GLM53_HANDLER.from_vllm_lora_tensors(uneven, adapter_config=cfg)
     unpacked = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
     for e in range(2):
         assert torch.equal(

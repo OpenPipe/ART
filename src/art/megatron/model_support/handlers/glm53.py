@@ -222,6 +222,10 @@ def _glm53_from_vllm_lora_tensors(
             raise ValueError(
                 f"{prefix}: GLM-5.3 gate_up_proj requires matching w1 and w3 LoRA-A factors"
             )
+        # The fused projection splits B at its midpoint, even if uneven
+        # inputs happen to add up to the expected total width.
+        if w1_b.shape[1] != w3_b.shape[1]:
+            raise ValueError(f"{prefix}: w1 and w3 must have equal widths")
         gate_up_b_3d = torch.cat((w1_b, w3_b), dim=1).contiguous()
         art_prefix = _from_vllm_key(prefix)
         for expert in range(num_experts):

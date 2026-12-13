@@ -1040,6 +1040,43 @@ def _qwen4_expert_block() -> dict[str, torch.Tensor]:
     }
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_qwen4_runtime_rejects_unrepresentable_untagged_experts(tmp_path, partial):
+    from art.megatron.model_support.lora_disk import (
+        load_lora_tensors_for_megatron,
+        save_vllm_lora_tensors,
+    )
+
+    layer = "base_model.model.model.language_model.layers.1"
+    block = _qwen4_expert_block()
+    block[f"{layer}.mlp.experts.w3.lora_A.weight"] += 1
+    if partial:
+        block = {k: v for k, v in block.items() if ".w1." in k}
+    # A matching attention site used to make a partially loaded slot look valid.
+    block[f"{layer}.self_attn.q_proj.lora_A.weight"] = torch.ones(2, 7)
+    block[f"{layer}.self_attn.q_proj.lora_B.weight"] = torch.ones(7, 2)
+    config = {
+        "base_model_name_or_path": "Qwen/Qwen4-35B-A3B",
+        "r": 2,
+        "target_modules": ["q_proj", "w1" if partial else "experts"],
+    }
+    save_vllm_lora_tensors(tmp_path, block, config)
+    inferred = load_lora_tensors_for_megatron(tmp_path)
+    assert (
+        "base_model.model.model.layers.1.mlp.experts.0.gate_proj.lora_A.weight"
+        in inferred
+    )
+    with pytest.raises(ValueError, match="tied_v0"):
+        load_lora_tensors_for_megatron(tmp_path, provider=SimpleNamespace())
+
+    save_vllm_lora_tensors(tmp_path, _qwen4_expert_block(), config)
+    loaded = load_lora_tensors_for_megatron(tmp_path, provider=SimpleNamespace())
+    assert (
+        "base_model.model.model.layers.1.mlp.experts.0.gate_up_proj.lora_A.weight"
+        in loaded
+    )
+
+
 @pytest.mark.parametrize(
     "config",
     [

@@ -785,7 +785,7 @@ def test_packed_varlen_and_prefix_tree_zero_cross_sequence_leakage() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu() -> None:
+def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu(tmp_path: Path) -> None:
     """Verify contiguous CP=2 (SWA left halo + KV-source all-gather + pre-sharded Engram)
     matches CP=1 forward logits and backward gradients exactly via local gloo / simulation.
     """
@@ -846,22 +846,23 @@ def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu() -> None:
         if p.requires_grad and p.grad is not None
     }
 
-    ctx = mp.get_context("spawn")
-    queue = ctx.Queue()
+    # Queue tensor handles can expire when workers exit before the parent
+    # reads them. Persist each rank's result until after the join.
     mp.spawn(
         _cp2_gloo_worker,
-        args=(2, port, cfg, model.state_dict(), input_ids, targets, hashes, queue),
+        args=(2, port, cfg, model.state_dict(), input_ids, targets, hashes, tmp_path),
         nprocs=2,
         join=True,
     )
-    results = [queue.get() for _ in range(2)]
-    results.sort(key=lambda item: item[0])
-    logits_cp2 = torch.cat([results[0][1], results[1][1]], dim=1)
+    results = [
+        torch.load(tmp_path / f"{rank}.pt", weights_only=True) for rank in range(2)
+    ]
+    logits_cp2 = torch.cat([logits for logits, _ in results], dim=1)
     assert torch.allclose(logits_cp2, logits_ref.detach(), atol=1e-4, rtol=1e-4)
 
     # Sum gradients across CP ranks (average loss was scaled by 1/2 per rank) and compare to CP=1!
     for name, g_ref in ref_grads.items():
-        g_cp = results[0][2][name] + results[1][2][name]
+        g_cp = results[0][1][name] + results[1][1][name]
         assert torch.allclose(g_cp, g_ref, atol=1e-4, rtol=1e-4), (
             f"CP=2 grad mismatch on {name}: max diff={(g_cp - g_ref).abs().max().item()}"
         )
@@ -876,7 +877,7 @@ def _cp2_gloo_worker(
     input_ids: torch.Tensor,
     targets: torch.Tensor,
     hashes_global: dict[int, torch.Tensor],
-    out_queue: Any,
+    result_dir: Path,
 ) -> None:
     import os
 
@@ -920,7 +921,7 @@ def _cp2_gloo_worker(
             for n, p in model.named_parameters()
             if p.requires_grad and p.grad is not None
         }
-        out_queue.put((rank, logits_local.detach().clone(), grads))
+        torch.save((logits_local.detach(), grads), result_dir / f"{rank}.pt")
     finally:
         dist.destroy_process_group()
 
@@ -2915,8 +2916,13 @@ def test_resolve_dsv41_tokenizer_source_downloads_when_missing_and_fails_loud(
         )
 
 
-@pytest.mark.parametrize("layout", ["per_expert", "shared_outer"])
-def test_dsv41_packed_expert_codec(layout: str) -> None:
+@pytest.mark.parametrize("layout", [None, "per_expert", "shared_outer"])
+def test_dsv41_packed_expert_codec(layout: str | None, tmp_path: Path) -> None:
+    from art.megatron.model_support.lora_disk import (
+        load_lora_tensors_for_megatron,
+        save_vllm_lora_tensors,
+    )
+
     (group,) = DSV41_HANDLER.expert_packed_lora_groups()
     prefix = "base_model.model.model.layers.1.ffn.experts"
     packed = {}
@@ -2934,13 +2940,39 @@ def test_dsv41_packed_expert_codec(layout: str) -> None:
             expected[
                 f"{prefix}.{e}.{slot.source_projection}.{slot.source_lora}.weight"
             ] = block[0 if shared else e]
+    config: dict[str, Any] = {
+        "base_model_name_or_path": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "r": 2,
+    }
+    if layout is not None:
+        config["art_lora_layout"] = {"expert": layout}
     published, config = DSV41_HANDLER.to_vllm_lora_tensors(
-        packed, adapter_config={"r": 2, "art_lora_layout": {"expert": layout}}
+        packed, adapter_config=config
     )
-    assert len(published) == 6
-    assert all(t.ndim == 3 for t in published.values())
-    restored = DSV41_HANDLER.from_vllm_lora_tensors(published, adapter_config=config)
+    # vLLM's shared mapping keeps only the first outer factor. Its ordinary
+    # mapping needs indexed 2D tensors, even if ART could reload either format.
+    dest = "base_model.model.language_model.model.layers.1.ffn.experts"
+    if layout == "shared_outer":
+        serving = {k.replace(prefix, dest): t for k, t in packed.items()}
+    else:
+        serving = {
+            f"{dest}.{e}.{slot.output_suffix}": packed[
+                f"{prefix}.{slot.output_suffix}"
+            ][e]
+            for slot in group.slots
+            for e in range(3)
+        }
+    torch.testing.assert_close(published, serving, rtol=0, atol=0)
+    save_vllm_lora_tensors(tmp_path, published, config)
+    restored = load_lora_tensors_for_megatron(tmp_path)
     torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+    # Split and packed publication must select the same serving format.
+    split, _ = DSV41_HANDLER.to_vllm_lora_tensors(expected, adapter_config=config)
+    torch.testing.assert_close(split, serving, rtol=0, atol=0)
+    inner = f"{prefix}.w3.lora_B.weight"
+    packed[inner] = packed[inner][:1]
+    with pytest.raises(ValueError, match="expert count"):
+        DSV41_HANDLER.to_vllm_lora_tensors(packed, adapter_config=config)
 
 
 def test_dsv41_default_lora_layout_is_shared_outer(

@@ -180,6 +180,10 @@ def load_lora_tensors_for_megatron(
 
             (layout or LoraLayout()).validate_config(adapter_config)
         adapter_config = with_model_attention_dimensions(adapter_config, provider)
+        # A running model has fixed LoRA sites. Missing metadata passed the
+        # check above as the default layout, so do not let the codec infer
+        # split sites from the weights and silently skip them on a tied model.
+        adapter_config.setdefault("art_lora_layout", {})
     return resolved_handler.from_vllm_lora_tensors(
         load_vllm_lora_tensors(lora_path),
         adapter_config=adapter_config,

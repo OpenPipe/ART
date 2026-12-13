@@ -67,6 +67,9 @@ _ART_LM_HEAD_VL = "base_model.model.language_model.lm_head"
 _PEFT_3D_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
 )
+_PEFT_INDEXED_EXPERT_KEY_RE = re.compile(
+    r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts\.\d+)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
+)
 _ART_SPLIT_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<expert>\d+)\."
     r"(?P<module>gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
@@ -812,7 +815,7 @@ def export_dsv41_model_lora_state_dict(model: Any) -> dict[str, Tensor]:
             p = module.adapter_model_prefix
             tensors[f"{p}.w2.lora_A.weight"] = module.w2_A.detach().clone()
             tensors[f"{p}.w2.lora_B.weight"] = module.w2_B.detach().clone()
-    return tensors
+    return _vllm_expert_tensors(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -1104,8 +1107,55 @@ def add_dsv41_adapter_weights_by_base(
 
 
 # ---------------------------------------------------------------------------
-# PEFT <-> ART Megatron Codec (`w1`/`w3`/`w2` 3D PEFT <-> per-expert ART keys)
+# PEFT <-> ART Megatron Codec (stacked or indexed PEFT <-> per-expert ART keys)
 # ---------------------------------------------------------------------------
+
+
+def _vllm_expert_tensors(
+    tensors: dict[str, Tensor], *, layout: str | None = None
+) -> dict[str, Tensor]:
+    # vLLM accepts stacked w1/w2/w3 only in shared mode, where it keeps
+    # expert zero's outer factors. Independent experts need indexed keys
+    # for the whole adapter, including layers whose factors happen to match.
+    slots = {
+        key: match
+        for key in tensors
+        if (match := _PEFT_3D_EXPERT_KEY_RE.match(key)) is not None
+    }
+    indexed = layout == "per_expert"
+    counts: dict[str, int] = {}
+    for key, match in slots.items():
+        factor = tensors[key]
+        if factor.ndim != 3:
+            raise ValueError(f"{key}: expected a 3D expert LoRA tensor")
+        outer = key.endswith(
+            ("w1.lora_A.weight", "w3.lora_A.weight", "w2.lora_B.weight")
+        )
+        count = factor.shape[0]
+        if outer and count == 1:
+            continue
+        if count < 1 or counts.setdefault(match["prefix"], count) != count:
+            raise ValueError(f"{key}: inconsistent expert count")
+        if outer:
+            if layout == "shared_outer":
+                if not torch.equal(factor, factor[:1].expand_as(factor)):
+                    raise ValueError(
+                        f"{key}: distinct factors in a shared_outer adapter"
+                    )
+                tensors[key] = factor[:1]
+            else:
+                indexed = True
+    if indexed:
+        for key, match in slots.items():
+            prefix = match["prefix"]
+            factor = tensors.pop(key)
+            for expert, value in enumerate(
+                factor.expand(counts[prefix], -1, -1).unbind()
+            ):
+                tensors[f"{prefix}.{expert}.{match['proj']}.{match['lora']}.weight"] = (
+                    value
+                )
+    return tensors
 
 
 def dsv41_to_vllm_lora_tensors(
@@ -1113,15 +1163,14 @@ def dsv41_to_vllm_lora_tensors(
     *,
     adapter_config: Mapping[str, Any],
 ) -> tuple[dict[str, Tensor], dict[str, Any]]:
-    """Convert ART internal LoRA tensors to canonical 3D PEFT tensors for Stark/vLLM.
+    """Convert ART internal LoRA tensors to PEFT tensors for Stark/vLLM.
 
     Canonical `vllm:v0.33.0` (`DeepseekV41ForCausalLM` VL wrapper, which vLLM
     instantiates even under `--language-model-only`) paths:
       - Attention: `language_model.model.layers.{i}.attn.{wq_a,wkv,wo_b}` (opt-in `wq_b`, `wo_a`)
       - Shared experts: `language_model.model.layers.{i}.ffn.shared_experts.{w1,w3,down_proj}`
-      - Routed experts: `language_model.model.layers.{i}.ffn.experts.{w1,w2,w3}` (collapsing
-        identical `shared_outer` factors `w1.lora_A`, `w3.lora_A`, `w2.lora_B`
-        to singleton `[1, ...]`)
+      - Routed experts: stacked `ffn.experts.{w1,w2,w3}` for shared outer
+        factors, indexed `ffn.experts.{e}.{w1,w2,w3}` for independent experts.
       - Unembed: `language_model.lm_head`
       - Pass `adapter_config={"language_model_only": True}` to omit the `language_model.`
         prefix for text-only standalone consumers.
@@ -1170,7 +1219,8 @@ def dsv41_to_vllm_lora_tensors(
         )
         out[norm_key] = tensor
 
-    return out, dict(adapter_config)
+    layout = (adapter_config.get("art_lora_layout") or {}).get("expert")
+    return _vllm_expert_tensors(out, layout=layout), dict(adapter_config)
 
 
 def dsv41_from_vllm_lora_tensors(
@@ -1178,7 +1228,7 @@ def dsv41_from_vllm_lora_tensors(
     *,
     adapter_config: Mapping[str, Any],
 ) -> dict[str, Tensor]:
-    """Restore 3D PEFT (`ffn.experts.{w1,w3,w2}`) tensors into ART per-expert internal keys.
+    """Restore stacked or indexed PEFT tensors into ART per-expert internal keys.
 
     Accepts both canonical (`attn`, `ffn.shared_experts.{w1,w3,down_proj}`, `ffn.experts`)
     and legacy (`self_attn`, `mlp.shared_experts.w2`, `mlp.experts`) input keys.
@@ -1186,7 +1236,18 @@ def dsv41_from_vllm_lora_tensors(
     language_model_only = bool(adapter_config.get("language_model_only", True))
     peft_3d: dict[str, dict[tuple[str, str], Tensor]] = {}
     used: set[str] = set()
+    out: dict[str, Tensor] = {}
+    proj_to_module = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
     for key, tensor in tensors.items():
+        indexed = _PEFT_INDEXED_EXPERT_KEY_RE.match(key)
+        if indexed is not None:
+            prefix = _canonicalize_dsv41_peft_key(
+                indexed["prefix"], language_model_only=language_model_only
+            )
+            module = proj_to_module[indexed["proj"]]
+            out[f"{prefix}.{module}.{indexed['lora']}.weight"] = tensor
+            used.add(key)
+            continue
         m = _PEFT_3D_EXPERT_KEY_RE.match(key)
         if m is not None:
             norm_prefix = _canonicalize_dsv41_peft_key(
@@ -1198,8 +1259,6 @@ def dsv41_from_vllm_lora_tensors(
             )
             used.add(key)
 
-    out: dict[str, Tensor] = {}
-    proj_to_module = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
     for prefix, slots in peft_3d.items():
         # Determine num_experts from any non-singleton outer dimension.
         num_experts = max(int(t.shape[0]) for t in slots.values())
