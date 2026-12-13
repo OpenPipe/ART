@@ -220,9 +220,6 @@ def create_sft_dataset_iterator(
     items_per_chunk = batch_size * chunk_size
     chunks_per_epoch = math.ceil(dataset_size / items_per_chunk)
 
-    # Convert initial_step (batch-based) to initial_chunk for skipping
-    initial_chunk = initial_step // chunk_size
-
     pbar = (
         tqdm(
             initial=initial_step, total=total_batches, desc="SFT Training", unit="step"
@@ -237,18 +234,21 @@ def create_sft_dataset_iterator(
             random.Random(seed + epoch).shuffle(epoch_trajs)
 
         for chunk_idx in range(chunks_per_epoch):
-            global_chunk_idx = epoch * chunks_per_epoch + chunk_idx
-
-            # Skip chunks before initial_step
-            if global_chunk_idx < initial_chunk:
-                continue
-
             chunk_start = chunk_idx * items_per_chunk
             chunk_end = min(chunk_start + items_per_chunk, dataset_size)
+            global_batch_step = epoch * batches_per_epoch + (chunk_start // batch_size)
+
+            # Skip batches before initial_step. The last chunk of an epoch can be
+            # shorter than chunk_size, so compare batch steps, not chunk indices.
+            skip_batches = initial_step - global_batch_step
+            if skip_batches > 0:
+                chunk_start = min(chunk_start + skip_batches * batch_size, chunk_end)
+                global_batch_step += skip_batches
             chunk_trajs = epoch_trajs[chunk_start:chunk_end]
+            if not chunk_trajs:
+                continue
 
             num_batches_in_chunk = math.ceil(len(chunk_trajs) / batch_size)
-            global_batch_step = epoch * batches_per_epoch + (chunk_start // batch_size)
             epoch_batch_step = chunk_start // batch_size
 
             chunk_lrs = full_schedule[
