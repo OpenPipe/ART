@@ -15,7 +15,13 @@ from .. import (
     ResponsesExchange,
     Trajectory,
 )
-from .._protocols import Endpoint, Exchange, build_exchange, endpoint_for_url
+from .._protocols import (
+    Endpoint,
+    Exchange,
+    _decode_sse_text,
+    build_exchange,
+    endpoint_for_url,
+)
 from .._scope import _get_current_scope
 
 logger = logging.getLogger(__name__)
@@ -27,7 +33,7 @@ _SSE_DELIMITERS = (b"\r\n\r\n", b"\n\n", b"\r\r")
 
 def _terminal_sse_event(endpoint: Endpoint, block: bytes) -> bool:
     try:
-        lines = block.decode("utf-8").splitlines()
+        lines = _decode_sse_text(block).split("\n")
     except UnicodeDecodeError:
         return False
     event_name: str | None = None
