@@ -1008,6 +1008,24 @@ def _apply_prefix_summaries_to_state(
 ) -> Tensor:
     if rank == 0:
         return initial_state.float().contiguous()
+    # B300's FP64 products dominate the packed CP8 forward. Apply the short
+    # prefix in rank order with one IEEE FP32 batched affine map per peer.
+    # Other model widths, longer scans and reduced-precision matmul policies
+    # retain the original FP64 carry.
+    if (
+        gathered.is_cuda
+        and gathered.dtype == initial_state.dtype == torch.float32
+        and initial_state.shape[-2:] == (128, 128)
+        and gathered.shape[0] <= 8
+        and torch.cuda.get_device_capability(gathered.device) == (10, 3)
+        and torch.backends.cuda.matmul.fp32_precision in ("none", "ieee")
+    ):
+        with torch.autocast(device_type="cuda", enabled=False):
+            state = initial_state.reshape(-1, 128, 128)
+            for peer in range(rank):
+                summary = gathered[peer].reshape(-1, 128, 256)
+                state = torch.baddbmm(summary[..., :128], summary[..., 128:], state)
+            return state.view_as(initial_state)
     multi = gathered.ndim == 5
     state = (initial_state if multi else initial_state[0]).double()
     value_dim = int(state.shape[-1])

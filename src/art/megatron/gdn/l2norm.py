@@ -170,7 +170,7 @@ def _get_fp32_l2norm_kernels() -> dict[str, Any]:
 
 
 class _DynamicL2NormFp32(torch.autograd.Function):
-    """Exact IEEE-754 FP32 L2-normalization preserving full mantissa for FP32 GDN."""
+    """L2 normalization with FP32 reductions and outputs for GDN."""
 
     @staticmethod
     def forward(ctx: Any, x: Tensor, eps: float) -> Tensor:
@@ -197,17 +197,19 @@ class _DynamicL2NormFp32(torch.autograd.Function):
             block_rows = _select_l2norm_block_rows(block_width)
             y_flat = torch.empty((rows, width), dtype=torch.float32, device=x.device)
             rstd = torch.empty((rows,), dtype=torch.float32, device=x.device)
-            kernels["fwd"][(triton.cdiv(rows, block_rows),)](
-                x_ptr=x_flat,
-                y_ptr=y_flat,
-                rstd_ptr=rstd,
-                eps=float(eps),
-                T=rows,
-                D=width,
-                BT=block_rows,
-                BD=block_width,
-                num_warps=4,
-            )
+            # Triton chooses the launch stream from the current CUDA device.
+            with torch.cuda.device(x.device):
+                kernels["fwd"][(triton.cdiv(rows, block_rows),)](
+                    x_ptr=x_flat,
+                    y_ptr=y_flat,
+                    rstd_ptr=rstd,
+                    eps=float(eps),
+                    T=rows,
+                    D=width,
+                    BT=block_rows,
+                    BD=block_width,
+                    num_warps=4,
+                )
             ctx.used_triton = True
             ctx.save_for_backward(y_flat, rstd)
             return y_flat.view(x.shape)
@@ -235,17 +237,18 @@ class _DynamicL2NormFp32(torch.autograd.Function):
             dx_flat = torch.empty(
                 (rows, width), dtype=ctx.input_dtype, device=y_f32.device
             )
-            kernels["bwd"][(triton.cdiv(rows, block_rows),)](
-                y_ptr=y_f32,
-                rstd_ptr=rstd,
-                dy_ptr=dy_flat,
-                dx_ptr=dx_flat,
-                T=rows,
-                D=width,
-                BT=block_rows,
-                BD=block_width,
-                num_warps=4,
-            )
+            with torch.cuda.device(y_f32.device):
+                kernels["bwd"][(triton.cdiv(rows, block_rows),)](
+                    y_ptr=y_f32,
+                    rstd_ptr=rstd,
+                    dy_ptr=dy_flat,
+                    dx_ptr=dx_flat,
+                    T=rows,
+                    D=width,
+                    BT=block_rows,
+                    BD=block_width,
+                    num_warps=4,
+                )
             return dx_flat.view(ctx.input_shape), None
 
         dy_f32 = dy.to(torch.float32)

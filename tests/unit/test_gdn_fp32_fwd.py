@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
 import torch
 
 pytest.importorskip("triton")
 
+from art.megatron.gdn import fp32_fwd  # noqa: E402
 from art.megatron.gdn.fp32_fwd import (  # noqa: E402
     FLA_CHUNK_SIZE,
     _chunk_local_cumsum_cpu,
     _get_triton_kernels,
-    _select_fwd_h_num_stages,
-    _select_fwd_o_num_stages,
-    _select_kkt_bk,
     fp32_chunk_fwd_h,
     fp32_chunk_fwd_intra,
     fp32_chunk_fwd_o,
@@ -201,6 +200,7 @@ def test_dynamic_l2norm_fp32_forward_and_backward() -> None:
     y.backward(grad_out)
     y_ref.backward(grad_out.double())
     assert x_bf16.grad is not None and x_bf16.grad.dtype == torch.bfloat16
+    assert x_f64.grad is not None
     torch.testing.assert_close(
         x_bf16.grad.float(), x_f64.grad.float(), rtol=2e-2, atol=2e-2
     )
@@ -291,175 +291,165 @@ def test_gdn_causal_conv_uses_silu_fp32_for_silu(
 )
 @pytest.mark.parametrize("width", [64, 128, 256])
 def test_fp32_fwd_kernels_compile_within_shared_memory(
-    arch: int, shared_limit: int, width: int
+    arch: int, shared_limit: int, width: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify all five fp32_fwd Triton kernels fit SMEM across Hopper/Blackwell."""
+    """Compile the actual packed launches, including the separate CP summary."""
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
-    kernels = _get_triton_kernels()
     target = GPUTarget("cuda", arch, 32)
+    kernels = _get_triton_kernels()
+    launches: list[str] = []
 
-    kkt_src = ASTSource(
-        kernels["kkt"],
-        signature={
-            "k_ptr": "*fp32",
-            "beta_ptr": "*bf16",
-            "g_ptr": "*fp32",
-            "A_ptr": "*fp32",
-            "cu_seqlens": "*i32",
-            "chunk_indices": "*i32",
-            "T": "i32",
-        },
-        constexprs={
-            "H": 48,
-            "Hg": 16,
-            "K": width,
-            "BT": FLA_CHUNK_SIZE,
-            "BK": _select_kkt_bk(width, shared_limit),
-            "IS_VARLEN": True,
-        },
-    )
-    assert (
-        triton.compile(
-            kkt_src, target=target, options={"num_warps": 4, "num_stages": 2}
-        ).metadata.shared
-        <= shared_limit
-    )
+    class Capture:
+        def __init__(self, name: str) -> None:
+            self.name = name
 
-    solve_src = ASTSource(
-        kernels["solve_tril"],
-        signature={
-            "L_ptr": "*fp32",
-            "A_ptr": "*fp32",
-            "cu_seqlens": "*i32",
-            "chunk_indices": "*i32",
-            "T": "i32",
-        },
-        constexprs={"H": 48, "IS_VARLEN": True},
-    )
-    assert (
-        triton.compile(
-            solve_src, target=target, options={"num_warps": 4, "num_stages": 1}
-        ).metadata.shared
-        <= shared_limit
-    )
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            return self.compile
 
-    wu_src = ASTSource(
-        kernels["recompute_w_u"],
-        signature={
-            "k_ptr": "*fp32",
-            "v_ptr": "*bf16",
-            "beta_ptr": "*bf16",
-            "w_ptr": "*fp32",
-            "u_ptr": "*fp32",
-            "A_ptr": "*fp32",
-            "g_ptr": "*fp32",
-            "cu_seqlens": "*i32",
-            "chunk_indices": "*i32",
-            "T": "i32",
-        },
-        constexprs={
-            "H": 48,
-            "Hg": 16,
-            "K": width,
-            "V": width,
-            "BT": FLA_CHUNK_SIZE,
-            "BK": 32,
-            "BV": 32,
-            "IS_VARLEN": True,
-        },
+        def compile(self, **kwargs: Any) -> None:
+            kernel = kernels[self.name]
+            signature = {}
+            constants = {}
+            attrs = {}
+            dtypes = {
+                torch.float32: "*fp32",
+                torch.bfloat16: "*bf16",
+                torch.int32: "*i32",
+            }
+            for i, name in enumerate(kernel.arg_names):
+                arg = kwargs[name]
+                if isinstance(arg, torch.Tensor):
+                    signature[name] = dtypes[arg.dtype]
+                    attrs[(i,)] = [["tt.divisibility", 16]]
+                elif name == "T":
+                    signature[name] = "i32"
+                elif name == "scale":
+                    signature[name] = "fp32"
+                else:
+                    constants[name] = arg
+
+            # SMEM alone does not detect SM80's register spill cliff.
+            if arch == 80 and width == 128:
+                if self.name == "kkt":
+                    assert constants["BK"] == 32
+                if self.name == "fwd_o":
+                    assert (constants["BK"], constants["BV"], kwargs["num_stages"]) == (
+                        32,
+                        32,
+                        1,
+                    )
+
+            src = ASTSource(
+                kernel, signature=signature, constexprs=constants, attrs=attrs
+            )
+            options = {k: kwargs[k] for k in ("num_warps", "num_stages")}
+            compiled = triton.compile(src, target=target, options=options)
+            assert compiled.metadata.shared <= shared_limit
+            launches.append(self.name)
+
+    capture = {k: Capture(k) for k in kernels if k != "triton"}
+    monkeypatch.setattr(
+        fp32_fwd, "_get_triton_kernels", lambda: {**capture, "triton": triton}
     )
-    assert (
-        triton.compile(
-            wu_src, target=target, options={"num_warps": 4, "num_stages": 1}
-        ).metadata.shared
-        <= shared_limit
+    monkeypatch.setattr(
+        fp32_fwd, "_device_limits", lambda device: (arch // 10, shared_limit)
     )
 
-    fwd_h_src = ASTSource(
-        kernels["fwd_h"],
-        signature={
-            "k_ptr": "*fp32",
-            "v_ptr": "*fp32",
-            "w_ptr": "*fp32",
-            "v_new_ptr": "*fp32",
-            "g_ptr": "*fp32",
-            "h_ptr": "*fp32",
-            "h0_ptr": "*fp32",
-            "ht_ptr": "*fp32",
-            "snapshots_ptr": "*fp32",
-            "snapshot_slot_by_chunk": "*i32",
-            "final_snapshot_slot_by_seq": "*i32",
-            "cu_seqlens": "*i32",
-            "chunk_offsets": "*i32",
-            "T": "i32",
-        },
-        constexprs={
-            "H": 48,
-            "Hg": 16,
-            "K": width,
-            "V": width,
-            "BT": FLA_CHUNK_SIZE,
-            "BV": 32,
-            "USE_INITIAL_STATE": True,
-            "STORE_H": True,
-            "STORE_V_NEW": True,
-            "STORE_FINAL_STATE": True,
-            "HAS_SNAPSHOTS": True,
-            "HAS_FINAL_SNAPSHOT_SLOTS": True,
-            "IS_VARLEN": True,
-        },
-    )
-    assert (
-        triton.compile(
-            fwd_h_src,
-            target=target,
-            options={
-                "num_warps": 4,
-                "num_stages": _select_fwd_h_num_stages(width, shared_limit),
-            },
-        ).metadata.shared
-        <= shared_limit
-    )
+    # Only Q/K select the CUDA dispatch. Keep allocations on CPU so this also
+    # runs on a GPU-less host with Triton's offline compiler.
+    class CudaInput(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
 
-    fwd_o_src = ASTSource(
-        kernels["fwd_o"],
-        signature={
-            "q_ptr": "*fp32",
-            "k_ptr": "*fp32",
-            "v_ptr": "*fp32",
-            "h_ptr": "*fp32",
-            "g_ptr": "*fp32",
-            "o_ptr": "*bf16",
-            "cu_seqlens": "*i32",
-            "chunk_indices": "*i32",
-            "scale": "fp32",
-            "T": "i32",
-        },
-        constexprs={
-            "H": 48,
-            "Hg": 16,
-            "K": width,
-            "V": width,
-            "BT": FLA_CHUNK_SIZE,
-            "BK": 64,
-            "BV": 64,
-            "IS_VARLEN": True,
-        },
+    # The packed input projection expands 16 key heads to 48 before L2 norm.
+    k = torch.empty(1, 65, 48, width).as_subclass(CudaInput)
+    v = torch.empty(k.shape, dtype=torch.bfloat16)
+    g = torch.empty(1, 65, 48, dtype=torch.float32)
+    cu = torch.tensor([0, 65], dtype=torch.int32)
+    w, u, _ = fp32_chunk_fwd_intra(k=k, v=v, g=g, beta=g, cu_seqlens=cu)
+    fp32_chunk_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=None,
+        output_final_state=True,
+        save_h=False,
+        save_new_value=False,
+        cu_seqlens=cu,
     )
-    assert (
-        triton.compile(
-            fwd_o_src,
-            target=target,
-            options={
-                "num_warps": 4,
-                "num_stages": _select_fwd_o_num_stages(shared_limit),
-            },
-        ).metadata.shared
-        <= shared_limit
+    h, v_new, _, _ = fp32_chunk_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=torch.empty(1, 48, width, width),
+        output_final_state=True,
+        save_h=True,
+        save_new_value=True,
+        snapshot_slot_by_chunk=torch.tensor([0, 1], dtype=torch.int32),
+        final_snapshot_slot_by_seq=torch.tensor([2], dtype=torch.int32),
+        num_snapshots=3,
+        cu_seqlens=cu,
     )
+    assert h is not None and v_new is not None
+    fp32_chunk_fwd_o(
+        q=k,
+        k=k,
+        v_new=v_new,
+        h=h,
+        g=g,
+        scale=width**-0.5,
+        out_dtype=v.dtype,
+        cu_seqlens=cu,
+    )
+    assert launches == ["kkt", "solve_tril", "recompute_w_u", "fwd_h", "fwd_h", "fwd_o"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp32_chunk_fwd_cuda_expanded_heads_match_fp64() -> None:
+    """Match the trainer's expanded Q/K, FP32 gates and BF16 value/output."""
+    torch.manual_seed(1289)
+    device = torch.device("cuda")
+    T, H, K = 65, 48, 128
+    scale = K**-0.5
+    q, k = (
+        dynamic_l2norm_fp32(
+            torch.randn(
+                1, T, 16, K, dtype=torch.bfloat16, device=device
+            ).repeat_interleave(3, dim=2)
+        )
+        for _ in range(2)
+    )
+    v = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+    g = -torch.rand(1, T, H, device=device) * 0.01
+    beta = torch.randn_like(g).sigmoid()
+    cu = torch.tensor([0, T], dtype=torch.long, device=device)
+    g_c = _chunk_local_cumsum_cpu(g.cpu(), cu_seqlens=cu.cpu()).to(device)
+    _, out, _, ht = fp32_chunk_gated_delta_rule_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g_c,
+        beta=beta,
+        scale=scale,
+        initial_state=None,
+        output_final_state=True,
+        cu_seqlens=cu,
+        g_is_cumsum=True,
+    )
+    assert ht is not None and out.dtype == v.dtype
+    ref_o, ref_ht, _ = _seq_gdn_fp64(
+        q[0].cpu(), k[0].cpu(), v[0].cpu(), g[0].cpu(), beta[0].cpu(), scale
+    )
+    # Compare after the single intentional BF16 rounding at the output.
+    ref_rounded = ref_o.bfloat16().double()
+    assert (out[0].cpu().double() - ref_rounded).norm() / ref_o.norm() < 5e-4
+    assert (ht[0].cpu().double() - ref_ht).norm() / ref_ht.norm() < 1e-5
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -574,6 +564,57 @@ def test_fp32_chunk_fwd_cuda_varlen_and_snapshots_match_fp64(K: int, V: int) -> 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("length", "key_source"),
+    [(16, "normalized"), (64, "bf16"), (64, "near_unit")],
+)
+def test_fp32_chunk_fwd_cuda_repeated_keys_match_fp64(
+    length: int, key_source: str
+) -> None:
+    """Repeated keys should erase an impulse even across 16-row solve blocks."""
+    device = torch.device("cuda")
+    k = torch.zeros((1, length, 1, 128), dtype=torch.float32, device=device)
+    if key_source == "bf16":
+        k[..., :3] = torch.tensor([76, 76, 25], device=device)
+        k = dynamic_l2norm_fp32(k.bfloat16())
+    elif key_source == "near_unit":
+        # Even IEEE dot rounds this squared norm to 1 - 2**-23.
+        k[..., 0] = 1 - 2**-24
+    else:
+        # Exercise a nearly unit dot where TF32x3 drops the residual product.
+        k[..., :3] = torch.tensor([9540, 9480, 9357], device=device) / 16384
+    v = torch.zeros_like(k)
+    v[0, 0, 0, 0] = 1
+    g = torch.zeros_like(k[..., 0])
+    beta = torch.ones_like(g)
+    _, out, inv, _ = fp32_chunk_gated_delta_rule_fwd(
+        q=k,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=1.0,
+        initial_state=None,
+        output_final_state=False,
+        g_is_cumsum=True,
+    )
+
+    # Check every column of the inverse independently of the value impulse.
+    keys = k[0].cpu().double()
+    gram = keys[:, 0] @ keys[:, 0].T
+    eye = torch.eye(length, dtype=torch.float64)
+    system = eye + torch.tril(gram, diagonal=-1)
+    inverse = inv[0, :, 0, :length].cpu().double()
+    torch.testing.assert_close(system @ inverse, eye, rtol=0, atol=1e-5)
+
+    ref, _, _ = _seq_gdn_fp64(
+        keys, keys, v[0].cpu(), g[0].cpu(), beta[0].cpu(), scale=1.0
+    )
+    rel_o = (out[0].cpu().double() - ref).norm().item() / ref.norm().item()
+    assert rel_o < 1e-5, f"output relative L2 error too large: {rel_o:.3e}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fp32_chunk_fwd_cuda_vision_scale_stress_matches_fp64() -> None:
     """Verify tf32x3 stays within ~1e-6 relative L2 of FP64 under vision-scale activations."""
     torch.manual_seed(42)
@@ -626,7 +667,7 @@ def test_fp32_chunk_fwd_cuda_vision_scale_stress_matches_fp64() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("width", [1, 7, 16, 48, 128, 300, 1024, 2048, 3072])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_dynamic_l2norm_fp32_cuda_forward_and_backward(
     width: int, dtype: torch.dtype
 ) -> None:
@@ -650,8 +691,27 @@ def test_dynamic_l2norm_fp32_cuda_forward_and_backward(
     y.backward(grad_out)
     y_ref.backward(grad_out.double())
     assert x.grad is not None and x.grad.dtype == dtype
-    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    tol = {torch.bfloat16: 2e-2, torch.float16: 2e-3, torch.float32: 1e-5}[dtype]
     torch.testing.assert_close(x.grad.double(), x_f64.grad, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Two CUDA devices required")
+def test_dynamic_l2norm_fp32_cuda_noncurrent_device() -> None:
+    torch.manual_seed(31)
+    with torch.cuda.device(0):
+        x = torch.randn(33, 128, device="cuda:1", requires_grad=True)
+        x_ref = x.detach().requires_grad_(True)
+        y_ref = x_ref * torch.rsqrt(x_ref.square().sum(dim=-1, keepdim=True) + 1e-6)
+        y = dynamic_l2norm_fp32(x)
+        assert torch.cuda.current_device() == 0
+        torch.testing.assert_close(y, y_ref)
+
+        grad = torch.randn_like(y)
+        y.backward(grad)
+        assert torch.cuda.current_device() == 0
+        y_ref.backward(grad)
+        assert x.grad is not None and x_ref.grad is not None
+        torch.testing.assert_close(x.grad, x_ref.grad)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -12,10 +12,9 @@ This module implements fixed-tile, zero-autotune FP32 chunked WY forward
 kernels with ART's ``[K, V]`` state layout, supporting both dense and varlen
 (``cu_seqlens``) batches, optional chunk-boundary FP32 snapshots, and CP
 rank-summary affine offsets. Large matrix multiplications use Tensor-Core
-``input_precision="tf32x3"`` (3-pass TF32 accumulation preserving full 24-bit
-FP32 mantissa precision, ~3-5e-7 relative L2 error vs FP64 sequential oracle),
-while the 16x16 triangular inversion keeps ``input_precision="ieee"`` where
-zero-spill SIMT outperforms 16x16 Tensor-Core setup.
+``input_precision="tf32x3"`` with FP32 accumulation. This approximates FP32
+products by omitting the product of the two low parts. The 16x16 triangular
+inversion uses ``input_precision="ieee"`` for its small matrix products.
 """
 
 from __future__ import annotations
@@ -54,11 +53,16 @@ def _prepare_chunk_offsets(cu_seqlens: Tensor, chunk_size: int) -> Tensor:
     return offsets
 
 
-def _shared_mem_limit(device: torch.device) -> int:
-    return int(torch.cuda.get_device_properties(device).shared_memory_per_block_optin)
+def _device_limits(device: torch.device) -> tuple[int, int]:
+    props = torch.cuda.get_device_properties(device)
+    return int(props.major), int(props.shared_memory_per_block_optin)
 
 
-def _select_kkt_bk(key_dim: int, shared_limit: int) -> int:
+def _select_kkt_bk(key_dim: int, major: int, shared_limit: int) -> int:
+    # SM80 fits the larger tiles in shared memory, but ptxas spills heavily
+    # for both KKT and output at K=128. Bound register pressure on SM8x.
+    if major == 8:
+        return 32
     return 128 if (key_dim >= 128 and shared_limit >= 131_072) else 64
 
 
@@ -66,8 +70,11 @@ def _select_fwd_h_num_stages(key_dim: int, shared_limit: int) -> int:
     return 2 if (key_dim <= 128 and shared_limit >= 131_072) else 1
 
 
-def _select_fwd_o_num_stages(shared_limit: int) -> int:
-    return 2 if shared_limit >= 131_072 else 1
+def _select_fwd_o_tile(major: int, shared_limit: int) -> tuple[int, int, int]:
+    """Return BK, BV and pipeline stages for the output kernel."""
+    if major == 8:
+        return 32, 32, 1
+    return 64, 64, 2 if shared_limit >= 131_072 else 1
 
 
 def _get_triton_kernels() -> dict[str, Any]:
@@ -150,12 +157,18 @@ def _get_triton_kernels() -> dict[str, Any]:
     def _inv_unit_tril_16_fp32(X):
         r = tl.arange(0, 16)
         eye = (r[:, None] == r[None, :]).to(tl.float32)
-        X2 = tl.dot(X, X, input_precision="ieee")
-        X4 = tl.dot(X2, X2, input_precision="ieee")
-        X8 = tl.dot(X4, X4, input_precision="ieee")
-        P = tl.dot(eye - X, eye + X2, input_precision="ieee")
-        Q = tl.dot(eye + X4, eye + X8, input_precision="ieee")
-        return tl.dot(P, Q, input_precision="ieee")
+        # Powers of X grow large for repeated keys with beta near one, then
+        # cancel in the polynomial inverse. Start from independent 2x2
+        # inverses and merge pairs using the lower block -D^-1 C A^-1.
+        # X is strictly lower triangular, so the upper cross blocks are zero.
+        inv = eye - tl.where((r[:, None] // 2) == (r[None, :] // 2), X, 0.0)
+        for level in tl.static_range(1, 4):
+            block = r >> level
+            same_pair = (block[:, None] // 2) == (block[None, :] // 2)
+            cross = tl.where(same_pair & (block[:, None] > block[None, :]), X, 0.0)
+            lower = tl.dot(cross, inv, input_precision="ieee")
+            inv = inv - tl.dot(inv, lower, input_precision="ieee")
+        return inv
 
     @triton.jit(do_not_specialize=["T"])
     def _solve_tril_64x64_fp32_kernel(
@@ -796,7 +809,7 @@ def fp32_chunk_fwd_intra(
     cu_seqlens: Tensor | None = None,
     chunk_indices: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Compute IEEE-754 FP32 WY factors ``(w, u, A)`` for 64-token chunks."""
+    """Compute FP32 WY factors ``(w, u, A)`` for 64-token chunks."""
     B, T, Hg, K = k.shape
     HV, V = int(v.shape[2]), int(v.shape[3])
     BT = FLA_CHUNK_SIZE
@@ -870,7 +883,7 @@ def fp32_chunk_fwd_intra(
         grid_2d = (NT, B * HV)
 
     kernels = _get_triton_kernels()
-    shared_limit = _shared_mem_limit(device)
+    major, shared_limit = _device_limits(device)
     A_raw = torch.empty((B, T, HV, BT), dtype=torch.float32, device=device)
     A_inv = torch.empty((B, T, HV, BT), dtype=torch.float32, device=device)
 
@@ -886,7 +899,7 @@ def fp32_chunk_fwd_intra(
         Hg=Hg,
         K=K,
         BT=BT,
-        BK=_select_kkt_bk(K, shared_limit),
+        BK=_select_kkt_bk(K, major, shared_limit),
         IS_VARLEN=is_varlen,
         num_warps=4,
         num_stages=2,
@@ -943,7 +956,7 @@ def fp32_chunk_fwd_h(
     cu_seqlens: Tensor | None = None,
     chunk_indices: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor]:
-    """Propagate chunk-boundary states in IEEE-754 FP32 with ART's ``[K, V]`` layout."""
+    """Propagate chunk-boundary states in FP32 with ART's ``[K, V]`` layout."""
     B, T, Hg, K = k.shape
     HV, V = int(u.shape[2]), int(u.shape[3])
     BT = FLA_CHUNK_SIZE
@@ -1055,7 +1068,7 @@ def fp32_chunk_fwd_h(
 
     kernels = _get_triton_kernels()
     triton = kernels["triton"]
-    shared_limit = _shared_mem_limit(device)
+    _, shared_limit = _device_limits(device)
     BV = 32
     grid = (triton.cdiv(V, BV), N * HV)
     kernels["fwd_h"][grid](
@@ -1106,7 +1119,7 @@ def fp32_chunk_fwd_o(
     cu_seqlens: Tensor | None = None,
     chunk_indices: Tensor | None = None,
 ) -> Tensor:
-    """Compute chunk outputs in IEEE-754 FP32 and cast final output to ``out_dtype``."""
+    """Compute chunk outputs in FP32 and cast final output to ``out_dtype``."""
     B, T, Hg, K = q.shape
     HV, V = int(v_new.shape[2]), int(v_new.shape[3])
     BT = FLA_CHUNK_SIZE
@@ -1194,8 +1207,7 @@ def fp32_chunk_fwd_o(
 
     kernels = _get_triton_kernels()
     triton = kernels["triton"]
-    shared_limit = _shared_mem_limit(device)
-    BV = 64
+    BK, BV, num_stages = _select_fwd_o_tile(*_device_limits(device))
     grid = (triton.cdiv(V, BV), NT, grid_bh)
     kernels["fwd_o"][grid](
         q_ptr=q,
@@ -1213,11 +1225,11 @@ def fp32_chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
-        BK=64,
+        BK=BK,
         BV=BV,
         IS_VARLEN=is_varlen,
         num_warps=4,
-        num_stages=_select_fwd_o_num_stages(shared_limit),
+        num_stages=num_stages,
     )
     return o
 
@@ -1236,7 +1248,7 @@ def fp32_chunk_gated_delta_rule_fwd(
     chunk_indices: Tensor | None = None,
     g_is_cumsum: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-    """Run full IEEE-754 FP32 chunked WY GDN forward, returning ``(g_c, o, A, final_state)``."""
+    """Run the FP32 chunked WY GDN forward, returning ``(g_c, o, A, final_state)``."""
     if g_is_cumsum:
         g_c = g.to(torch.float32).contiguous()
     elif g.is_cuda:

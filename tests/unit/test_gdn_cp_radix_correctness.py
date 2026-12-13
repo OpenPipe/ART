@@ -58,6 +58,60 @@ def test_fla_cp_scan_initial_state_materializes_stride0_tensors() -> None:
     assert bwd_init.stride(0) > 0
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("rank", [0, 1, 3, 7])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_prefix_matches_ordered_fp64_scan(device: str, rank: int, packed: bool) -> None:
+    # Carry a nonzero parent across noncommuting near-identity maps. A zero
+    # parent or strongly decaying maps would hide errors from earlier ranks.
+    n, heads, width = 4 if packed else 1, 3, 128
+    rng = torch.Generator().manual_seed(1289)
+    x = torch.randn(1, heads, width, width, generator=rng)
+    initial = x.to(device).expand(n, -1, -1, -1)
+    peers = torch.randn(8, n, heads, width, 2 * width, generator=rng) * 0.003
+    peers[..., width:] += torch.eye(width) * 0.9999
+    peers[rank:] = torch.nan
+    expected = x.expand(n, -1, -1, -1).double()
+    for peer in peers[:rank].double():
+        offset, transition = peer.split(width, dim=-1)
+        expected = transition @ expected + offset
+
+    gathered = (peers if packed else peers[:, 0]).to(device)
+    with torch.autocast(device_type=device, dtype=torch.bfloat16):
+        actual = fla_cp._apply_prefix_summaries_to_state(gathered, initial, rank=rank)
+    assert actual.is_contiguous() and actual.dtype == torch.float32
+    torch.testing.assert_close(actual.cpu(), expected.float(), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("precision", ["ieee", "tf32"])
+def test_prefix_empty_peers_preserve_parent(precision: str) -> None:
+    # A process-wide TF32 policy must not round the state of an empty peer.
+    initial = torch.randn(1, 3, 128, 128, device="cuda")
+    gathered = torch.zeros(8, 3, 128, 256, device="cuda")
+    gathered[..., 128:] = torch.eye(128, device="cuda")
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.fp32_precision
+    try:
+        matmul.fp32_precision = precision
+        actual = fla_cp._apply_prefix_summaries_to_state(gathered, initial, rank=7)
+        assert torch.equal(actual, initial)
+        assert matmul.fp32_precision == precision
+    finally:
+        matmul.fp32_precision = previous
+
+
 def test_conv_tail_scan_forward_materializes_non_contiguous_inputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
