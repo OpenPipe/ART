@@ -281,6 +281,7 @@ jobs:
             tests/unit/test_shared_expert_gate_invariance.py \
             tests/unit/test_segmented_router.py \
             tests/unit/test_lora_layouts.py \
+            tests/unit/test_lm_head_lora.py \
             tests/unit/test_trainer_rank_forward_profile.py \
             tests/unit/test_trainer_rank_cache_recovery.py::test_dense_cp_exact_demand_fits_after_recovery \
             tests/unit/test_trainer_rank_cache_recovery.py::test_dense_cp_exact_demand_refuses_after_recovery \

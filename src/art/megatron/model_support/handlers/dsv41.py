@@ -47,6 +47,12 @@ class Dsv41Handler(DefaultMoeHandler):
     native_vllm_lora_status = "validated"
     supports_lora_layout = True
 
+    def default_lora_layout(self) -> Any:
+        from art.megatron.lora import LoraLayout
+
+        # Match standalone training and dsv41_expected_lora_param_count.
+        return LoraLayout(expert="shared_outer")
+
     def ensure_hf_reference_registered(self) -> None:
         ensure_dsv41_hf_config_registered()
 
@@ -260,43 +266,20 @@ class Dsv41Handler(DefaultMoeHandler):
         return (
             ExpertPackedLoraGroup(
                 art_group_suffix=".ffn.experts",
-                slots=(
+                # The DeepSeek codec consumes 3D w1/w2/w3 tensors directly.
+                slots=tuple(
                     ExpertPackedLoraSlot(
-                        source_projection="gate_proj",
-                        source_lora="lora_A",
-                        output_suffix="w1.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="gate_proj",
-                        source_lora="lora_B",
-                        output_suffix="w1.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="up_proj",
-                        source_lora="lora_A",
-                        output_suffix="w3.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="up_proj",
-                        source_lora="lora_B",
-                        output_suffix="w3.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="down_proj",
-                        source_lora="lora_A",
-                        output_suffix="w2.lora_A.weight",
-                        pack_layout="expert_rows",
-                    ),
-                    ExpertPackedLoraSlot(
-                        source_projection="down_proj",
-                        source_lora="lora_B",
-                        output_suffix="w2.lora_B.weight",
-                        pack_layout="rank_major_expert_cols",
-                    ),
+                        source_projection=source,
+                        source_lora=factor,
+                        output_suffix=f"{projection}.{factor}.weight",
+                        pack_layout="compact_expert_3d",
+                    )
+                    for source, projection in (
+                        ("gate_proj", "w1"),
+                        ("up_proj", "w3"),
+                        ("down_proj", "w2"),
+                    )
+                    for factor in ("lora_A", "lora_B")
                 ),
             ),
         )

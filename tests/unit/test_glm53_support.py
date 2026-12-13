@@ -147,6 +147,12 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
     for k, expected in art_tensors.items():
         assert torch.equal(restored[k], expected), f"Mismatch on roundtrip key {k}"
 
+    sparse = {
+        k.replace(".experts.1.", ".experts.2."): v for k, v in art_tensors.items()
+    }
+    with pytest.raises(ValueError, match="consecutive expert IDs"):
+        GLM53_HANDLER.to_vllm_lora_tensors(sparse, adapter_config=cfg)
+
     # Also verify 3D PEFT shared_outer import (w1/w2/w3 with singleton outer dims)
     w1_a = torch.randn(1, r, 16)
     w1_b = torch.randn(2, 16, r)
@@ -161,6 +167,33 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
         "base_model.model.model.language_model.layers.3.mlp.experts.w2.lora_A.weight": w2_a,
         "base_model.model.model.language_model.layers.3.mlp.experts.w2.lora_B.weight": w2_b,
     }
+    w3_key = (
+        "base_model.model.model.language_model.layers.3.mlp.experts.w3.lora_A.weight"
+    )
+    tied = peft_3d.pop(w3_key)
+    implicit = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    peft_3d[w3_key] = tied.expand(2, -1, -1).clone()
+    expanded = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    torch.testing.assert_close(implicit, expanded)
+    peft_3d[w3_key][1, 0, 0] += 1
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
+    w1_key = (
+        "base_model.model.model.language_model.layers.3.mlp.experts.w1.lora_A.weight"
+    )
+    bad_2d = dict(peft_3d)
+    bad_2d[w1_key] = w1_a[0]
+    bad_2d[w3_key] = w1_a[0].clone()
+    with pytest.raises(ValueError, match="matching w1 and w3"):
+        GLM53_HANDLER.from_vllm_lora_tensors(bad_2d, adapter_config=cfg)
+    peft_3d[w3_key] = tied
+    # The fused width is still 32, but a midpoint split would move one up row
+    # into the gate projection.
+    uneven = dict(peft_3d)
+    uneven[w1_key.replace("lora_A", "lora_B")] = torch.randn(2, 15, r)
+    uneven[w3_key.replace("lora_A", "lora_B")] = torch.randn(2, 17, r)
+    with pytest.raises(ValueError, match="equal widths"):
+        GLM53_HANDLER.from_vllm_lora_tensors(uneven, adapter_config=cfg)
     unpacked = GLM53_HANDLER.from_vllm_lora_tensors(peft_3d, adapter_config=cfg)
     for e in range(2):
         assert torch.equal(

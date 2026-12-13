@@ -785,7 +785,7 @@ def test_packed_varlen_and_prefix_tree_zero_cross_sequence_leakage() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu() -> None:
+def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu(tmp_path: Path) -> None:
     """Verify contiguous CP=2 (SWA left halo + KV-source all-gather + pre-sharded Engram)
     matches CP=1 forward logits and backward gradients exactly via local gloo / simulation.
     """
@@ -846,22 +846,23 @@ def test_cp_swa_halo_and_compress_kv_gather_equivalence_cpu() -> None:
         if p.requires_grad and p.grad is not None
     }
 
-    ctx = mp.get_context("spawn")
-    queue = ctx.Queue()
+    # Queue tensor handles can expire when workers exit before the parent
+    # reads them. Persist each rank's result until after the join.
     mp.spawn(
         _cp2_gloo_worker,
-        args=(2, port, cfg, model.state_dict(), input_ids, targets, hashes, queue),
+        args=(2, port, cfg, model.state_dict(), input_ids, targets, hashes, tmp_path),
         nprocs=2,
         join=True,
     )
-    results = [queue.get() for _ in range(2)]
-    results.sort(key=lambda item: item[0])
-    logits_cp2 = torch.cat([results[0][1], results[1][1]], dim=1)
+    results = [
+        torch.load(tmp_path / f"{rank}.pt", weights_only=True) for rank in range(2)
+    ]
+    logits_cp2 = torch.cat([logits for logits, _ in results], dim=1)
     assert torch.allclose(logits_cp2, logits_ref.detach(), atol=1e-4, rtol=1e-4)
 
     # Sum gradients across CP ranks (average loss was scaled by 1/2 per rank) and compare to CP=1!
     for name, g_ref in ref_grads.items():
-        g_cp = results[0][2][name] + results[1][2][name]
+        g_cp = results[0][1][name] + results[1][1][name]
         assert torch.allclose(g_cp, g_ref, atol=1e-4, rtol=1e-4), (
             f"CP=2 grad mismatch on {name}: max diff={(g_cp - g_ref).abs().max().item()}"
         )
@@ -876,7 +877,7 @@ def _cp2_gloo_worker(
     input_ids: torch.Tensor,
     targets: torch.Tensor,
     hashes_global: dict[int, torch.Tensor],
-    out_queue: Any,
+    result_dir: Path,
 ) -> None:
     import os
 
@@ -920,7 +921,7 @@ def _cp2_gloo_worker(
             for n, p in model.named_parameters()
             if p.requires_grad and p.grad is not None
         }
-        out_queue.put((rank, logits_local.detach().clone(), grads))
+        torch.save((logits_local.detach(), grads), result_dir / f"{rank}.pt")
     finally:
         dist.destroy_process_group()
 
@@ -2913,3 +2914,119 @@ def test_resolve_dsv41_tokenizer_source_downloads_when_missing_and_fails_loud(
             types.SimpleNamespace(model_name_or_path=str(tmp_path), tokenizer=None),
             tmp_path,
         )
+
+
+@pytest.mark.parametrize("layout", [None, "per_expert", "shared_outer"])
+def test_dsv41_packed_expert_codec(layout: str | None, tmp_path: Path) -> None:
+    from art.megatron.model_support.lora_disk import (
+        load_lora_tensors_for_megatron,
+        save_vllm_lora_tensors,
+    )
+
+    (group,) = DSV41_HANDLER.expert_packed_lora_groups()
+    prefix = "base_model.model.model.layers.1.ffn.experts"
+    packed = {}
+    expected = {}
+    for slot in group.slots:
+        assert slot.pack_layout == "compact_expert_3d"
+        down = slot.source_projection == "down_proj"
+        is_a = slot.source_lora == "lora_A"
+        shared = layout == "shared_outer" and (is_a != down)
+        count = 1 if shared else 3
+        shape = (2, 5 if down else 7) if is_a else (7 if down else 5, 2)
+        block = torch.randn(count, *shape)
+        packed[f"{prefix}.{slot.output_suffix}"] = block
+        for e in range(3):
+            expected[
+                f"{prefix}.{e}.{slot.source_projection}.{slot.source_lora}.weight"
+            ] = block[0 if shared else e]
+    config: dict[str, Any] = {
+        "base_model_name_or_path": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "r": 2,
+    }
+    if layout is not None:
+        config["art_lora_layout"] = {"expert": layout}
+    published, config = DSV41_HANDLER.to_vllm_lora_tensors(
+        packed, adapter_config=config
+    )
+    # vLLM's shared mapping keeps only the first outer factor. Its ordinary
+    # mapping needs indexed 2D tensors, even if ART could reload either format.
+    dest = "base_model.model.language_model.model.layers.1.ffn.experts"
+    if layout == "shared_outer":
+        serving = {k.replace(prefix, dest): t for k, t in packed.items()}
+    else:
+        serving = {
+            f"{dest}.{e}.{slot.output_suffix}": packed[
+                f"{prefix}.{slot.output_suffix}"
+            ][e]
+            for slot in group.slots
+            for e in range(3)
+        }
+    torch.testing.assert_close(published, serving, rtol=0, atol=0)
+    save_vllm_lora_tensors(tmp_path, published, config)
+    restored = load_lora_tensors_for_megatron(tmp_path)
+    torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+    # Split and packed publication must select the same serving format.
+    split, _ = DSV41_HANDLER.to_vllm_lora_tensors(expected, adapter_config=config)
+    torch.testing.assert_close(split, serving, rtol=0, atol=0)
+    sparse = {k: v for k, v in expected.items() if ".experts.1." not in k}
+    with pytest.raises(ValueError, match="consecutive expert IDs"):
+        DSV41_HANDLER.to_vllm_lora_tensors(sparse, adapter_config=config)
+    inner = f"{prefix}.w3.lora_B.weight"
+    packed[inner] = packed[inner][:1]
+    with pytest.raises(ValueError, match="expert count"):
+        DSV41_HANDLER.to_vllm_lora_tensors(packed, adapter_config=config)
+
+
+@pytest.mark.parametrize("proj", ["w1", "w2", "w3"])
+@pytest.mark.parametrize("damage", ["missing_A", "missing_B", "truncated_inner"])
+def test_dsv41_rejects_damaged_stacked_experts(proj: str, damage: str) -> None:
+    prefix = "base_model.model.language_model.model.layers.1.ffn.experts"
+    stacked = {}
+    for name in ("w1", "w2", "w3"):
+        down = name == "w2"
+        stacked[f"{prefix}.{name}.lora_A.weight"] = torch.randn(
+            3 if down else 1, 2, 5 if down else 7
+        )
+        stacked[f"{prefix}.{name}.lora_B.weight"] = torch.randn(
+            1 if down else 3, 7 if down else 5, 2
+        )
+    if damage == "truncated_inner":
+        inner = "A" if proj == "w2" else "B"
+        key = f"{prefix}.{proj}.lora_{inner}.weight"
+        stacked[key] = stacked[key][:1]
+        error = "expert count"
+    else:
+        del stacked[f"{prefix}.{proj}.lora_{damage[-1]}.weight"]
+        error = "incomplete LoRA pair"
+    with pytest.raises(ValueError, match=error):
+        DSV41_HANDLER.from_vllm_lora_tensors(stacked, adapter_config={"r": 2})
+
+
+def test_dsv41_default_lora_layout_is_shared_outer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("megatron") is not None:
+        from art.megatron.lora import LoraLayout
+
+        assert DSV41_HANDLER.default_lora_layout() == LoraLayout(expert="shared_outer")
+        return
+
+    import sys
+    import types
+
+    recorded: list[dict[str, Any]] = []
+
+    def _fake_lora_layout(**kwargs: Any) -> dict[str, Any]:
+        recorded.append(kwargs)
+        return kwargs
+
+    monkeypatch.setitem(
+        sys.modules,
+        "art.megatron.lora",
+        types.SimpleNamespace(LoraLayout=_fake_lora_layout),
+    )
+    assert DSV41_HANDLER.default_lora_layout() == {"expert": "shared_outer"}
+    assert recorded == [{"expert": "shared_outer"}]

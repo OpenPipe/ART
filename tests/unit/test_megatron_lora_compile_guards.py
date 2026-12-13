@@ -46,6 +46,8 @@ def lm(monkeypatch):
         "_set_lora_parallel_metadata",
         "_set_lora_shard_strategy_metadata",
         "_copy_lora_param_metadata",
+        "_same_tensor_view",
+        "_all_shared_weights_equal",
         "_parallel_lora",
         "_parallel_lora_pair",
         "_linear_disables_tensor_parallel_comm",

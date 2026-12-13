@@ -67,6 +67,9 @@ _ART_LM_HEAD_VL = "base_model.model.language_model.lm_head"
 _PEFT_3D_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
 )
+_PEFT_INDEXED_EXPERT_KEY_RE = re.compile(
+    r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts\.\d+)\.(?P<proj>w1|w2|w3)\.(?P<lora>lora_[AB])\.weight$"
+)
 _ART_SPLIT_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.(?:ffn|mlp)\.experts)\.(?P<expert>\d+)\."
     r"(?P<module>gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
@@ -812,7 +815,7 @@ def export_dsv41_model_lora_state_dict(model: Any) -> dict[str, Tensor]:
             p = module.adapter_model_prefix
             tensors[f"{p}.w2.lora_A.weight"] = module.w2_A.detach().clone()
             tensors[f"{p}.w2.lora_B.weight"] = module.w2_B.detach().clone()
-    return tensors
+    return _vllm_expert_tensors(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -842,7 +845,6 @@ def apply_dsv41_megatron_lora(
     by `dsv41_to_vllm_lora_tensors` and Stark's `peft_codec.py`).
     """
     from art.megatron.lora import (
-        GRAD_SYNC_OP_NONE,
         GRAD_SYNC_OP_SUM,
         TP_DEFAULT_GRAD_SYNC_DOMAIN,
         LoRA,
@@ -1009,87 +1011,20 @@ def apply_dsv41_megatron_lora(
                     experts, fc1_lora.gate_lora, fc1_lora.up_lora, fc2_lora.lora
                 )
 
-        # Unembed (`lm_head`) with active forward hook (TP-safe, matching `glm53/lora.py`).
-        output_layer = getattr(lang, "output_layer", None)
-        if _target_enabled(target_modules, "lm_head") and output_layer is not None:
-            weight = getattr(output_layer, "weight", None)
-            if (
-                isinstance(weight, Tensor)
-                and weight.ndim == 2
-                and not hasattr(output_layer, "_stark_unembed")
-                and not hasattr(output_layer, "lm_head_lora")
-            ):
-                tp_group = getattr(output_layer, "tp_group", None)
-                tp_size = (
-                    int(tp_group.size())
-                    if tp_group is not None and hasattr(tp_group, "size")
-                    else 1
-                )
-                a_spec = LoRAParallelSpec(
-                    shard_domain="tp",
-                    sharded=False,
-                    shard_dim=None,
-                    grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-                    grad_sync_op=(
-                        GRAD_SYNC_OP_SUM if tp_size > 1 else GRAD_SYNC_OP_NONE
-                    ),
-                )
-                b_spec = LoRAParallelSpec(
-                    shard_domain="tp",
-                    sharded=tp_size > 1,
-                    shard_dim=-1 if tp_size > 1 else None,
-                    grad_sync_domain=TP_DEFAULT_GRAD_SYNC_DOMAIN,
-                    grad_sync_op=GRAD_SYNC_OP_NONE,
-                )
-                output_layer.lm_head_lora = LoRA(
-                    adapter_model_prefix=_lm_head_prefix(
-                        language_model_only=language_model_only
-                    ),
-                    in_features=int(weight.shape[1]),
-                    out_features=int(weight.shape[0]),
-                    rank=rank,
-                    alpha=alpha,
-                    dtype=weight.dtype,
-                    device=weight.device,
-                    a_parallel_spec=a_spec,
-                    b_parallel_spec=b_spec,
-                    allreduce=True,
-                    lora_layout=layout,
-                )
+    if _target_enabled(target_modules, "lm_head"):
+        from art.megatron.lm_head_lora import apply_lm_head_lora
 
-                def _lm_head_hook(
-                    module: Any,
-                    args: tuple[Any, ...],
-                    result: Any,
-                    _tp_group: Any = tp_group,
-                    _tp_size: int = tp_size,
-                ) -> Any:
-                    lora_mod = getattr(module, "lm_head_lora", None)
-                    if lora_mod is None or not args:
-                        return result
-                    inp = args[0]
-                    if _tp_size > 1 and _tp_group is not None:
-                        from megatron.core.tensor_parallel.mappings import (
-                            copy_to_tensor_model_parallel_region,
-                            gather_from_sequence_parallel_region,
-                        )
+        apply_lm_head_lora(
+            model_chunks,
+            rank=rank,
+            alpha=alpha,
+            lora_layout=layout,
+            adapter_model_prefix=_lm_head_prefix(
+                language_model_only=language_model_only
+            ),
+        )
 
-                        if bool(getattr(module, "sequence_parallel", False)):
-                            inp = gather_from_sequence_parallel_region(
-                                inp, group=_tp_group
-                            )
-                        else:
-                            inp = copy_to_tensor_model_parallel_region(
-                                inp, group=_tp_group
-                            )
-                    delta = lora_mod(inp)
-                    if isinstance(result, tuple):
-                        logits, bias = result
-                        return logits + delta.to(dtype=logits.dtype), bias
-                    return result + delta.to(dtype=result.dtype)
-
-                output_layer.register_forward_hook(_lm_head_hook)
-
+    for chunk in model_chunks:
         for module in chunk.modules():
             if isinstance(module, LoRA):
                 module.lora_layout = layout
@@ -1172,8 +1107,55 @@ def add_dsv41_adapter_weights_by_base(
 
 
 # ---------------------------------------------------------------------------
-# PEFT <-> ART Megatron Codec (`w1`/`w3`/`w2` 3D PEFT <-> per-expert ART keys)
+# PEFT <-> ART Megatron Codec (stacked or indexed PEFT <-> per-expert ART keys)
 # ---------------------------------------------------------------------------
+
+
+def _vllm_expert_tensors(
+    tensors: dict[str, Tensor], *, layout: str | None = None
+) -> dict[str, Tensor]:
+    # vLLM accepts stacked w1/w2/w3 only in shared mode, where it keeps
+    # expert zero's outer factors. Independent experts need indexed keys
+    # for the whole adapter, including layers whose factors happen to match.
+    slots = {
+        key: match
+        for key in tensors
+        if (match := _PEFT_3D_EXPERT_KEY_RE.match(key)) is not None
+    }
+    indexed = layout == "per_expert"
+    counts: dict[str, int] = {}
+    for key, match in slots.items():
+        factor = tensors[key]
+        if factor.ndim != 3:
+            raise ValueError(f"{key}: expected a 3D expert LoRA tensor")
+        outer = key.endswith(
+            ("w1.lora_A.weight", "w3.lora_A.weight", "w2.lora_B.weight")
+        )
+        count = factor.shape[0]
+        if outer and count == 1:
+            continue
+        if count < 1 or counts.setdefault(match["prefix"], count) != count:
+            raise ValueError(f"{key}: inconsistent expert count")
+        if outer:
+            if layout == "shared_outer":
+                if not torch.equal(factor, factor[:1].expand_as(factor)):
+                    raise ValueError(
+                        f"{key}: distinct factors in a shared_outer adapter"
+                    )
+                tensors[key] = factor[:1]
+            else:
+                indexed = True
+    if indexed:
+        for key, match in slots.items():
+            prefix = match["prefix"]
+            factor = tensors.pop(key)
+            for expert, value in enumerate(
+                factor.expand(counts[prefix], -1, -1).unbind()
+            ):
+                tensors[f"{prefix}.{expert}.{match['proj']}.{match['lora']}.weight"] = (
+                    value
+                )
+    return tensors
 
 
 def dsv41_to_vllm_lora_tensors(
@@ -1181,15 +1163,14 @@ def dsv41_to_vllm_lora_tensors(
     *,
     adapter_config: Mapping[str, Any],
 ) -> tuple[dict[str, Tensor], dict[str, Any]]:
-    """Convert ART internal LoRA tensors to canonical 3D PEFT tensors for Stark/vLLM.
+    """Convert ART internal LoRA tensors to PEFT tensors for Stark/vLLM.
 
     Canonical `vllm:v0.33.0` (`DeepseekV41ForCausalLM` VL wrapper, which vLLM
     instantiates even under `--language-model-only`) paths:
       - Attention: `language_model.model.layers.{i}.attn.{wq_a,wkv,wo_b}` (opt-in `wq_b`, `wo_a`)
       - Shared experts: `language_model.model.layers.{i}.ffn.shared_experts.{w1,w3,down_proj}`
-      - Routed experts: `language_model.model.layers.{i}.ffn.experts.{w1,w2,w3}` (collapsing
-        identical `shared_outer` factors `w1.lora_A`, `w3.lora_A`, `w2.lora_B`
-        to singleton `[1, ...]`)
+      - Routed experts: stacked `ffn.experts.{w1,w2,w3}` for shared outer
+        factors, indexed `ffn.experts.{e}.{w1,w2,w3}` for independent experts.
       - Unembed: `language_model.lm_head`
       - Pass `adapter_config={"language_model_only": True}` to omit the `language_model.`
         prefix for text-only standalone consumers.
@@ -1216,6 +1197,9 @@ def dsv41_to_vllm_lora_tensors(
     module_to_proj = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
     for prefix, experts in grouped.items():
         sorted_ids = sorted(experts)
+        # Stacking discards the IDs, so gaps would silently relabel experts.
+        if sorted_ids != list(range(len(experts))):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
         for mod_name, proj in module_to_proj.items():
             a_list = [experts[e][mod_name]["lora_A"].contiguous() for e in sorted_ids]
             b_list = [experts[e][mod_name]["lora_B"].contiguous() for e in sorted_ids]
@@ -1238,7 +1222,8 @@ def dsv41_to_vllm_lora_tensors(
         )
         out[norm_key] = tensor
 
-    return out, dict(adapter_config)
+    layout = (adapter_config.get("art_lora_layout") or {}).get("expert")
+    return _vllm_expert_tensors(out, layout=layout), dict(adapter_config)
 
 
 def dsv41_from_vllm_lora_tensors(
@@ -1246,7 +1231,7 @@ def dsv41_from_vllm_lora_tensors(
     *,
     adapter_config: Mapping[str, Any],
 ) -> dict[str, Tensor]:
-    """Restore 3D PEFT (`ffn.experts.{w1,w3,w2}`) tensors into ART per-expert internal keys.
+    """Restore stacked or indexed PEFT tensors into ART per-expert internal keys.
 
     Accepts both canonical (`attn`, `ffn.shared_experts.{w1,w3,down_proj}`, `ffn.experts`)
     and legacy (`self_attn`, `mlp.shared_experts.w2`, `mlp.experts`) input keys.
@@ -1254,7 +1239,18 @@ def dsv41_from_vllm_lora_tensors(
     language_model_only = bool(adapter_config.get("language_model_only", True))
     peft_3d: dict[str, dict[tuple[str, str], Tensor]] = {}
     used: set[str] = set()
+    out: dict[str, Tensor] = {}
+    proj_to_module = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
     for key, tensor in tensors.items():
+        indexed = _PEFT_INDEXED_EXPERT_KEY_RE.match(key)
+        if indexed is not None:
+            prefix = _canonicalize_dsv41_peft_key(
+                indexed["prefix"], language_model_only=language_model_only
+            )
+            module = proj_to_module[indexed["proj"]]
+            out[f"{prefix}.{module}.{indexed['lora']}.weight"] = tensor
+            used.add(key)
+            continue
         m = _PEFT_3D_EXPERT_KEY_RE.match(key)
         if m is not None:
             norm_prefix = _canonicalize_dsv41_peft_key(
@@ -1266,16 +1262,28 @@ def dsv41_from_vllm_lora_tensors(
             )
             used.add(key)
 
-    out: dict[str, Tensor] = {}
-    proj_to_module = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
     for prefix, slots in peft_3d.items():
-        # Determine num_experts from any non-singleton outer dimension.
-        num_experts = max(int(t.shape[0]) for t in slots.values())
+        num_experts = None
         for proj, mod_name in proj_to_module.items():
             a_t = slots.get((proj, "lora_A"))
             b_t = slots.get((proj, "lora_B"))
-            if a_t is None or b_t is None:
+            if a_t is None and b_t is None:
                 continue
+            if a_t is None or b_t is None:
+                raise ValueError(f"{prefix}.{proj}: incomplete LoRA pair")
+            if a_t.ndim != 3 or b_t.ndim != 3:
+                raise ValueError(f"{prefix}.{proj}: expected 3D expert LoRA tensors")
+            # Only outer factors may be shared. Broadcasting a truncated inner
+            # factor would replace every expert's learned update with expert 0's.
+            inner, outer = (a_t, b_t) if proj == "w2" else (b_t, a_t)
+            if num_experts is None:
+                num_experts = inner.shape[0]
+            if (
+                num_experts < 1
+                or inner.shape[0] != num_experts
+                or outer.shape[0] not in (1, num_experts)
+            ):
+                raise ValueError(f"{prefix}.{proj}: inconsistent expert count")
             for e in range(num_experts):
                 a_e = a_t[0] if a_t.shape[0] == 1 else a_t[e]
                 b_e = b_t[0] if b_t.shape[0] == 1 else b_t[e]

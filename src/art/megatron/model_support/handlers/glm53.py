@@ -82,7 +82,10 @@ def _glm53_to_vllm_lora_tensors(
             ("down_proj", "lora_A"): [],
             ("down_proj", "lora_B"): [],
         }
-        for expert in sorted(experts):
+        # The packed representation uses row position as the expert ID.
+        if sorted(experts) != list(range(len(experts))):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
+        for expert in range(len(experts)):
             modules = experts[expert]
             try:
                 for slot in blocks:
@@ -205,6 +208,27 @@ def _glm53_from_vllm_lora_tensors(
             int(w2_a.shape[0]),
             int(w2_b.shape[0]),
         )
+        # The fused Megatron projection has only one A factor. An omitted
+        # w3 A means tied weights, but a distinct A cannot be represented.
+        w3_a = slots.get(("w3", "lora_A"))
+        if w3_a is not None and not (
+            w1_a.ndim == 3
+            and w3_a.ndim == 3
+            and w1_a.dtype == w3_a.dtype
+            and w1_a.shape[1:] == w3_a.shape[1:]
+            and w3_a.shape[0] in (1, num_experts)
+            and w1_a.shape[0] in (1, num_experts)
+            and torch.equal(
+                w1_a.expand(num_experts, -1, -1), w3_a.expand(num_experts, -1, -1)
+            )
+        ):
+            raise ValueError(
+                f"{prefix}: GLM-5.3 gate_up_proj requires matching w1 and w3 LoRA-A factors"
+            )
+        # The fused projection splits B at its midpoint, even if uneven
+        # inputs happen to add up to the expected total width.
+        if w1_b.shape[1] != w3_b.shape[1]:
+            raise ValueError(f"{prefix}: w1 and w3 must have equal widths")
         gate_up_b_3d = torch.cat((w1_b, w3_b), dim=1).contiguous()
         art_prefix = _from_vllm_key(prefix)
         for expert in range(num_experts):
