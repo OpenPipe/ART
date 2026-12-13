@@ -1197,6 +1197,9 @@ def dsv41_to_vllm_lora_tensors(
     module_to_proj = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
     for prefix, experts in grouped.items():
         sorted_ids = sorted(experts)
+        # Stacking discards the IDs, so gaps would silently relabel experts.
+        if sorted_ids != list(range(len(experts))):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
         for mod_name, proj in module_to_proj.items():
             a_list = [experts[e][mod_name]["lora_A"].contiguous() for e in sorted_ids]
             b_list = [experts[e][mod_name]["lora_B"].contiguous() for e in sorted_ids]
@@ -1260,13 +1263,27 @@ def dsv41_from_vllm_lora_tensors(
             used.add(key)
 
     for prefix, slots in peft_3d.items():
-        # Determine num_experts from any non-singleton outer dimension.
-        num_experts = max(int(t.shape[0]) for t in slots.values())
+        num_experts = None
         for proj, mod_name in proj_to_module.items():
             a_t = slots.get((proj, "lora_A"))
             b_t = slots.get((proj, "lora_B"))
-            if a_t is None or b_t is None:
+            if a_t is None and b_t is None:
                 continue
+            if a_t is None or b_t is None:
+                raise ValueError(f"{prefix}.{proj}: incomplete LoRA pair")
+            if a_t.ndim != 3 or b_t.ndim != 3:
+                raise ValueError(f"{prefix}.{proj}: expected 3D expert LoRA tensors")
+            # Only outer factors may be shared. Broadcasting a truncated inner
+            # factor would replace every expert's learned update with expert 0's.
+            inner, outer = (a_t, b_t) if proj == "w2" else (b_t, a_t)
+            if num_experts is None:
+                num_experts = inner.shape[0]
+            if (
+                num_experts < 1
+                or inner.shape[0] != num_experts
+                or outer.shape[0] not in (1, num_experts)
+            ):
+                raise ValueError(f"{prefix}.{proj}: inconsistent expert count")
             for e in range(num_experts):
                 a_e = a_t[0] if a_t.shape[0] == 1 else a_t[e]
                 b_e = b_t[0] if b_t.shape[0] == 1 else b_t[e]

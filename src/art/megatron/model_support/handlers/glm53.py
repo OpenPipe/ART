@@ -82,7 +82,10 @@ def _glm53_to_vllm_lora_tensors(
             ("down_proj", "lora_A"): [],
             ("down_proj", "lora_B"): [],
         }
-        for expert in sorted(experts):
+        # The packed representation uses row position as the expert ID.
+        if sorted(experts) != list(range(len(experts))):
+            raise ValueError(f"{prefix}: expected consecutive expert IDs from zero")
+        for expert in range(len(experts)):
             modules = experts[expert]
             try:
                 for slot in blocks:

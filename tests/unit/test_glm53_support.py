@@ -147,6 +147,12 @@ def test_glm53_peft_codec_prefix_no_q_permute_and_shared_experts_plural() -> Non
     for k, expected in art_tensors.items():
         assert torch.equal(restored[k], expected), f"Mismatch on roundtrip key {k}"
 
+    sparse = {
+        k.replace(".experts.1.", ".experts.2."): v for k, v in art_tensors.items()
+    }
+    with pytest.raises(ValueError, match="consecutive expert IDs"):
+        GLM53_HANDLER.to_vllm_lora_tensors(sparse, adapter_config=cfg)
+
     # Also verify 3D PEFT shared_outer import (w1/w2/w3 with singleton outer dims)
     w1_a = torch.randn(1, r, 16)
     w1_b = torch.randn(2, 16, r)

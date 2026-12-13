@@ -2969,10 +2969,38 @@ def test_dsv41_packed_expert_codec(layout: str | None, tmp_path: Path) -> None:
     # Split and packed publication must select the same serving format.
     split, _ = DSV41_HANDLER.to_vllm_lora_tensors(expected, adapter_config=config)
     torch.testing.assert_close(split, serving, rtol=0, atol=0)
+    sparse = {k: v for k, v in expected.items() if ".experts.1." not in k}
+    with pytest.raises(ValueError, match="consecutive expert IDs"):
+        DSV41_HANDLER.to_vllm_lora_tensors(sparse, adapter_config=config)
     inner = f"{prefix}.w3.lora_B.weight"
     packed[inner] = packed[inner][:1]
     with pytest.raises(ValueError, match="expert count"):
         DSV41_HANDLER.to_vllm_lora_tensors(packed, adapter_config=config)
+
+
+@pytest.mark.parametrize("proj", ["w1", "w2", "w3"])
+@pytest.mark.parametrize("damage", ["missing_A", "missing_B", "truncated_inner"])
+def test_dsv41_rejects_damaged_stacked_experts(proj: str, damage: str) -> None:
+    prefix = "base_model.model.language_model.model.layers.1.ffn.experts"
+    stacked = {}
+    for name in ("w1", "w2", "w3"):
+        down = name == "w2"
+        stacked[f"{prefix}.{name}.lora_A.weight"] = torch.randn(
+            3 if down else 1, 2, 5 if down else 7
+        )
+        stacked[f"{prefix}.{name}.lora_B.weight"] = torch.randn(
+            1 if down else 3, 7 if down else 5, 2
+        )
+    if damage == "truncated_inner":
+        inner = "A" if proj == "w2" else "B"
+        key = f"{prefix}.{proj}.lora_{inner}.weight"
+        stacked[key] = stacked[key][:1]
+        error = "expert count"
+    else:
+        del stacked[f"{prefix}.{proj}.lora_{damage[-1]}.weight"]
+        error = "incomplete LoRA pair"
+    with pytest.raises(ValueError, match=error):
+        DSV41_HANDLER.from_vllm_lora_tensors(stacked, adapter_config={"r": 2})
 
 
 def test_dsv41_default_lora_layout_is_shared_outer(
