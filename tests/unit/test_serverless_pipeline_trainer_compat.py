@@ -1,3 +1,6 @@
+from collections.abc import Iterator
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -29,6 +32,38 @@ def _make_backend() -> ServerlessBackend:
         client.base_url = "http://serverless.test/v1"
         client_cls.return_value = client
         return ServerlessBackend(api_key="test-key")
+
+
+@pytest.mark.asyncio
+async def test_serverless_sft_removes_partial_dataset_on_iteration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _make_backend()
+    model = TrainableModel(
+        name="interrupted-sft",
+        run_name="interrupted-sft",
+        id="model-id",
+        project="pipeline-tests",
+        base_model="test-model",
+        entity="entity",
+    )
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def interrupted() -> Iterator[Trajectory]:
+        yield _make_group().trajectories[0]
+        raise RuntimeError("dataset interrupted")
+
+    with pytest.raises(RuntimeError, match="dataset interrupted"):
+        await anext(
+            backend._train_sft(
+                model,
+                interrupted(),
+                TrainSFTConfig(learning_rate=[1e-4], batch_size=2),
+                {},
+            )
+        )
+
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
