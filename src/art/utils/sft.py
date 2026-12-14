@@ -425,8 +425,9 @@ async def train_sft_from_file(
         peak_lr: Peak learning rate. Default: 2e-4
         schedule_type: Learning rate schedule ("cosine", "linear", "constant"). Default: "linear"
         warmup_ratio: Ratio of total steps for warmup (0.0 to 1.0). Default: 0.1
-        initial_step: Starting step for resuming training. Default: 0
-        final_step: Ending step (exclusive). If None, trains to end of dataset.
+        initial_step: Non-negative starting step for resuming training. Default: 0
+        final_step: Non-negative ending step (exclusive). If None, trains to end of dataset.
+            A range with no steps does not call the trainer.
             Useful for breaking training into segments with benchmarks in between.
         _config: Experimental configuration. Use at your own risk.
         verbose: Whether to print verbose output. Default: False
@@ -458,10 +459,16 @@ async def train_sft_from_file(
             dataset_artifact="wandb-registry-datasets/my-sft-data:latest",
         )
     """
+    if file_path is None and dataset_artifact is None:
+        raise ValueError("Provide file_path or dataset_artifact")
+    if initial_step < 0 or (final_step is not None and final_step < 0):
+        raise ValueError("initial_step and final_step must be non-negative")
+    if final_step is not None and final_step <= initial_step:
+        return
+
     input_artifact = dataset_artifact
     if file_path is None:
-        if dataset_artifact is None:
-            raise ValueError("Provide file_path or dataset_artifact")
+        assert dataset_artifact is not None
         # Record the version that is downloaded, not one resolved again later.
         input_artifact = await asyncio.to_thread(
             _resolve_dataset_artifact, model, dataset_artifact

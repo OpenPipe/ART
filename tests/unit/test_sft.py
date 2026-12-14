@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from types import SimpleNamespace
 from typing import Any, cast
@@ -127,6 +128,68 @@ def _mock_model(
         SimpleNamespace(train_sft=train_sft, **attributes),
     )
     return model, train_sft
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_step", "final_step"), [(0, 0), (1, 1), (2, 1), (4, None)]
+)
+async def test_train_sft_from_file_skips_empty_window(
+    tmp_path: Path, initial_step: int, final_step: int | None
+):
+    data = tmp_path / "train.jsonl"
+    shutil.move(create_temp_jsonl(6), data)
+    model, train_sft = _mock_model()
+
+    await train_sft_from_file(
+        model, str(data), batch_size=2, initial_step=initial_step, final_step=final_step
+    )
+
+    train_sft.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial_step", "final_step"), [(-1, 2), (0, -1)])
+async def test_train_sft_from_file_rejects_negative_steps(
+    tmp_path: Path, initial_step: int, final_step: int
+):
+    data = tmp_path / "train.jsonl"
+    shutil.move(create_temp_jsonl(6), data)
+    model, train_sft = _mock_model()
+
+    with pytest.raises(ValueError, match="non-negative"):
+        await train_sft_from_file(
+            model,
+            str(data),
+            batch_size=2,
+            initial_step=initial_step,
+            final_step=final_step,
+        )
+    train_sft.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_train_sft_from_file_stops_at_exclusive_step(tmp_path: Path):
+    data = tmp_path / "train.jsonl"
+    shutil.move(create_temp_jsonl(6), data)
+    model, train_sft = _mock_model()
+
+    await train_sft_from_file(
+        model,
+        str(data),
+        batch_size=2,
+        initial_step=1,
+        final_step=2,
+        shuffle_buffer_size=1,
+    )
+
+    args = train_sft.await_args
+    assert args is not None
+    assert [t.messages()[0]["content"] for t in args.args[0]] == [
+        "Message 2",
+        "Message 3",
+    ]
+    assert args.args[1].learning_rate == pytest.approx([1e-4])
 
 
 @pytest.mark.asyncio
@@ -268,11 +331,12 @@ async def test_train_sft_from_file_downloads_with_the_serverless_api_key(
 
 
 @pytest.mark.asyncio
-async def test_train_sft_from_file_requires_a_data_source():
+@pytest.mark.parametrize("final_step", [None, 0])
+async def test_train_sft_from_file_requires_a_data_source(final_step: int | None):
     model, train_sft = _mock_model()
 
     with pytest.raises(ValueError, match="file_path or dataset_artifact"):
-        await train_sft_from_file(model=model)
+        await train_sft_from_file(model=model, final_step=final_step)
     train_sft.assert_not_awaited()
 
 
