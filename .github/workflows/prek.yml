@@ -6,7 +6,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CI_BASE_IMAGE: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel"
@@ -74,7 +74,9 @@ jobs:
 
   build-cache:
     needs: cache-status
-    if: needs.cache-status.outputs.cache-hit != 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.cache-status.outputs.cache-hit != 'true'
+    permissions:
+      contents: write
     runs-on: art-cache-builder
     container:
       image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
@@ -136,6 +138,7 @@ jobs:
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 
       - name: Restore prebuilt uv cache
+        if: needs.cache-status.outputs.cache-hit == 'true' || needs.build-cache.result == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

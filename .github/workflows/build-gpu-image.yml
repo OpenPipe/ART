@@ -72,6 +72,8 @@ concurrency:
 
 jobs:
   build-gpu-image:
+    if: github.ref == 'refs/heads/main'
+    environment: gpu-image
     runs-on: ubuntu-latest
     timeout-minutes: 360
 

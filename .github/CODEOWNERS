@@ -1,1 +1,5 @@
 /src/art/trainer_rank/** @bradhilton
+
+/.github/ @OpenPipe/engineering
+/scripts/build_package.py @OpenPipe/engineering
+/pyproject.toml @OpenPipe/engineering
