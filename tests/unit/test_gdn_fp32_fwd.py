@@ -453,6 +453,34 @@ def test_fp32_chunk_fwd_cuda_expanded_heads_match_fp64() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_recompute_u_preserves_mixed_input_precision() -> None:
+    """Check U before the final BF16 cast can hide a loss of precision."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(1289)
+    shape = (1, 105, 48, 128)
+    k = torch.nn.functional.normalize(
+        torch.randn(shape, dtype=torch.float32, device=device, generator=gen), dim=-1
+    )
+    # Keep V in BF16. With FP32 V the affected SM103 specialization is bypassed.
+    v = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=gen)
+    beta = torch.rand(shape[:-1], dtype=torch.float32, device=device, generator=gen)
+    _, u, a_inv = fp32_chunk_fwd_intra(k=k, v=v, g=torch.zeros_like(beta), beta=beta)
+    assert u.dtype == torch.float32
+
+    # Reuse the computed inverse to isolate U = A_inv @ (beta * V) from solve error.
+    weighted_v = v.double() * beta.double().unsqueeze(-1)
+    expected = torch.empty_like(u, dtype=torch.float64)
+    for start in range(0, shape[1], FLA_CHUNK_SIZE):
+        end = min(start + FLA_CHUNK_SIZE, shape[1])
+        a = a_inv[:, start:end, :, : end - start].double().transpose(1, 2)
+        values = weighted_v[:, start:end].transpose(1, 2)
+        expected[:, start:end] = (a @ values).transpose(1, 2)
+
+    rel_error = (u.double() - expected).norm() / expected.norm()
+    assert rel_error < 1e-5, f"U relative L2 error too large: {rel_error:.3e}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(("K", "V"), [(32, 48), (128, 128)])
 def test_fp32_chunk_fwd_cuda_varlen_and_snapshots_match_fp64(K: int, V: int) -> None:
     torch.manual_seed(17)
