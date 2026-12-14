@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from asyncio.subprocess import DEVNULL
+from contextlib import suppress
 import os
 import tempfile
 from typing import Literal, Optional, Sequence
 import zipfile
 
 from art.errors import ForbiddenBucketCreationError
+from art.utils.lifecycle import complete_task
 from art.utils.output_dirs import (
     get_output_dir_from_model_properties,
     get_step_checkpoint_dir,
@@ -118,7 +120,14 @@ async def s3_sync(
     stderr = None if verbose else DEVNULL
 
     process = await asyncio.create_subprocess_exec(*cmd, stdout=stdout, stderr=stderr)
-    return_code = await process.wait()
+    try:
+        return_code = await process.wait()
+    except asyncio.CancelledError:
+        # Keep the transfer slot until the CLI stops writing to the destination.
+        with suppress(ProcessLookupError):
+            process.kill()
+        await complete_task(asyncio.create_task(process.wait()))
+        raise
 
     if return_code != 0:
         raise S3SyncError(f"{' '.join(cmd)} exited with status {return_code}")
