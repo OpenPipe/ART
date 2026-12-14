@@ -331,11 +331,12 @@ async def test_train_sft_from_file_downloads_with_the_serverless_api_key(
 
 
 @pytest.mark.asyncio
-async def test_train_sft_from_file_requires_a_data_source():
+@pytest.mark.parametrize("final_step", [None, 0])
+async def test_train_sft_from_file_requires_a_data_source(final_step: int | None):
     model, train_sft = _mock_model()
 
     with pytest.raises(ValueError, match="file_path or dataset_artifact"):
-        await train_sft_from_file(model=model)
+        await train_sft_from_file(model=model, final_step=final_step)
     train_sft.assert_not_awaited()
 
 

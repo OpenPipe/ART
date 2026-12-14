@@ -459,6 +459,8 @@ async def train_sft_from_file(
             dataset_artifact="wandb-registry-datasets/my-sft-data:latest",
         )
     """
+    if file_path is None and dataset_artifact is None:
+        raise ValueError("Provide file_path or dataset_artifact")
     if initial_step < 0 or (final_step is not None and final_step < 0):
         raise ValueError("initial_step and final_step must be non-negative")
     if final_step is not None and final_step <= initial_step:
@@ -466,8 +468,7 @@ async def train_sft_from_file(
 
     input_artifact = dataset_artifact
     if file_path is None:
-        if dataset_artifact is None:
-            raise ValueError("Provide file_path or dataset_artifact")
+        assert dataset_artifact is not None
         # Record the version that is downloaded, not one resolved again later.
         input_artifact = await asyncio.to_thread(
             _resolve_dataset_artifact, model, dataset_artifact
