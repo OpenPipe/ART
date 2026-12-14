@@ -83,6 +83,13 @@ This requires GitHub CLI authentication (`gh auth login`) and should be run in a
 
 ### Release Process
 
+Configure the `pypi` and `gpu-image` GitHub environments for main only,
+require independent review and prevent self-review. Bind the PyPI trusted
+publisher to `pypi` and keep GPU image credentials in `gpu-image`.
+For a manual PyPI retry, select main
+and supply the version currently in `pyproject.toml`. The workflow builds
+from that revision and does not accept artifacts from other workflow runs.
+
 To create a new release:
 
 1. **Review merged PRs since the last release**:
