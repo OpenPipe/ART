@@ -522,7 +522,6 @@ class ServerlessBackend:
                     num_sequences = event.data["num_sequences"]
                     if pbar is None:
                         pbar = tqdm.tqdm(total=num_sequences, desc="train")
-                    continue
                 elif event.type == "training_ended":
                     return
                 elif event.type == "training_failed":
@@ -711,7 +710,6 @@ class ServerlessBackend:
                     num_batches = event.data.get("num_sequences", 0)
                     if pbar is None:
                         pbar = tqdm.tqdm(total=num_batches, desc="train sft")
-                    continue
                 elif event.type == "training_ended":
                     if pbar is not None:
                         pbar.close()
