@@ -202,7 +202,9 @@ def _exchange_trajectory() -> Trajectory:
     )
 
 
-def _write_v1_parquet(path: Path, *, include_group_fields: bool) -> None:
+def _write_v1_parquet(
+    path: Path, *, include_group_fields: bool, tools: str | None = None
+) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -227,7 +229,7 @@ def _write_v1_parquet(path: Path, *, include_group_fields: bool) -> None:
         "reward": 0.75,
         "metrics": '{"score":1}',
         "metadata": '{"source":"v1"}',
-        "tools": None,
+        "tools": tools,
         "logs": ["legacy"],
         "messages": [
             {
@@ -620,6 +622,31 @@ class TestParquetRoundTrip:
         assert group.metadata == (
             {"fixture": "runtime-v1"} if include_group_fields else {}
         )
+
+    @pytest.mark.parametrize("include_group_fields", [False, True])
+    def test_reads_v1_tool_definitions(
+        self, tmp_path: Path, include_group_fields: bool
+    ) -> None:
+        path = tmp_path / "tools.parquet"
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        _write_v1_parquet(
+            path, include_group_fields=include_group_fields, tools=json.dumps(tools)
+        )
+
+        [group] = read_trajectory_groups_parquet(path)
+
+        assert group.trajectories[0].tools == tools
 
     def test_v2_rows_are_restored_by_trajectory_index(self, tmp_path: Path) -> None:
         import pyarrow as pa

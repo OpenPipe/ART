@@ -450,9 +450,18 @@ def _read_v1(rows: list[dict[str, object]]) -> list[TrajectoryGroup]:
             trajectory_logs = [str(item) for item in raw_trajectory_logs]
         else:
             raise ValueError("Legacy Parquet logs must be a list")
+        # The v1 writer stored function definitions as JSON, separately from
+        # any tool calls in messages. A trajectory can have tools but no calls.
+        raw_tools = row.get("tools")
+        tools = (
+            json.loads(raw_tools)
+            if isinstance(raw_tools, (str, bytes, bytearray)) and raw_tools
+            else None
+        )
         groups.setdefault(group_index, []).append(
             Trajectory(
                 messages_and_choices=messages,
+                tools=tools,
                 reward=float(reward),
                 metrics=_load_legacy_object(row.get("metrics")),
                 metadata=_load_legacy_object(row.get("metadata")),
