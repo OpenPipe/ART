@@ -13,6 +13,7 @@ The migration provides ~25x compression and ~20x faster query performance.
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterator, cast
 import warnings
 
@@ -251,13 +252,17 @@ def migrate_jsonl_to_parquet(
             for line in f:
                 if line.strip():
                     trajectory_groups_data.append(json.loads(line))
-        write_trajectory_groups_parquet(
-            [dict_to_trajectory_group(group) for group in trajectory_groups_data],
-            parquet_path,
-        )
+        # Stage beside the destination so replacement is atomic. A failed
+        # migration must never remove a Parquet file from a previous run.
+        with TemporaryDirectory(dir=parquet_path.parent) as staging:
+            staged_path = Path(staging) / parquet_path.name
+            write_trajectory_groups_parquet(
+                [dict_to_trajectory_group(group) for group in trajectory_groups_data],
+                staged_path,
+            )
+            new_size = staged_path.stat().st_size
+            staged_path.replace(parquet_path)
 
-        # Get new size
-        new_size = parquet_path.stat().st_size
         result.bytes_after = new_size
         result.files_migrated = 1
 
@@ -267,9 +272,6 @@ def migrate_jsonl_to_parquet(
 
     except Exception as e:
         result.errors.append(f"Error migrating {jsonl_path}: {e}")
-        # Clean up partial parquet file if it exists
-        if parquet_path.exists():
-            parquet_path.unlink()
 
     return result
 
