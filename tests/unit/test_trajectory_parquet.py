@@ -1039,6 +1039,34 @@ class TestMigration:
         assert len(loaded[0].trajectories) == 1
         assert loaded[0].trajectories[0].reward == 0.8
 
+    @pytest.mark.parametrize("fail_during_write", [False, True])
+    def test_failed_migration_preserves_prior_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_during_write: bool
+    ) -> None:
+        source = tmp_path / "step.jsonl"
+        target = source.with_suffix(".parquet")
+        target.write_bytes(b"previous contents")
+        source.write_text('{"trajectories": []}' if fail_during_write else "{")
+        if fail_during_write:
+
+            def fail_write(groups: list[TrajectoryGroup], path: Path) -> None:
+                path.write_bytes(b"partial")
+                raise OSError("disk full")
+
+            monkeypatch.setattr(
+                "art.utils.trajectory_migration.write_trajectory_groups_parquet",
+                fail_write,
+            )
+
+        result = migrate_jsonl_to_parquet(source)
+
+        assert result.files_migrated == 0
+        assert result.errors
+        if fail_during_write:
+            assert "disk full" in result.errors[0]
+        assert target.read_bytes() == b"previous contents"
+        assert set(tmp_path.iterdir()) == {source, target}
+
     def test_migrate_keeps_original_when_requested(self, tmp_path: Path):
         """Test that delete_original=False preserves the JSONL file."""
         jsonl_path = tmp_path / "test.jsonl"
