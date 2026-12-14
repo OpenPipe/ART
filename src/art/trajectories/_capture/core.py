@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 import contextvars
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -97,6 +98,8 @@ class CaptureState:
                 return False
             index, delimiter_length = min(boundaries)
             block = bytes(self.body[self._event_start : index])
+            if self._event_start == 0:
+                block = block.removeprefix(BOM_UTF8)
             self._event_start = index + delimiter_length
             self._scan_start = self._event_start
             if _terminal_sse_event(self.endpoint, block):

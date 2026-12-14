@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 from collections.abc import Mapping
 from datetime import datetime
 import json
@@ -64,7 +65,7 @@ def _decode_sse_text(body: bytes) -> str:
 
 
 def _sse_events(body: bytes) -> list[tuple[str | None, SSEPayload]]:
-    text = _decode_sse_text(body)
+    text = _decode_sse_text(body.removeprefix(BOM_UTF8))
     events: list[tuple[str | None, SSEPayload]] = []
     blocks = text.split("\n\n")
     if not text.endswith("\n\n"):
