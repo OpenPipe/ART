@@ -202,7 +202,6 @@ class TinkerNativeBackend:
             assert tinker_api_key is not None, (
                 "TINKER_API_KEY is not set and no tinker_api_key was provided"
             )
-            print("Setting TINKER_API_KEY to", tinker_api_key, "in environment")
             os.environ["TINKER_API_KEY"] = tinker_api_key
 
         self._path = path or ".art"
