@@ -1275,6 +1275,7 @@ def chunk_kda_native_cp_with_snapshots(
     capture_local_initial: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor]:
     """Run CP-sharded FLA KDA returning `(out, final_state, snapshots)`."""
+    lower_bound = validated_gate_lower_bound(float(lower_bound))
     _validate_kda_cp_inputs(
         q,
         k,
@@ -1303,7 +1304,7 @@ def chunk_kda_native_cp_with_snapshots(
         group,
         bool(output_final_state),
         float(scale),
-        float(lower_bound),
+        lower_bound,
         bool(use_qk_l2norm_in_kernel),
         snapshot_slot_by_chunk,
         final_snapshot_slot_by_seq,
@@ -1625,6 +1626,7 @@ def chunk_kda_with_snapshots(
     use_qk_l2norm_in_kernel: bool = True,
 ) -> tuple[Tensor, Tensor | None, Tensor]:
     """Run single-rank FLA KDA returning `(out, final_state, snapshots)`."""
+    lower_bound = validated_gate_lower_bound(float(lower_bound))
     if scale is None:
         scale = float(q.shape[-1] ** -0.5)
     init_state = (
@@ -1646,7 +1648,7 @@ def chunk_kda_with_snapshots(
         int(num_snapshots),
         bool(output_final_state),
         float(scale),
-        float(lower_bound),
+        lower_bound,
         bool(use_qk_l2norm_in_kernel),
     )
 

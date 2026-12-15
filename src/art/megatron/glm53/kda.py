@@ -25,7 +25,8 @@ FLA_SAFE_GATE = False
 
 
 def validated_gate_lower_bound(value: float) -> float:
-    # Preserve the configuration check FLA only makes on its fast path.
+    # Keep GLM's existing configuration range even though only FLA's
+    # midpoint fast path requires it for numerical stability.
     if not -5.0 <= value < 0.0:
         raise ValueError("GLM-5.3 KDA gate lower bound must be in [-5, 0).")
     return value

@@ -1607,6 +1607,39 @@ def test_glm53_kda_rejects_invalid_gate_bounds(bound: float) -> None:
         Glm5NextKdaAttention(hidden_size=128, num_heads=2, gate_lower_bound=bound)
 
 
+def test_glm53_kda_snapshot_wrappers_check_gate_bound() -> None:
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("fla.ops.kda")
+    from art.megatron.glm53.kda_cp import (
+        chunk_kda_native_cp_with_snapshots,
+        chunk_kda_with_snapshots,
+    )
+
+    # Reject invalid configurations before any device or process-group work.
+    x = torch.empty(0)
+    with pytest.raises(ValueError, match="gate lower bound"):
+        chunk_kda_with_snapshots(
+            x, x, x, g_raw=x, beta=x, A_log=x, dt_bias=x, lower_bound=0.0
+        )
+    with pytest.raises(ValueError, match="gate lower bound"):
+        chunk_kda_native_cp_with_snapshots(
+            x,
+            x,
+            x,
+            g_raw=x,
+            beta=x,
+            A_log=x,
+            dt_bias=x,
+            lower_bound=-5.01,
+            initial_state=x,
+            group=None,
+            output_final_state=False,
+            snapshot_slot_by_chunk=None,
+            final_snapshot_slot_by_seq=None,
+            num_snapshots=0,
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_glm53_kda_future_tokens_cannot_change_prefix() -> None:
     """Exercise the full layer at a complete and a truncated FLA tile."""
@@ -1673,6 +1706,70 @@ def test_glm53_kda_packed_gate_is_causal() -> None:
         torch.testing.assert_close(
             before[:, start:changed], after[:, start:changed], rtol=0, atol=0
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("native_cp", [False, True])
+def test_glm53_kda_prefix_gradients_are_causal(
+    native_cp: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise both backwards with a nonzero initial state and a snapshot at 64."""
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("fla.ops.kda")
+    from art.megatron.gdn import fla_cp
+    from art.megatron.glm53 import kda_cp
+
+    kwargs: dict[str, Any] = {}
+    run = kda_cp.chunk_kda_with_snapshots
+    if native_cp:
+        # A one-rank scan needs no collectives. Keep torch.distributed untouched.
+        group = SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            get_rank=lambda group: 0,
+            get_world_size=lambda group: 1,
+        )
+        monkeypatch.setattr(fla_cp, "dist", group)
+        monkeypatch.setattr(kda_cp, "dist", group)
+        kwargs.update(group=object(), lengths_by_rank_cpu=torch.tensor([[80]]))
+        run = kda_cp.chunk_kda_native_cp_with_snapshots
+
+    torch.manual_seed(1799)
+    shape = (1, 80, 4, 128)
+    q, k, v, gate = (
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+    )
+    beta = torch.rand(shape[:-1], device="cuda")
+    h0 = torch.randn(1, 4, 128, 128, device="cuda") * 0.01
+
+    def gradients(g: Any) -> tuple[Any, ...]:
+        inputs = (q, k, v, g, beta, h0)
+        for x in inputs:
+            x.requires_grad_()
+        out, _, snaps = run(
+            q,
+            k,
+            v,
+            g_raw=g,
+            beta=beta,
+            A_log=torch.zeros(4, device="cuda"),
+            dt_bias=torch.full((4 * 128,), -2.0, device="cuda"),
+            initial_state=h0,
+            output_final_state=False,
+            snapshot_slot_by_chunk=torch.tensor([-1, 0], device="cuda"),
+            final_snapshot_slot_by_seq=None,
+            num_snapshots=1,
+            **kwargs,
+        )
+        # The loss uses only the prefix, including the chunk boundary before it ends.
+        loss = out[:, :72].float().sum() + snaps.square().sum()
+        return torch.autograd.grad(loss, inputs)
+
+    changed = gate.clone()
+    changed[:, 72] += 3
+    for before, after in zip(gradients(gate), gradients(changed), strict=True):
+        assert torch.isfinite(before).all() and before.abs().max() > 0
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
