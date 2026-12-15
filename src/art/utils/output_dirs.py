@@ -1,7 +1,10 @@
 import os
+from typing import TYPE_CHECKING
 
-from art.model import Model
 from art.utils.get_repo_root_path import get_repo_root_path
+
+if TYPE_CHECKING:
+    from art.model import Model
 
 
 def get_default_art_path() -> str:
@@ -15,7 +18,7 @@ def get_models_dir(project_name: str, art_path: str | None = None) -> str:
     return f"{art_path}/{project_name}/models"
 
 
-def get_model_dir(model: Model, art_path: str | None = None) -> str:
+def get_model_dir(model: "Model", art_path: str | None = None) -> str:
     if art_path is None:
         art_path = get_default_art_path()
     return f"{art_path}/{model.project}/models/{model._storage_name()}"
