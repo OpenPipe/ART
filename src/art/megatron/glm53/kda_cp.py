@@ -4,7 +4,7 @@
 Extends ART's GDN prefix-tree + native CP execution architecture (`art.megatron.gdn`)
 to GLM-5.3-Flash's KDA recurrence:
   - Per-channel bounded forget gate `g = lower_bound * sigmoid(exp(A_log) * (f_b(f_a(x)) + dt_bias))`
-    in base-2 log space (`scale=RCP_LN2`, `lower_bound=-5.0`, `safe_gate=True`)
+    in base-2 log space (`scale=RCP_LN2`, `lower_bound=-5.0`)
   - Channel-wise `exp2(gk_last)` Tensor-Core `tf32x3` transition summary kernel
     (`fill_summary_transition_gk`) with associative FP64 split reduction
   - Multi-sequence CP backward summary kernel with corrected `(bos + last_idx) * H * K + i_h * K`
@@ -82,6 +82,7 @@ from art.megatron.gdn.operator import (
     gdn_cp_gdn_to_attention_layout,
 )
 from art.megatron.gdn.segment_layout import scatter_bucket_output_compact
+from art.megatron.glm53.kda import FLA_SAFE_GATE, validated_gate_lower_bound
 from art.megatron.glm53.tilelang_nope_mla import install_tilelang_sm103_compat
 
 
@@ -809,7 +810,7 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_size=64,
             chunk_indices=chunk_indices,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
             disable_recompute=False,
         )
         if (
@@ -1105,7 +1106,7 @@ class _NativeCpChunkKDA(torch.autograd.Function):
             cu_seqlens=ctx.cu_seqlens,
             chunk_size=64,
             chunk_indices=ctx.chunk_indices,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
         )
         dg = chunk_local_cumsum(
             dg,
@@ -1379,7 +1380,7 @@ class _ChunkKdaWithSnapshots(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_size=64,
             chunk_indices=chunk_indices,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
             disable_recompute=False,
         )
         h, v_new, final_state, snapshots = chunk_gated_delta_rule_fwd_h_with_snapshots(
@@ -1558,7 +1559,7 @@ class _ChunkKdaWithSnapshots(torch.autograd.Function):
             cu_seqlens=ctx.cu_seqlens,
             chunk_size=64,
             chunk_indices=ctx.chunk_indices,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
         )
         dg = chunk_local_cumsum(
             dg,
@@ -1996,8 +1997,8 @@ class Glm53KdaSelfAttention(MegatronModule):
         self.num_heads = int(getattr(config, "glm53_linear_num_heads", 64))
         self.head_dim = int(getattr(config, "glm53_linear_head_dim", 128))
         self.conv_kernel_size = int(getattr(config, "glm53_linear_conv_kernel_size", 4))
-        self.gate_lower_bound = float(
-            getattr(config, "glm53_linear_gate_lower_bound", -5.0)
+        self.gate_lower_bound = validated_gate_lower_bound(
+            float(getattr(config, "glm53_linear_gate_lower_bound", -5.0))
         )
         self.rms_norm_eps = float(getattr(config, "layernorm_epsilon", 1e-5))
         if self.num_heads % self.tp_size != 0:
@@ -2400,7 +2401,7 @@ class Glm53KdaSelfAttention(MegatronModule):
                 output_final_state=output_final_state,
                 use_qk_l2norm_in_kernel=True,
                 use_gate_in_kernel=True,
-                safe_gate=True,
+                safe_gate=FLA_SAFE_GATE,
                 lower_bound=self.gate_lower_bound,
                 cu_seqlens=None if dense_local else bucket.cu_seqlens,
                 cu_seqlens_cpu=None if dense_local else bucket.cu_seqlens_cpu,
@@ -2869,7 +2870,7 @@ class Glm53KdaSelfAttention(MegatronModule):
             dt_bias=self.dt_bias,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
             lower_bound=self.gate_lower_bound,
         )
         return self._project_output(core_out, gate), None

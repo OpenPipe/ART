@@ -1597,3 +1597,130 @@ def test_glm53_kda_beta_stays_fp32_like_vllm_flashkda() -> None:
     torch.testing.assert_close(
         beta, torch.sigmoid(b_logits.float()).transpose(0, 1), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("bound", [-5.01, 0.0, float("nan")])
+def test_glm53_kda_rejects_invalid_gate_bounds(bound: float) -> None:
+    from art.megatron.glm53.kda import Glm5NextKdaAttention
+
+    with pytest.raises(ValueError, match="gate lower bound"):
+        Glm5NextKdaAttention(hidden_size=128, num_heads=2, gate_lower_bound=bound)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_glm53_kda_future_tokens_cannot_change_prefix() -> None:
+    """Exercise the full layer at a complete and a truncated FLA tile."""
+    pytest.importorskip("fla.ops.kda")
+    from art.megatron.glm53.kda import Glm5NextKdaAttention
+
+    torch.manual_seed(1799)
+    layer = Glm5NextKdaAttention(hidden_size=256, num_heads=4).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    layer.A_log = torch.nn.Parameter(layer.A_log.float())
+    layer.dt_bias = torch.nn.Parameter(layer.dt_bias.float())
+    x = torch.randn(1, 22, 256, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected, _ = layer(x)
+        assert torch.isfinite(expected).all()
+        for position in (8, 21):
+            changed = x.clone()
+            changed[:, position].neg_()
+            actual, _ = layer(changed)
+            assert not torch.equal(actual[:, position], expected[:, position])
+            torch.testing.assert_close(
+                actual[:, :position], expected[:, :position], rtol=0, atol=0
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_glm53_kda_packed_gate_is_causal() -> None:
+    """Only gates later than the scored tokens differ in each packed sequence."""
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("fla.ops.kda")
+    from art.megatron.glm53.kda_cp import chunk_kda_with_snapshots
+
+    torch.manual_seed(1799)
+    shape = (1, 100, 4, 128)
+    q, k, v, gate = (
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+    )
+    beta = torch.rand(shape[:-1], device="cuda")
+    a_log = torch.zeros(4, device="cuda")
+    dt_bias = torch.full((4 * 128,), -2.0, device="cuda")
+    cu = torch.tensor([0, 18, 100], dtype=torch.int32)
+    cu_device = cu.cuda()
+
+    def run(g: Any) -> Any:
+        return chunk_kda_with_snapshots(
+            q,
+            k,
+            v,
+            g_raw=g,
+            beta=beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_device,
+            cu_seqlens_cpu=cu,
+        )[0]
+
+    before = run(gate)
+    # Change each sequence's local midpoint, including a tile after a state update.
+    gate[:, [8, 90]] += 3
+    after = run(gate)
+    for start, changed in ((0, 8), (18, 90)):
+        assert not torch.equal(before[:, changed], after[:, changed])
+        torch.testing.assert_close(
+            before[:, start:changed], after[:, start:changed], rtol=0, atol=0
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_glm53_kda_bound_and_gradient() -> None:
+    """The causal kernel must still compute GLM's bounded sigmoid gate."""
+    import math
+
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("fla.ops.kda")
+    from art.megatron.glm53.kda_cp import chunk_kda_with_snapshots
+
+    device = "cuda"
+    dtype = torch.bfloat16
+    # Orthogonal keys make one component of y1 depend only on v0 and gate1.
+    # Using nonzero gate logits, bias and log(A) tests every chain-rule factor.
+    shape = (1, 2, 4, 128)
+    q, k, v, g = (torch.zeros(shape, device=device, dtype=dtype) for _ in range(4))
+    q[..., 0] = 1
+    k[:, 0, :, 0] = 1
+    k[:, 1, :, 1] = 1
+    v[:, 0, :, 0] = 1
+    g[:, 1, :, 0] = 1.0
+    g.requires_grad_()
+    beta = torch.full(shape[:-1], 0.5, device=device)
+    a = torch.full((4,), math.log(1.5), device=device, requires_grad=True)
+    bias = torch.full((4 * 128,), 0.25, device=device, requires_grad=True)
+    y = chunk_kda_with_snapshots(
+        q,
+        k,
+        v,
+        g_raw=g,
+        beta=beta,
+        A_log=a,
+        dt_bias=bias,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=False,
+        scale=1.0,
+    )[0]
+    result = y[0, 1, 0, 0]
+    dg, da, dbias = torch.autograd.grad(result, (g, a, bias))
+    s = 1 / (1 + math.exp(-1.5 * 1.25))
+    expected = 0.5 * math.exp(-5 * s)
+    dgate = expected * -5 * s * (1 - s) * 1.5
+    # dA_log = dgate * (x + bias), with x + bias = 1.25 here.
+    for actual, ref in (
+        (result, expected),
+        (dg[0, 1, 0, 0], dgate),
+        (da[0], dgate * 1.25),
+        (dbias[0], dgate),
+    ):
+        assert math.isclose(float(actual.detach()), ref, rel_tol=0.02)
