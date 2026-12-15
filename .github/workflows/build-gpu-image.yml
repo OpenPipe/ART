@@ -87,21 +87,25 @@ jobs:
       - name: Set image cleanup receipt directory
         run: printf 'GPU_IMAGE_CLEANUP_ROOT=%s/art-image-cleanup\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.12.24"
+          checksum: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
+          enable-cache: false
 
       - name: Install kubectl
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends socat
-          kubectl_version="$(curl -LsSf https://dl.k8s.io/release/stable.txt)"
-          curl -LsSf -o kubectl "https://dl.k8s.io/release/${kubectl_version}/bin/linux/amd64/kubectl"
-          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          kubectl_path="$(mktemp "$RUNNER_TEMP/kubectl.XXXXXXXX")"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$kubectl_path" \
+            https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
+          echo "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8  $kubectl_path" | sha256sum --check --strict
+          sudo install -m 0755 "$kubectl_path" /usr/local/bin/kubectl
+          rm "$kubectl_path"
           kubectl version --client=true
 
       - name: Configure Kubernetes kubeconfig
@@ -374,7 +378,7 @@ jobs:
 
       - name: Upload image cleanup receipts
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: art-image-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.GPU_IMAGE_CLEANUP_ROOT }}

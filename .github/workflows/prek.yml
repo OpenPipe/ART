@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CI_BASE_IMAGE: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel"
+  CI_BASE_IMAGE: "pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel@sha256:97ec2a667dd7560c615bf50a95b2fb85a673ae233a55da1706e8e04e6d6d518e"
   CI_PYTHON_MM: "3.12"
   # uv can change its cache layout between releases; the prebuilt cache must match this version.
   CI_UV_VERSION: "0.12.24"
@@ -29,7 +29,7 @@ jobs:
       fingerprint: ${{ steps.fingerprint.outputs.fingerprint }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compute expected uv cache fingerprint
         id: fingerprint
@@ -79,29 +79,33 @@ jobs:
       contents: write
     runs-on: art-cache-builder
     container:
-      image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
+      image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel@sha256:97ec2a667dd7560c615bf50a95b2fb85a673ae233a55da1706e8e04e6d6d518e
     steps:
       - name: Install CI dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git zstd libibverbs-dev
           rm -rf /var/lib/apt/lists/*
-          curl -LsSf "https://astral.sh/uv/${CI_UV_VERSION}/install.sh" | sh
-          echo "/root/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          checksum: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
+          enable-cache: false
 
       - name: Install gh CLI
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          GH_DL_URL="$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            https://api.github.com/repos/cli/cli/releases/latest \
-            | python3 -c "import json,sys;r=json.load(sys.stdin);print([a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_amd64.tar.gz')][0])")"
-          curl -fsSL "${GH_DL_URL}" | tar xz --strip-components=1 -C /usr/local
+          archive="$(mktemp)"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$archive" \
+            https://github.com/cli/cli/releases/download/v2.107.0/gh_2.107.0_linux_amd64.tar.gz
+          echo "3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" --strip-components=1 -C /usr/local gh_2.107.0_linux_amd64/bin/gh
+          rm "$archive"
           gh version
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Mark workspace as a safe git directory
         run: |
@@ -120,18 +124,23 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: art-large-runner
     container:
-      image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel
+      image: pytorch/pytorch:2.9.0-cuda12.8-cudnn9-devel@sha256:97ec2a667dd7560c615bf50a95b2fb85a673ae233a55da1706e8e04e6d6d518e
     steps:
       - name: Install CI dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git zstd libibverbs-dev
           rm -rf /var/lib/apt/lists/*
-          curl -LsSf "https://astral.sh/uv/${CI_UV_VERSION}/install.sh" | sh
-          echo "/root/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          checksum: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
+          enable-cache: false
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Mark workspace as a safe git directory
         run: |
@@ -300,7 +309,7 @@ jobs:
           uv sync --extra backend --extra tinker --extra langgraph --extra plotting --group dev --frozen --python "${CI_PYTHON_MM}"
 
       - name: Install Node for workflow fixture tests
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 

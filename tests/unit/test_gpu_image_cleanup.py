@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any
@@ -319,7 +320,9 @@ def test_workflow_cleanup_is_always_bounded_and_uploaded(tmp_path):
         for name in ("builder", "smoke", "prewarm-one", "prewarm-two")
     ]
     upload = next(
-        step for step in steps if step.get("uses") == "actions/upload-artifact@v4"
+        step
+        for step in steps
+        if re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", step.get("uses", ""))
     )
     assert (
         upload["if"] == "${{ always() }}"
