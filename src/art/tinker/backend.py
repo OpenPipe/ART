@@ -25,7 +25,6 @@ class TinkerBackend(LocalBackend):
             assert tinker_api_key is not None, (
                 "TINKER_API_KEY is not set and no tinker_api_key was provided"
             )
-            print("Setting TINKER_API_KEY to", tinker_api_key, "in environment")
             os.environ["TINKER_API_KEY"] = tinker_api_key
         super().__init__(in_process=in_process, path=path)
 
