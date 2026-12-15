@@ -68,3 +68,23 @@ def test_cpu_enclosure_probe_gates_gpu_and_failure_gate():
     )
     assert result.returncode == 1
     assert b"enclosure qualification failed" in result.stderr
+
+
+def test_glm53_kda_changes_require_gpu_validation():
+    import re
+    import subprocess
+
+    workflow = (
+        Path(__file__).parents[2] / ".github/workflows/trainer-rank-gpu.yml"
+    ).read_text()
+    pattern = re.search(r"(?m)^\s*pattern='([^']+)'$", workflow)
+    assert pattern
+    paths = ["src/art/megatron/glm53/kda.py", "src/art/megatron/glm53/kda_cp.py"]
+    result = subprocess.run(
+        ["grep", "-E", pattern[1]],
+        input="\n".join([*paths, "src/art/megatron/glm53/kda.py.bak"]) + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == paths

@@ -1773,13 +1773,17 @@ def test_glm53_kda_prefix_gradients_are_causal(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_glm53_kda_bound_and_gradient() -> None:
+@pytest.mark.parametrize("snapshots", [False, True])
+def test_glm53_kda_bound_and_gradient(snapshots: bool) -> None:
     """The causal kernel must still compute GLM's bounded sigmoid gate."""
     import math
 
-    pytest.importorskip("megatron.core")
+    if snapshots:
+        pytest.importorskip("megatron.core")
     pytest.importorskip("fla.ops.kda")
-    from art.megatron.glm53.kda_cp import chunk_kda_with_snapshots
+    from fla.ops.kda import chunk_kda
+
+    from art.megatron.glm53.kda import FLA_SAFE_GATE
 
     device = "cuda"
     dtype = torch.bfloat16
@@ -1796,18 +1800,22 @@ def test_glm53_kda_bound_and_gradient() -> None:
     beta = torch.full(shape[:-1], 0.5, device=device)
     a = torch.full((4,), math.log(1.5), device=device, requires_grad=True)
     bias = torch.full((4 * 128,), 0.25, device=device, requires_grad=True)
-    y = chunk_kda_with_snapshots(
-        q,
-        k,
-        v,
-        g_raw=g,
+    kwargs: dict[str, Any] = dict(
         beta=beta,
         A_log=a,
         dt_bias=bias,
         lower_bound=-5.0,
         use_qk_l2norm_in_kernel=False,
         scale=1.0,
-    )[0]
+    )
+    if snapshots:
+        from art.megatron.glm53.kda_cp import chunk_kda_with_snapshots
+
+        y = chunk_kda_with_snapshots(q, k, v, g_raw=g, **kwargs)[0]
+    else:
+        y = chunk_kda(
+            q, k, v, g, use_gate_in_kernel=True, safe_gate=FLA_SAFE_GATE, **kwargs
+        )[0]
     result = y[0, 1, 0, 0]
     dg, da, dbias = torch.autograd.grad(result, (g, a, bias))
     s = 1 / (1 + math.exp(-1.5 * 1.25))
