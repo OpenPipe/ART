@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, cast
 
 DSV41_MODEL_NAMES: tuple[str, ...] = (
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "deepseek-ai/DeepSeek-V4.1-Flash",
 )

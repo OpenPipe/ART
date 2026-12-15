@@ -39,7 +39,7 @@ from art.megatron.model_support.spec import (
 
 
 class Dsv41Handler(DefaultMoeHandler):
-    """Handler for `deepseek-ai/DeepSeek-V4.1-Flash-1017` and `deepseek-ai/DeepSeek-V4.1-Flash`."""
+    """Handler for `deepseek-ai/DeepSeek-V4.1-Flash-1214`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`, and `deepseek-ai/DeepSeek-V4.1-Flash`."""
 
     key = "dsv41"
     is_moe = True
