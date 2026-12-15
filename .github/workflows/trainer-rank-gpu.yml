@@ -42,7 +42,7 @@ jobs:
         # Preserve this classification's cutoff; rerun all jobs for a fresh window.
         run: echo "deadline=$(( $(date +%s) + 1800 ))" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -52,7 +52,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.action == 'ready_for_review'
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const pull = context.payload.pull_request;
@@ -211,12 +211,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Qualify detached-child retirement without Sky or credentials
         run: python3 scripts/ci/trainer_rank_api.py probe "${RUNNER_TEMP}/api-enclosure-probe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: api-enclosure-${{ github.run_id }}-${{ github.run_attempt }}
@@ -239,7 +239,7 @@ jobs:
       EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
       ADMISSION_DEADLINE: ${{ needs.classify.outputs.admission_deadline }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.classify.outputs.head_sha }}
 
@@ -252,10 +252,15 @@ jobs:
           REUSE_BASE_SHA: ${{ inputs.base_sha }}
         run: python3 scripts/ci/trainer_rank_manual_reuse.py record "${RUNNER_TEMP}/trainer-rank-result"
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.12.24"
+          checksum: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
+          enable-cache: false
+
       - name: Install launch dependencies
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           # socat only needs Ubuntu; unrelated third-party apt feeds can be broken.
           test -s /etc/apt/sources.list.d/ubuntu.sources
           apt_sources=(
@@ -264,11 +269,12 @@ jobs:
           )
           sudo apt-get "${apt_sources[@]}" update --error-on=any
           sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends socat
-          kubectl_version="$(curl -LsSf https://dl.k8s.io/release/stable.txt)"
-          kubectl_path="${RUNNER_TEMP}/kubectl"
-          curl -LsSf -o "${kubectl_path}" \
-            "https://dl.k8s.io/release/${kubectl_version}/bin/linux/amd64/kubectl"
-          sudo install -m 0755 "${kubectl_path}" /usr/local/bin/kubectl
+          kubectl_path="$(mktemp "$RUNNER_TEMP/kubectl.XXXXXXXX")"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$kubectl_path" \
+            https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
+          echo "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8  $kubectl_path" | sha256sum --check --strict
+          sudo install -m 0755 "$kubectl_path" /usr/local/bin/kubectl
+          rm "$kubectl_path"
 
       - name: Configure Kubernetes
         env:
@@ -338,7 +344,7 @@ jobs:
 
       - name: Preserve remote result and diagnostic logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trainer-rank-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.event.pull_request.base.sha || 'manual' }}
           path: ${{ runner.temp }}/trainer-rank-result
