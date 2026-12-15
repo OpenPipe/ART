@@ -325,18 +325,6 @@ def loss_fn(
     epsilon_high = experimental_config.get("epsilon_high", epsilon_high_default)
     if epsilon_high is None:
         epsilon_high = epsilon
-    if max_negative_advantage_importance_sampling_weight := experimental_config.get(
-        "max_negative_advantage_importance_sampling_weight", None
-    ):
-        prob_ratio = torch.clamp(
-            prob_ratio, max=max_negative_advantage_importance_sampling_weight
-        )
-    if experimental_config.get("mask_prob_ratio", False):
-        prob_ratio = torch.where(
-            (prob_ratio > 1 - epsilon) & (prob_ratio < 1 + epsilon_high),
-            prob_ratio,
-            0.0,
-        )
     if tau := experimental_config.get("kimi_k2_tau", None):
         advantages = advantages - tau * logprob_diff.detach()
     kl_policy_ref: torch.Tensor | None = None
@@ -354,6 +342,20 @@ def loss_fn(
         kl_penalty = kl_penalty_coef * (avg_kl - kl_per_token) * assistant_mask
         advantages = advantages + kl_penalty
         kl_policy_ref = avg_kl
+    if max_negative_advantage_importance_sampling_weight := experimental_config.get(
+        "max_negative_advantage_importance_sampling_weight", None
+    ):
+        prob_ratio = torch.where(
+            advantages < 0,
+            prob_ratio.clamp(max=max_negative_advantage_importance_sampling_weight),
+            prob_ratio,
+        )
+    if experimental_config.get("mask_prob_ratio", False):
+        prob_ratio = torch.where(
+            (prob_ratio > 1 - epsilon) & (prob_ratio < 1 + epsilon_high),
+            prob_ratio,
+            0.0,
+        )
     offpolicy_diagnostics = LossOffPolicyDiagnostics.from_tensors(
         prob_ratio=raw_prob_ratio,
         advantages=advantages,

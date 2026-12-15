@@ -3,6 +3,7 @@ from typing import Literal
 import pytest
 import torch
 
+from art import dev
 from art.loss import AlignedLossInputs, loss_fn
 
 ImportanceSamplingLevel = Literal["token", "sequence", "average", "geometric_average"]
@@ -126,3 +127,40 @@ def test_sequence_ratio_handles_both_infinity_signs() -> None:
     assert result.policy_loss.item() == 1.0
     result.policy_loss.backward()
     assert torch.equal(new.grad, torch.full_like(new, 0.5))
+
+
+@pytest.mark.parametrize("ppo", [False, True])
+@pytest.mark.parametrize("max_weight", [None, 1.5])
+def test_importance_weight_cap_only_changes_negative_advantages(
+    ppo: bool, max_weight: float | None
+) -> None:
+    weights = torch.tensor([[2.0, 2.0, 1.25]])
+    advantages = torch.tensor([[1.0, -1.0, -1.0]])
+    logprobs = torch.full_like(weights, -1.0, requires_grad=True)
+    old_logprobs = logprobs.detach() - weights.log()
+    inputs = AlignedLossInputs(
+        assistant_mask=torch.ones_like(weights, dtype=torch.bool),
+        old_logprobs=old_logprobs,
+        advantages=advantages,
+        weights=torch.ones_like(weights),
+        group_ids=torch.ones_like(weights, dtype=torch.long),
+    )
+    config: dev.TrainConfig = {"ppo": ppo, "epsilon_high": 2.0}
+    if max_weight is not None:
+        config["max_negative_advantage_importance_sampling_weight"] = max_weight
+
+    result = loss_fn(inputs, logprobs, None, None, config)
+    negative_weight = 2.0 if max_weight is None else max_weight
+    effective_weights = torch.tensor([[2.0, negative_weight, 1.25]])
+    expected_loss = -(effective_weights * advantages).mean()
+    if not ppo:
+        # CISPO applies detached ratios to logprobs (-1 in this batch).
+        expected_loss = -expected_loss
+    torch.testing.assert_close(result.policy_loss, expected_loss)
+
+    gradient = torch.autograd.grad(result.policy_loss, logprobs)[0]
+    differentiable_weights = effective_weights.clone()
+    if ppo and max_weight is not None:
+        # The upper bound saturates the negative entry on the PPO path.
+        differentiable_weights[0, 1] = 0.0
+    torch.testing.assert_close(gradient, -differentiable_weights * advantages / 3)
