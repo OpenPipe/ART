@@ -311,6 +311,7 @@ DEEPSEEK_V41_MOE_SPEC = ModelSupportSpec(
     handler_key=_DSV41_HANDLER_KEY,
     is_moe=True,
     model_names=(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "deepseek-ai/DeepSeek-V4.1-Flash",
     ),

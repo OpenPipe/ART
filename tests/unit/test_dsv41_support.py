@@ -15,6 +15,7 @@ import torch.nn.functional as F  # noqa: E402
 
 from art.megatron.dsv41 import (  # noqa: E402
     DSV41_DEFAULT_TARGET_MODULES,
+    DSV41_MODEL_NAMES,
     Dsv41Config,
     Dsv41ContextParallelInfo,
     Dsv41HyperConnection,
@@ -221,10 +222,15 @@ def _init_random_dsv41_model(
 
 
 def test_dsv41_registry_and_handler_contract() -> None:
-    for model_id in (
+    expected_model_ids = (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "deepseek-ai/DeepSeek-V4.1-Flash",
-    ):
+    )
+    assert DSV41_MODEL_NAMES == expected_model_ids
+    assert DEEPSEEK_V41_MOE_SPEC.model_names == expected_model_ids
+
+    for model_id in expected_model_ids:
         assert is_model_support_registered(model_id)
         spec = get_model_support_spec(model_id)
         assert spec is DEEPSEEK_V41_MOE_SPEC
