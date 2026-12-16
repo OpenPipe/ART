@@ -76,6 +76,11 @@ ARCHITECTURE_REPRESENTATIVE_MODELS = {
     "gpt_oss_moe": "openai/gpt-oss-20b",
     "nemotron_h_moe": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
 }
+# These registered specs still need pinned fixtures and GPU validation plans.
+# Keep this list explicit so newly registered architectures cannot silently skip.
+PENDING_WORKFLOW_SPECS = frozenset(
+    {"dsv41", "glm53", "inkling2", "nemotron_35_super_vl", "qwen4_moe"}
+)
 SUBPROCESS_VALIDATION_STAGES = frozenset(
     {
         "hf_parity",
@@ -110,7 +115,20 @@ _WORKFLOW_STAGE_TIMEOUT_OVERRIDES_S = {
 class AllArchitecturesValidationReport(BaseModel):
     passed: bool = False
     complete: bool = False
+    pending_architectures: list[str] = Field(
+        default_factory=lambda: sorted(PENDING_WORKFLOW_SPECS)
+    )
     reports: list[ValidationReport] = Field(default_factory=list)
+
+    def update_status(self) -> None:
+        self.passed = bool(self.reports) and all(
+            report.passed for report in self.reports
+        )
+        self.complete = (
+            not self.pending_architectures
+            and len(self.reports) == len(VALIDATED_MODEL_SUPPORT_SPECS)
+            and all(report.complete for report in self.reports)
+        )
 
 
 def build_validation_stage_names() -> list[str]:
@@ -332,21 +350,20 @@ def _per_architecture_output_json(output_json: str | Path, model_key: str) -> Pa
 
 
 def validated_architecture_representative_models() -> list[str]:
-    missing_keys = {
-        spec.key
-        for spec in VALIDATED_MODEL_SUPPORT_SPECS
-        if spec.key not in ARCHITECTURE_REPRESENTATIVE_MODELS
-    }
-    unknown_keys = set(ARCHITECTURE_REPRESENTATIVE_MODELS) - {
-        spec.key for spec in VALIDATED_MODEL_SUPPORT_SPECS
-    }
-    if missing_keys or unknown_keys:
+    registered = {spec.key for spec in VALIDATED_MODEL_SUPPORT_SPECS}
+    covered = set(ARCHITECTURE_REPRESENTATIVE_MODELS)
+    classified = covered | PENDING_WORKFLOW_SPECS
+    overlap = covered & PENDING_WORKFLOW_SPECS
+    if registered != classified or overlap:
         raise RuntimeError(
             "Architecture representative mapping does not match validated specs: "
-            f"missing={sorted(missing_keys)}, unknown={sorted(unknown_keys)}"
+            f"missing={sorted(registered - classified)}, "
+            f"unknown={sorted(classified - registered)}, overlap={sorted(overlap)}"
         )
     representatives: list[str] = []
     for spec in VALIDATED_MODEL_SUPPORT_SPECS:
+        if spec.key in PENDING_WORKFLOW_SPECS:
+            continue
         base_model = ARCHITECTURE_REPRESENTATIVE_MODELS[spec.key]
         if base_model not in spec.model_names:
             raise RuntimeError(
@@ -1225,12 +1242,7 @@ def build_all_architectures_validation_report(
             allow_unvalidated_arch=allow_unvalidated_arch,
         )
         aggregate.reports.append(report)
-        aggregate.passed = all(
-            model_report.passed for model_report in aggregate.reports
-        )
-        aggregate.complete = len(aggregate.reports) == len(representatives) and all(
-            model_report.complete for model_report in aggregate.reports
-        )
+        aggregate.update_status()
         _write_all_architectures_report(aggregate, output_json)
         if stop_on_failure and not report.passed:
             break
@@ -1272,6 +1284,11 @@ def _print_stage_result(stage: ValidationStageResult, *, indent: str = "") -> No
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.all_architectures and PENDING_WORKFLOW_SPECS:
+        print(
+            f"pending_architectures={','.join(sorted(PENDING_WORKFLOW_SPECS))}",
+            flush=True,
+        )
     if args.only_stage is None and not args.stop_on_failure:
         from .workflow_scheduler import build_scheduled_validation_reports
 
@@ -1302,11 +1319,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_unvalidated_arch=args.allow_unsupported_arch,
         )
         if args.all_architectures:
-            all_report = AllArchitecturesValidationReport(
-                reports=reports,
-                passed=all(report.passed for report in reports),
-                complete=all(report.complete for report in reports),
-            )
+            all_report = AllArchitecturesValidationReport(reports=reports)
+            all_report.update_status()
             _write_all_architectures_report(all_report, args.output_json)
             for report in reports:
                 print(f"base_model={report.base_model}", flush=True)
