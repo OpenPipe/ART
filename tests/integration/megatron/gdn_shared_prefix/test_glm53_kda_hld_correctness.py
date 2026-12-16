@@ -30,6 +30,7 @@ from art.megatron.gdn.gdn_prefix_tree import (  # noqa: E402
 )
 from art.megatron.glm53.kda_cp import (  # noqa: E402
     Glm53KdaSelfAttention,
+    chunk_kda_native_cp_with_snapshots,
     glm53_kda_submodules,
 )
 from art.megatron.prefix_tree import parse_prefix_tree  # noqa: E402
@@ -352,6 +353,89 @@ def test_glm53_kda_hld_cp1_matches_flattened_oracle(tmp_path: Path) -> None:
         join=True,
     )
     assert (tmp_path / "cp1_parity.ok").read_text() == "ok\n"
+
+
+def _cp2_kda_causality_worker(rank: int, init_method: str) -> None:
+    torch.cuda.set_device(rank)
+    init_process_group(backend="nccl", init_method=init_method, rank=rank, world_size=2)
+    try:
+        device = torch.device("cuda", rank)
+        torch.manual_seed(1799)
+        h0 = torch.randn(1, 4, 128, 128, device=device) * 0.01
+        torch.manual_seed(1800 + rank)
+        lengths = (64, 80)
+        shape = (1, lengths[rank], 4, 128)
+        q, k, v, gate = (
+            torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(4)
+        )
+        beta = torch.rand(shape[:-1], device=device)
+        # Capture state at the rank boundary (64) and inside the second shard
+        # (128). Change only the midpoint gate at global position 136.
+        slots = torch.tensor(
+            [-1, 0] if rank else [-1], device=device, dtype=torch.int32
+        )
+        final = torch.tensor([-1] if rank else [0], device=device, dtype=torch.int32)
+        changed = gate.clone()
+        if rank == 1:
+            changed[:, 72] += 3
+
+        def run(g: Any) -> tuple[Any, Any, tuple[Any, ...]]:
+            inputs = (q, k, v, g, beta)
+            for x in inputs:
+                x.requires_grad_()
+            out, _, snapshots = chunk_kda_native_cp_with_snapshots(
+                q,
+                k,
+                v,
+                g_raw=g,
+                beta=beta,
+                A_log=torch.zeros(4, device=device),
+                dt_bias=torch.full((4 * 128,), -3.5, device=device),
+                initial_state=h0,
+                group=torch.distributed.group.WORLD,
+                lengths_by_rank_cpu=torch.tensor([[lengths[0]], [lengths[1]]]),
+                output_final_state=False,
+                snapshot_slot_by_chunk=slots,
+                final_snapshot_slot_by_seq=final,
+                num_snapshots=1,
+            )
+            # Rank 0 has no local loss. A nonzero dV there must come through
+            # the distributed reverse scan from rank 1's prefix.
+            loss = out[:, : 72 if rank else 0].float().sum()
+            if rank == 1:
+                loss = loss + snapshots.square().sum()
+            grads = torch.autograd.grad(loss, inputs)
+            return out.detach(), snapshots.detach(), grads
+
+        before, state, grads = run(gate)
+        after, new_state, new_grads = run(changed)
+        assert torch.isfinite(state).all() and state.abs().max() > 0
+        torch.testing.assert_close(state, new_state, rtol=0, atol=0)
+        prefix = 72 if rank else lengths[0]
+        torch.testing.assert_close(
+            before[:, :prefix], after[:, :prefix], rtol=0, atol=0
+        )
+        assert grads[2].abs().max() > 0
+        if rank == 1:
+            assert not torch.equal(before[:, 72], after[:, 72])
+        for grad, new_grad in zip(grads, new_grads, strict=True):
+            assert torch.isfinite(grad).all()
+            torch.testing.assert_close(grad, new_grad, rtol=0, atol=0)
+            if rank == 1:
+                assert torch.count_nonzero(grad[:, prefix:]) == 0
+    finally:
+        destroy_process_group()
+
+
+def test_glm53_kda_cp2_future_gate_is_causal(tmp_path: Path) -> None:
+    """Check causality independently of a flattened run using the same FLA kernel."""
+    _skip_without_gpus(2)
+    mp.spawn(
+        _cp2_kda_causality_worker,
+        args=(file_init_method(tmp_path, "glm53_kda_cp2_causality"),),
+        nprocs=2,
+        join=True,
+    )
 
 
 def _cp2_kda_hld_worker(

@@ -32,6 +32,14 @@ test -x "${runtime_python}"
 "${runtime_python}" -m pytest --tb=short \
   tests/integration/megatron/test_shared_expert_stream_handoff.py::test_compiled_shared_expert_handoff
 
+"${runtime_python}" -m pytest --tb=short \
+  tests/unit/test_glm53_support.py::test_glm53_kda_rejects_invalid_gate_bounds \
+  tests/unit/test_glm53_support.py::test_glm53_kda_snapshot_wrappers_check_gate_bound \
+  tests/unit/test_glm53_support.py::test_glm53_kda_future_tokens_cannot_change_prefix \
+  tests/unit/test_glm53_support.py::test_glm53_kda_packed_gate_is_causal \
+  tests/unit/test_glm53_support.py::test_glm53_kda_prefix_gradients_are_causal \
+  tests/unit/test_glm53_support.py::test_glm53_kda_bound_and_gradient
+
 "${runtime_python}" -m pytest -s --tb=short \
   tests/integration/megatron/gdn_shared_prefix/test_glm53_kda_hld_correctness.py
 

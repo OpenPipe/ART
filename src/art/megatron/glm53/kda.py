@@ -17,6 +17,20 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+# FLA 0.5.0's safe_gate fast path scales each 16-token tile around a
+# midpoint gate. That scale depends on future tokens and does not cancel
+# after rounding. Use token-parallel differences of causal gates instead.
+# lower_bound independently selects GLM's bounded sigmoid in both passes.
+FLA_SAFE_GATE = False
+
+
+def validated_gate_lower_bound(value: float) -> float:
+    # Keep GLM's existing configuration range even though only FLA's
+    # midpoint fast path requires it for numerical stability.
+    if not -5.0 <= value < 0.0:
+        raise ValueError("GLM-5.3 KDA gate lower bound must be in [-5, 0).")
+    return value
+
 
 class Glm5NextKdaAttention(nn.Module):
     def __init__(
@@ -35,7 +49,7 @@ class Glm5NextKdaAttention(nn.Module):
         self.head_dim = int(head_dim)
         self.qkv_dim = self.num_heads * self.head_dim
         self.conv_kernel_size = int(conv_kernel_size)
-        self.gate_lower_bound = float(gate_lower_bound)
+        self.gate_lower_bound = validated_gate_lower_bound(float(gate_lower_bound))
         self.rms_norm_eps = float(rms_norm_eps)
 
         self.q_proj = nn.Linear(self.hidden_size, self.qkv_dim, bias=False)
@@ -134,7 +148,7 @@ class Glm5NextKdaAttention(nn.Module):
             output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
-            safe_gate=True,
+            safe_gate=FLA_SAFE_GATE,
             lower_bound=self.gate_lower_bound,
             cu_seqlens=cu_seqlens,
         )
