@@ -123,3 +123,19 @@ def test_image_occurrences_follow_packed_positions() -> None:
         packed_image_span_ids(pack.positions_by_sequence, [(), ()], pack.tokens.numel())
         is None
     )
+    # Tail-only overlap or truncated shared image span must fail loudly.
+    with pytest.raises(ValueError, match="split a shared image span"):
+        packed_image_span_ids(
+            [torch.tensor([0, 1, 2, 3]), torch.tensor([4, 2, 3, 5])],
+            [[image(1)], [image(0)]],
+            6,
+        )
+    with pytest.raises(ValueError, match="split a shared image span"):
+        packed_image_span_ids(
+            [torch.tensor([0, 1, 2, 3]), torch.tensor([0, 1, 2])],
+            [
+                [ImageInput(b"", "same", 3, 1, (1, 1, 3))],
+                [ImageInput(b"", "same", 2, 1, (1, 1, 2))],
+            ],
+            4,
+        )

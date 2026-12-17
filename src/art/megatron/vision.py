@@ -381,8 +381,13 @@ def packed_image_span_ids(
         for image in validate_sequence_images(images, positions.numel()):
             indices = positions[image.offset : image.offset + image.num_tokens]
             existing = spans[indices]
-            if existing[0] > 0:
-                if not bool((existing == existing[0]).all()):
+            if bool((existing > 0).any()):
+                span_id = existing[0]
+                if (
+                    span_id <= 0
+                    or not bool((existing == span_id).all())
+                    or int((spans == span_id).sum().item()) != int(indices.numel())
+                ):
                     raise ValueError("Prefix packing split a shared image span")
                 continue
             spans[indices] = next_id
@@ -857,9 +862,17 @@ class Gemma4VisionSidecar(VisionSidecar):
             Gemma4VisionModel,
         )
 
+        vision_config = config.vision_config
+        if getattr(vision_config, "_attn_implementation", None) in (
+            None,
+            "",
+            "flash_attention_2",
+            "flash_attention_3",
+        ):
+            vision_config._attn_implementation = "sdpa"
         tower = _load_and_freeze_vision_model(
             Gemma4VisionModel,
-            config.vision_config,
+            vision_config,
             path,
             key_prefixes=("model.vision_tower.",),
             device=device,
@@ -923,8 +936,8 @@ class Gemma4VisionSidecar(VisionSidecar):
             for image in _deduplicate_image_inputs(images):
                 rgb = _decode_rgb_image(image.image_bytes)
                 # Stark supplies the actual, aspect-ratio-dependent span length.
-                # Recover the processor's padded budget without changing its defaults.
-                for budget in (70, 140, 280, 560, 1120):
+                # Probe the default 280 budget first to avoid extra processor runs.
+                for budget in (280, 70, 140, 560, 1120):
                     if budget < image.num_tokens:
                         continue
                     inputs = self.image_processor(

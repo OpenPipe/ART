@@ -96,6 +96,9 @@ def test_hf_boundary_and_text_only_graph(monkeypatch) -> None:
     assert (
         len(plain.block_mask_for_window(1024).mask_mod._art_interval_mask_buffers) == 7
     )
+    bidi_mask_mod = state.block_mask_for_window(1024).mask_mod
+    assert bidi_mask_mod._art_sliding_window == 1024
+    assert len(bidi_mask_mod._art_interval_mask_buffers) == 10
 
 
 def test_sibling_images_and_shared_prefix() -> None:

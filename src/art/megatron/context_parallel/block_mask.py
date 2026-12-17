@@ -113,6 +113,23 @@ def _build_interval_mask_mod(
             same_image = (q_span[q] > 0) & (q_span[q] == k_span[k])
             return (causal | same_image) & (delta.abs() < window[q])
 
+        setattr(
+            vision_mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+                q_pos_tensor,
+                k_pos_tensor,
+                q_span,
+                k_span,
+                window,
+            ),
+        )
+        setattr(vision_mask_mod, "_art_sliding_window", int(sliding_window))
         return vision_mask_mod
 
     if sliding_window is None:
