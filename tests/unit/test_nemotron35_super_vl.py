@@ -61,6 +61,33 @@ LIGHTNING_PATTERN = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEME"
 SUPER_VL_PATTERN = "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEMEMEMEME"
 
 
+@pytest.mark.parametrize(
+    ("cp", "ep", "latent_size", "eager"),
+    [
+        (4, 4, None, True),
+        (2, 2, None, True),
+        (4, 4, 1024, False),
+        (1, 4, None, False),
+        (4, 1, None, False),
+    ],
+)
+def test_nemotron_moe_postprocess_compile_boundary(
+    cp: int, ep: int, latent_size: int | None, eager: bool
+) -> None:
+    provider = SimpleNamespace(
+        num_moe_experts=128,
+        context_parallel_size=cp,
+        expert_model_parallel_size=ep,
+        moe_latent_size=latent_size,
+        moe_shared_expert_overlap=latent_size is None,
+    )
+    cfg = NEMOTRON_H_HANDLER.compile_workaround_config(provider)
+    assert ("moe_postprocess" in cfg.flags) is eager
+    assert "te_triton_permute_with_mask_map" in cfg.flags
+    assert "flex_token_dispatch_combine" in cfg.flags
+    assert not cfg.disable_compile
+
+
 def _write_config_dir(tmp_path: Path, name: str, payload: dict[str, Any]) -> str:
     model_dir = tmp_path / name
     model_dir.mkdir(parents=True, exist_ok=True)
