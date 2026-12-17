@@ -226,6 +226,40 @@ class TestTrackApiCost:
         assert metrics["costs/eval/llm_judge/anthropic_cache"] == pytest.approx(0.00495)
 
     @pytest.mark.asyncio
+    async def test_anthropic_cost_extraction_prices_1h_cache_writes(self) -> None:
+        builder = MetricsBuilder(cost_context="eval")
+
+        @track_api_cost(
+            source="llm_judge/anthropic_cache_1h",
+            provider="anthropic",
+            model_name="anthropic/claude-sonnet-4-6",
+        )
+        async def _judge() -> dict:
+            return {
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "cache_creation_input_tokens": 3_000,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 1_000,
+                        "ephemeral_1h_input_tokens": 2_000,
+                    },
+                }
+            }
+
+        token = builder.activate()
+        try:
+            await _judge()
+        finally:
+            token.var.reset(token)
+
+        metrics = await builder.flush()
+        assert metrics["costs/eval/llm_judge/anthropic_cache_1h"] == pytest.approx(
+            0.0168
+        )
+
+    @pytest.mark.asyncio
     async def test_direct_usage_cost_is_used_before_provider_estimation(self) -> None:
         builder = MetricsBuilder(cost_context="train")
 
