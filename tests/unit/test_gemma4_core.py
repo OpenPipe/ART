@@ -331,3 +331,23 @@ def test_uint8_replay_retains_per_expert_scale_on_recompute():
     torch.stack(actual).square().sum().backward()
     reference = torch.autograd.grad(torch.stack(expected).square().sum(), logits)[0]
     torch.testing.assert_close(logits.grad, reference)
+
+
+def test_sliding_mask_keeps_static_window_inside_dynamic_layer():
+    class Attention(torch.nn.Module):
+        def __init__(self, config, layer_number):
+            super().__init__()
+
+        def forward(self, x):
+            # Stand-in for Flex's independently compiled FLASH kernel.
+            assert torch._dynamo.config.assume_static_by_default
+            return x + self.art_sliding_window
+
+    provider = SimpleNamespace(
+        context_parallel_size=1, window_size=1024, interleaved_attn_pattern=(5, 1)
+    )
+    cls = gemma4._gemma4_flex_core_attention_wrapper(provider, Attention)
+    attention = cls(provider, 1)
+    with torch._dynamo.config.patch(assume_static_by_default=False):
+        assert attention(torch.tensor(1)) == 1025
+        assert not torch._dynamo.config.assume_static_by_default

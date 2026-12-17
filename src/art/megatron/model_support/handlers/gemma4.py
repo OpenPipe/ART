@@ -783,6 +783,9 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
         lora_layout: LoraLayout | None = None,
     ) -> None:
         from megatron.core.transformer.attention import SelfAttention
+        from megatron.core.transformer.moe.token_dispatcher import (
+            MoEAlltoAllTokenDispatcher,
+        )
         from megatron.core.transformer.transformer_layer import TransformerLayer
 
         from art.megatron.lora import (
@@ -840,6 +843,20 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
                 shared_outer = (
                     lora_layout is not None and lora_layout.expert == "shared_outer"
                 )
+                # EP=1 uses TE's chunk-sort autograd function, which Dynamo
+                # cannot trace during recompute. Leave HybridEP untouched.
+                dispatcher = getattr(module.mlp, "token_dispatcher", None)
+                if (
+                    shared_outer
+                    and isinstance(dispatcher, MoEAlltoAllTokenDispatcher)
+                    and dispatcher.ep_size == 1
+                ):
+                    dispatcher.dispatch_postprocess = torch.compiler.disable(
+                        dispatcher.dispatch_postprocess
+                    )
+                    dispatcher.combine_preprocess = torch.compiler.disable(
+                        dispatcher.combine_preprocess
+                    )
                 expert_targets = target_set
                 if shared_outer and "experts" in target_set:
                     expert_targets = target_set | {"gate_proj", "up_proj", "down_proj"}
@@ -1713,6 +1730,14 @@ def _gemma4_flex_core_attention_wrapper(
                 provider,
                 layer_number,
             )
+
+        if _context_parallel_world_size(provider) == 1:
+            # FLASH cannot lower symbolic mask captures. Keep the window static
+            # in the separately compiled kernel, as the CP path already does.
+            @torch.compiler.disable
+            def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+                with torch._dynamo.config.patch(assume_static_by_default=True):
+                    return super().forward(*args, **kwargs)
 
     return Gemma4ArtFlexCoreAttention
 
