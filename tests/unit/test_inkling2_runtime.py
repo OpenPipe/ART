@@ -1997,6 +1997,10 @@ def test_inkling2_fresh_bridge_instance_resolves_quant_mappings_and_model_config
     )
 
     monkeypatch.setenv("ART_INKLING2_QUANT_EXPERTS", "1")
+    provider = ArtInkling2LoopTextOnlyBridge().provider_bridge(hf_pretrained)
+    assert provider.params_dtype == torch.bfloat16
+    assert provider.logit_dtype == torch.float32
+
     # Fresh instance without provider_bridge() — matches AutoBridge._model_bridge.
     fresh_bridge = ArtInkling2LoopTextOnlyBridge()
     fresh_bridge.hf_pretrained = hf_pretrained
