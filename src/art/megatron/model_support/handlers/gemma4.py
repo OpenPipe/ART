@@ -6,7 +6,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import re
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import Any, Sequence, cast
 
 from megatron.core import tensor_parallel
@@ -19,7 +19,7 @@ from megatron.core.fp8_utils import get_fp8_context
 import torch
 
 from art.megatron import lora as art_lora
-from art.megatron.lora import SelfAttentionLinearProjLoRA
+from art.megatron.lora import LoraLayout, SelfAttentionLinearProjLoRA
 from art.megatron.model_support.handlers.default_dense import (
     DefaultDenseHandler,
     DefaultMoeHandler,
@@ -70,7 +70,7 @@ _GEMMA4_MOE_COMPILE_WORKAROUND_FLAGS = (
 )
 _ART_MOE_EXPERT_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.mlp\.experts)\.(?P<expert>\d+)\."
-    r"(?P<module>gate_up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
+    r"(?P<module>gate_up_proj|gate_proj|up_proj|down_proj)\.(?P<lora>lora_[AB])\.weight$"
 )
 _VLLM_MOE_KEY_RE = re.compile(
     r"^(?P<prefix>.*\.moe\.experts)\."
@@ -126,6 +126,14 @@ def _gemma4_input_scale(name: str, state: Any) -> torch.Tensor | None:
     return None
 
 
+def _uses_native_moe_norms(config: Any) -> bool:
+    layout = getattr(config, "_art_lora_layout", None)
+    return (
+        bool(getattr(config, "num_moe_experts", None))
+        and getattr(layout, "expert", None) == "shared_outer"
+    )
+
+
 def _configure_gemma4_training_layers(provider: Any) -> None:
     from megatron.bridge.models.gemma.modeling_gemma4 import (
         Gemma4MoELayer,
@@ -157,6 +165,9 @@ def _configure_gemma4_training_layers(provider: Any) -> None:
 
     def training_spec(config: Any, vp_stage: int | None = None) -> Any:
         block = base_spec(config, vp_stage=vp_stage)
+        # ART selects the layout after provider preparation, before model construction.
+        if _uses_native_moe_norms(config):
+            return block
         for layer in block.layer_specs:
             layer.module = TrainingLayer
         return block
@@ -390,6 +401,11 @@ def _trim_gemma4_moe_lora_for_vllm(
     if sizes is None:
         return tensor.contiguous()
     logical, internal = sizes
+    if _SHARED_KEY.match(key):
+        if key.endswith((".w1.lora_B.weight", ".w3.lora_B.weight")):
+            return _trim_dim_right(tensor, dim=-2, size=logical)
+        if key.endswith(".w2.lora_A.weight"):
+            return _trim_dim_right(tensor, dim=-1, size=logical)
     fused_match = _VLLM_MOE_KEY_RE.match(key)
     if fused_match is not None:
         base_layer = "base_layer." if fused_match.group("base_layer") else ""
@@ -428,6 +444,8 @@ def _pad_gemma4_moe_lora_for_art(
         return tensor.contiguous()
     module = match.group("module")
     lora = match.group("lora")
+    if module in {"gate_proj", "up_proj"} and lora == "lora_B":
+        return _pad_dim_right(tensor, dim=-2, size=internal)
     if module == "gate_up_proj" and lora == "lora_B":
         return _pad_gemma4_gate_up_dim0(tensor, logical=logical, internal=internal)
     if module == "down_proj" and lora == "lora_A":
@@ -457,26 +475,27 @@ def _zero_gemma4_moe_lora_padding(
                 prefix = getattr(module, "adapter_model_prefix", None)
                 if not isinstance(prefix, str) or ".mlp.experts." not in prefix:
                     continue
-                if prefix.endswith(".gate_up_proj") and hasattr(module, "B_T"):
-                    _zero_gemma4_moe_lora_padding_tensor_set(
-                        cast(torch.nn.Parameter, module.B_T),
-                        dim=-1,
-                        logical=logical,
-                        internal=internal,
-                        components=(internal, internal),
-                        grads=grads,
-                        params=params,
-                    )
-                elif prefix.endswith(".down_proj") and hasattr(module, "A_T"):
-                    _zero_gemma4_moe_lora_padding_tensor_set(
-                        cast(torch.nn.Parameter, module.A_T),
-                        dim=-2,
-                        logical=logical,
-                        internal=internal,
-                        components=(internal,),
-                        grads=grads,
-                        params=params,
-                    )
+                if prefix.endswith((".gate_up_proj", ".gate_proj", ".up_proj")):
+                    factor, dim = "B_T", -1
+                elif prefix.endswith(".down_proj"):
+                    factor, dim = "A_T", -2
+                else:
+                    continue
+                slots = getattr(module, "_slot_modules", {})
+                for site in (module, *slots.values()):
+                    param = getattr(site, factor, None)
+                    if param is not None:
+                        _zero_gemma4_moe_lora_padding_tensor_set(
+                            param,
+                            dim=dim,
+                            logical=logical,
+                            internal=internal,
+                            components=(internal, internal)
+                            if prefix.endswith(".gate_up_proj")
+                            else (internal,),
+                            grads=grads,
+                            params=params,
+                        )
 
 
 def _gemma4_moe_padding_sizes_from_model_chunks(
@@ -515,6 +534,12 @@ def _zero_gemma4_moe_lora_padding_state_tensor(
                 dim=0,
                 ranges=((logical, internal), (internal + logical, 2 * internal)),
             )
+        elif module in {"gate_proj", "up_proj"} and lora == "lora_B":
+            if result.shape[-2] != internal:
+                raise RuntimeError(
+                    f"{key}: expected Gemma 4 gate/up LoRA-B dim {internal}"
+                )
+            _zero_ranges(result, dim=-2, ranges=((logical, internal),))
         elif module == "down_proj" and lora == "lora_A":
             if int(result.shape[-1]) != internal:
                 raise RuntimeError(
@@ -570,6 +595,89 @@ def _canonicalize_gemma4_loaded_lora_state(
     }
 
 
+def _gemma4_output_layer_forward(
+    output_layer: Any,
+    input_: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    runtime_gather_output: bool | None = None,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from megatron.bridge.models.gemma.modeling_gemma4 import (
+        Gemma4OutputLayer,
+        _logit_softcapping,
+    )
+    from megatron.core.tensor_parallel.mappings import (
+        copy_to_tensor_model_parallel_region,
+        gather_from_sequence_parallel_region,
+        gather_from_tensor_model_parallel_region,
+    )
+
+    # Bridge adds Gemma4OutputLayer as a mixin above the vocabulary projection.
+    # Skip just that mixin so the base and adapter pass through tanh together.
+    logits, bias = super(Gemma4OutputLayer, output_layer).forward(
+        input_, weight=weight, runtime_gather_output=runtime_gather_output, **kwargs
+    )
+    group = getattr(output_layer, "tp_group", None)
+    parallel = group is not None and group.size() > 1
+    if parallel:
+        if output_layer.sequence_parallel:
+            input_ = gather_from_sequence_parallel_region(input_, group=group)
+        elif not getattr(output_layer, "disable_grad_reduce", False):
+            # Selective projection already reduces through its earlier SP gather.
+            input_ = copy_to_tensor_model_parallel_region(input_, group=group)
+    delta = output_layer.lm_head_lora(input_)
+    gather = (
+        output_layer.gather_output
+        if runtime_gather_output is None
+        else runtime_gather_output
+    )
+    if parallel and gather:
+        delta = gather_from_tensor_model_parallel_region(delta, group=group)
+    logits = logits + delta.to(dtype=logits.dtype)
+    return _logit_softcapping(logits, output_layer.config.final_logit_softcapping), bias
+
+
+def _apply_gemma4_lm_head_lora(
+    model_chunks: Sequence[Any],
+    *,
+    rank: int,
+    alpha: int,
+    lora_layout: LoraLayout | None,
+) -> None:
+    from art.megatron.training.model_chunks import unwrap_language_model
+
+    for chunk in model_chunks:
+        model = unwrap_language_model(chunk)
+        output = getattr(model, "output_layer", None)
+        if (
+            output is None
+            or hasattr(output, "lm_head_lora")
+            or hasattr(output, "_stark_unembed")
+        ):
+            continue
+        source = output
+        if getattr(output, "weight", None) is None:
+            # On a tied, single-stage GPT the base weight is supplied at forward
+            # time. Only borrow its geometry, never register a second parameter.
+            source = SimpleNamespace(
+                weight=model.shared_embedding_or_output_weight(),
+                tp_group=output.tp_group,
+            )
+        adapter = art_lora.build_lm_head_lora(
+            source,
+            adapter_model_prefix="base_model.model.lm_head",
+            rank=rank,
+            alpha=alpha,
+            lora_layout=lora_layout,
+        )
+        if adapter is None:
+            raise ValueError(
+                "Gemma 4 lm_head LoRA requires a vocabulary projection weight"
+            )
+        output.lm_head_lora = adapter
+        output.forward = MethodType(_gemma4_output_layer_forward, output)
+
+
 class _Gemma4TokenizerMixin:
     def configure_tokenizer(
         self,
@@ -589,6 +697,7 @@ class _Gemma4TokenizerMixin:
 
 class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
     key = "gemma4_moe"
+    supports_lora_layout = True
     is_moe = True
     native_vllm_lora_status = "validated"
 
@@ -671,19 +780,27 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
         target_modules: list[str],
         rank: int,
         alpha: int,
+        lora_layout: LoraLayout | None = None,
     ) -> None:
         from megatron.core.transformer.attention import SelfAttention
+        from megatron.core.transformer.moe.token_dispatcher import (
+            MoEAlltoAllTokenDispatcher,
+        )
         from megatron.core.transformer.transformer_layer import TransformerLayer
 
         from art.megatron.lora import (
             _adapter_model_prefix,
             _is_language_transformer_layer_name,
-            wrap_grouped_moe_experts_3d,
+            wrap_grouped_moe_experts,
             wrap_shared_experts_mlp,
             wrap_standard_self_attention,
         )
 
         target_set = set(target_modules)
+        if "lm_head" in target_set:
+            _apply_gemma4_lm_head_lora(
+                model_chunks, rank=rank, alpha=alpha, lora_layout=lora_layout
+            )
         for chunk in model_chunks:
             for module_name, module in chunk.named_modules():
                 if not isinstance(module, TransformerLayer):
@@ -700,7 +817,7 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
                 qkv_targets = (
                     {"q_proj", "k_proj", "v_proj"}
                     if not target_set
-                    else target_set - {"o_proj"}
+                    else target_set & {"q_proj", "k_proj", "v_proj"}
                 )
                 if qkv_targets:
                     wrap_standard_self_attention(
@@ -723,10 +840,32 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
                     rank=rank,
                     alpha=alpha,
                 )
-                wrap_grouped_moe_experts_3d(
+                shared_outer = (
+                    lora_layout is not None and lora_layout.expert == "shared_outer"
+                )
+                # EP=1 uses TE's chunk-sort autograd function, which Dynamo
+                # cannot trace during recompute. Leave HybridEP untouched.
+                dispatcher = getattr(module.mlp, "token_dispatcher", None)
+                if (
+                    shared_outer
+                    and isinstance(dispatcher, MoEAlltoAllTokenDispatcher)
+                    and dispatcher.ep_size == 1
+                ):
+                    dispatcher.dispatch_postprocess = torch.compiler.disable(
+                        dispatcher.dispatch_postprocess
+                    )
+                    dispatcher.combine_preprocess = torch.compiler.disable(
+                        dispatcher.combine_preprocess
+                    )
+                expert_targets = target_set
+                if shared_outer and "experts" in target_set:
+                    expert_targets = target_set | {"gate_proj", "up_proj", "down_proj"}
+                wrap_grouped_moe_experts(
                     _require_moe_experts(module),
                     adapter_model_prefix=adapter_model_prefix,
-                    target_modules=target_set,
+                    target_modules=expert_targets,
+                    fused_gate_up=not shared_outer,
+                    lora_layout=lora_layout,
                     rank=rank,
                     alpha=alpha,
                 )
@@ -750,6 +889,7 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
         from art.megatron.lora import _is_language_transformer_layer_name
         from art.megatron.weights.adapter_export import (
             add_grouped_moe_adapter_weights,
+            add_lm_head_adapter_weights,
             add_shared_experts_adapter_weights,
             add_standard_self_attention_adapter_weights,
             layer_base_prefix,
@@ -780,6 +920,7 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
                         layer_prefix=layer_prefix,
                         shared_experts=shared_experts,
                     )
+        add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
         return adapter_weights_by_base
 
     def to_vllm_lora_tensors(
@@ -803,6 +944,16 @@ class Gemma4MoeHandler(_Gemma4TokenizerMixin, DefaultMoeHandler):
             ExpertPackedLoraGroup(
                 art_group_suffix=".mlp.experts",
                 slots=(
+                    *(
+                        ExpertPackedLoraSlot(
+                            source_projection=module,
+                            source_lora=factor,
+                            output_suffix=f"{slot}.{factor}.weight",
+                            pack_layout="compact_expert_3d",
+                        )
+                        for module, slot in (("gate_proj", "w1"), ("up_proj", "w3"))
+                        for factor in ("lora_A", "lora_B")
+                    ),
                     ExpertPackedLoraSlot(
                         source_projection="gate_up_proj",
                         source_lora="lora_A",
@@ -861,6 +1012,7 @@ GEMMA4_MOE_HANDLER = Gemma4MoeHandler()
 
 class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
     key = "gemma4_dense"
+    supports_lora_layout = True
     native_vllm_lora_status = "validated"
 
     def identity_lora_model_config(self, base_config: Any) -> Any:
@@ -909,6 +1061,7 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
         target_modules: list[str],
         rank: int,
         alpha: int,
+        lora_layout: LoraLayout | None = None,
     ) -> None:
         from megatron.core.transformer.attention import SelfAttention
         from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -921,6 +1074,10 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
         )
 
         target_set = set(target_modules)
+        if "lm_head" in target_set:
+            _apply_gemma4_lm_head_lora(
+                model_chunks, rank=rank, alpha=alpha, lora_layout=lora_layout
+            )
         for chunk in model_chunks:
             for module_name, module in chunk.named_modules():
                 if not isinstance(module, TransformerLayer):
@@ -937,7 +1094,7 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
                 qkv_targets = (
                     {"q_proj", "k_proj", "v_proj"}
                     if not target_set
-                    else target_set - {"o_proj"}
+                    else target_set & {"q_proj", "k_proj", "v_proj"}
                 )
                 if qkv_targets:
                     wrap_standard_self_attention(
@@ -979,6 +1136,7 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
         from art.megatron.lora import _is_language_transformer_layer_name
         from art.megatron.weights.adapter_export import (
             add_dense_mlp_adapter_weights,
+            add_lm_head_adapter_weights,
             add_standard_self_attention_adapter_weights,
             layer_base_prefix,
         )
@@ -1002,6 +1160,7 @@ class Gemma4DenseHandler(_Gemma4TokenizerMixin, DefaultDenseHandler):
                     layer_prefix=layer_prefix,
                     mlp=module.mlp,
                 )
+        add_lm_head_adapter_weights(adapter_weights_by_base, model_chunks=model_chunks)
         return adapter_weights_by_base
 
     def to_vllm_lora_tensors(
@@ -1572,6 +1731,14 @@ def _gemma4_flex_core_attention_wrapper(
                 layer_number,
             )
 
+        if _context_parallel_world_size(provider) == 1:
+            # FLASH cannot lower symbolic mask captures. Keep the window static
+            # in the separately compiled kernel, as the CP path already does.
+            @torch.compiler.disable
+            def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+                with torch._dynamo.config.patch(assume_static_by_default=True):
+                    return super().forward(*args, **kwargs)
+
     return Gemma4ArtFlexCoreAttention
 
 
@@ -1901,11 +2068,130 @@ def _canonicalize_gemma4_peft_moe_target_parameter_layout(
     return transformed
 
 
+_SHARED_PROJECTIONS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+_SHARED_KEY = re.compile(
+    r"^(?P<prefix>.*\.(?:mlp|moe)\.experts)\.(?P<slot>w[123])\.(?P<factor>lora_[AB])\.weight$"
+)
+
+
+def _shared_outer_tensors(
+    tensors: dict[str, torch.Tensor],
+    *,
+    adapter_config: dict[str, Any],
+    export: bool,
+) -> dict[str, torch.Tensor]:
+    """Convert indexed or publisher-packed ART factors to/from compact Gemma MoE."""
+    config = _gemma4_text_config_dict(adapter_config["base_model_name_or_path"])
+    count = int(config["num_experts"])
+    hidden = int(config["hidden_size"])
+    rank = int(adapter_config["r"])
+    sizes = _gemma4_moe_padding_sizes_from_adapter_config(adapter_config)
+    if sizes is None or min(count, hidden, rank) <= 0:
+        raise ValueError("Invalid Gemma 4 shared_outer model dimensions")
+    logical, internal = sizes
+    width = internal if export else logical
+    result: dict[str, torch.Tensor] = {}
+    blocks: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
+    indexed: dict[tuple[str, str, str], dict[int, torch.Tensor]] = {}
+    for key, tensor in tensors.items():
+        match = _SHARED_KEY.match(key)
+        if match:
+            prefix, slot, factor = match.groups()
+        elif export and (match := _ART_MOE_EXPERT_KEY_RE.match(key)):
+            prefix, expert, module, factor = match.groups()
+            if module not in _SHARED_PROJECTIONS:
+                raise ValueError(f"{key}: shared_outer requires split gate and up")
+            indexed.setdefault((prefix, _SHARED_PROJECTIONS[module], factor), {})[
+                int(expert)
+            ] = tensor
+            continue
+        elif export and _ART_PACKED_MOE_KEY_RE.match(key) and ".base_layer." not in key:
+            # The down projection shares the legacy publisher's packing slots.
+            prefix, factor, _ = key.rsplit(".", 2)
+            slot = "w2"
+            if factor == "lora_A" and tensor.shape == (count * rank, internal):
+                tensor = tensor.view(count, rank, internal)
+            elif factor == "lora_B" and tensor.shape == (hidden, count * rank):
+                tensor = _unpack_vllm_3d_lora_b(tensor, num_experts=count, rank=rank)
+            else:
+                raise ValueError(f"{key}: invalid packed down factor {tensor.shape}")
+        else:
+            if ".mlp.experts." in key or ".moe.experts." in key:
+                raise ValueError(f"{key}: unexpected shared_outer expert factor")
+            mapped = _to_vllm_key(key) if export else _from_vllm_key(key)
+            if mapped in result:
+                raise ValueError(f"Duplicate Gemma 4 LoRA tensor: {mapped}")
+            result[mapped] = tensor
+            continue
+        block = blocks.setdefault((prefix, slot), {})
+        if factor in block:
+            raise ValueError(f"{key}: duplicate shared_outer factor")
+        block[factor] = tensor
+
+    for (prefix, slot, factor), values in indexed.items():
+        block = blocks.setdefault((prefix, slot), {})
+        if factor in block or set(values) != set(range(count)):
+            raise ValueError(f"{prefix}.{slot}: duplicate or incomplete expert factors")
+        block[factor] = torch.stack([values[i] for i in range(count)])
+
+    for (prefix, slot), block in blocks.items():
+        if set(block) != {"lora_A", "lora_B"}:
+            raise ValueError(f"{prefix}.{slot}: incomplete shared_outer factor pair")
+        down = slot == "w2"
+        module = "down_proj" if down else ("gate_proj" if slot == "w1" else "up_proj")
+        for factor, tensor in block.items():
+            is_a = factor == "lora_A"
+            shared = is_a != down
+            expected = (
+                (rank, hidden if shared else width)
+                if is_a
+                else (hidden if shared else width, rank)
+            )
+            key = f"{prefix}.{slot}.{factor}.weight"
+            if export and shared and tensor.shape == (count, *expected):
+                if not torch.equal(tensor, tensor[:1].expand_as(tensor)):
+                    raise ValueError(f"{key}: distinct shared_outer factors")
+                tensor = tensor[:1]
+            if tensor.shape != (1 if shared else count, *expected):
+                raise ValueError(f"{key}: invalid shared_outer shape {tensor.shape}")
+            if export:
+                mapped = _to_vllm_key(key)
+                if mapped in result:
+                    raise ValueError(f"Duplicate Gemma 4 LoRA tensor: {mapped}")
+                result[mapped] = _trim_gemma4_moe_lora_for_vllm(
+                    mapped, tensor, adapter_config=adapter_config
+                )
+            else:
+                for expert in range(count):
+                    mapped = (
+                        f"{_from_vllm_key(prefix)}.{expert}.{module}.{factor}.weight"
+                    )
+                    if mapped in result:
+                        raise ValueError(f"Duplicate Gemma 4 LoRA tensor: {mapped}")
+                    result[mapped] = _pad_gemma4_moe_lora_for_art(
+                        mapped,
+                        tensor[0 if shared else expert],
+                        adapter_config=adapter_config,
+                    )
+    convert_kv = (
+        _add_gemma4_k_eq_v_v_lora_tensors
+        if export
+        else _drop_gemma4_k_eq_v_v_lora_tensors
+    )
+    return convert_kv(result, adapter_config=adapter_config)
+
+
 def _to_vllm_lora_tensors(
     tensors: dict[str, torch.Tensor],
     *,
     adapter_config: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    if (adapter_config.get("art_lora_layout") or {}).get("expert") == "shared_outer":
+        return _shared_outer_tensors(
+            tensors, adapter_config=adapter_config, export=True
+        ), adapter_config
+    if any(_SHARED_KEY.match(key) for key in tensors):
+        raise ValueError("Gemma 4 w1/w2/w3 factors require shared_outer layout")
     tensors = _canonicalize_gemma4_peft_moe_target_parameter_layout(
         tensors,
         adapter_config=adapter_config,
@@ -2027,6 +2313,12 @@ def _from_vllm_lora_tensors(
     *,
     adapter_config: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
+    if (adapter_config.get("art_lora_layout") or {}).get("expert") == "shared_outer":
+        return _shared_outer_tensors(
+            tensors, adapter_config=adapter_config, export=False
+        )
+    if any(_SHARED_KEY.match(key) for key in tensors):
+        raise ValueError("Gemma 4 w1/w2/w3 factors require shared_outer layout")
     tensors = _canonicalize_gemma4_peft_moe_target_parameter_layout(
         tensors,
         adapter_config=adapter_config,
@@ -2686,6 +2978,12 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
     from megatron.core.models.gpt.gpt_model import GPTModel
 
     @MegatronModelBridge.register_bridge(  # ty: ignore[invalid-argument-type]
+        source="Gemma4UnifiedForConditionalGeneration",
+        target=GPTModel,
+        provider=Gemma4ModelProvider,
+        model_type="gemma4_unified",
+    )
+    @MegatronModelBridge.register_bridge(  # ty: ignore[invalid-argument-type]
         source="Gemma4ForConditionalGeneration",
         target=GPTModel,
         provider=Gemma4ModelProvider,
@@ -2696,10 +2994,27 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
             config = getattr(self, "hf_config", None)
             return getattr(config, "text_config", config)
 
+        _native_moe_norms = False
+
+        def build_conversion_tasks(
+            self,
+            hf_pretrained: Any,
+            megatron_model: Any,
+            weight_dtype: torch.dtype | None = None,
+        ) -> Any:
+            # AutoBridge constructs a fresh bridge for loading. Read the layout
+            # from the same model that selected the layer spec.
+            self._native_moe_norms = _uses_native_moe_norms(megatron_model[0].config)
+            return super().build_conversion_tasks(
+                hf_pretrained, megatron_model, weight_dtype=weight_dtype
+            )
+
         def maybe_modify_loaded_hf_weight(
             self, hf_param: Any, hf_state_dict: Any
         ) -> Any:
             weights = super().maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
+            if self._native_moe_norms:
+                return weights
             if isinstance(hf_param, dict) and "gate" in hf_param:
                 factor = _gemma4_input_scale(hf_param["gate"], hf_state_dict)
                 if factor is not None:
@@ -2719,7 +3034,7 @@ def ensure_gemma4_text_only_bridge_registered() -> None:
             weights = super().maybe_modify_converted_hf_weight(
                 task, converted_weights_dict, hf_state_dict
             )
-            if hf_state_dict:
+            if hf_state_dict and not self._native_moe_norms:
                 for name, value in weights.items():
                     factor = _gemma4_input_scale(name, hf_state_dict)
                     if factor is not None:

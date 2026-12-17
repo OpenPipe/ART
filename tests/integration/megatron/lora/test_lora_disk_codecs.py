@@ -1019,8 +1019,12 @@ def test_gemma4_peft_target_parameter_moe_layout_is_transposed(tmp_path: Path):
         down_a = internal[f"{art_prefix}.{expert}.down_proj.lora_A.weight"]
         down_b = internal[f"{art_prefix}.{expert}.down_proj.lora_B.weight"]
         assert torch.equal(gate_up_a, peft_gate_up_b[:, expert].unsqueeze(0))
-        assert torch.equal(gate_up_b[:4], peft_gate_up_a[expert].unsqueeze(1))
-        assert torch.count_nonzero(gate_up_b[4:]) == 0
+        # ART pads each half independently so the grouped GLU split stays aligned.
+        gate, up = gate_up_b.chunk(2)
+        assert torch.equal(
+            torch.cat((gate[:2], up[:2])), peft_gate_up_a[expert].unsqueeze(1)
+        )
+        assert torch.count_nonzero(gate[2:]) == torch.count_nonzero(up[2:]) == 0
         assert torch.equal(down_a[:, :2], peft_down_b[:, expert].unsqueeze(0))
         assert torch.count_nonzero(down_a[:, 2:]) == 0
         assert torch.equal(down_b, peft_down_a[expert].unsqueeze(1))
