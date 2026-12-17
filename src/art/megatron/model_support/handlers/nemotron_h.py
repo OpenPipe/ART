@@ -1343,10 +1343,18 @@ class NemotronHHandler(DefaultMoeHandler):
         provider.use_mamba_mem_eff_path = True
 
     def compile_workaround_config(self, provider: Any) -> CompileWorkaroundConfig:
+        flags: tuple[str, ...] = ("te_triton_permute_with_mask_map",)
+        # After HybridEP combine, the dispatcher's saved shape specializes
+        # Dynamo on each CP token count. Keep latent MoE's fc2 projection
+        # compiled on Super-VL.
+        if (
+            int(getattr(provider, "context_parallel_size", 1) or 1) > 1
+            and int(getattr(provider, "expert_model_parallel_size", 1) or 1) > 1
+            and not getattr(provider, "moe_latent_size", None)
+        ):
+            flags += ("moe_postprocess",)
         return CompileWorkaroundConfig(
-            flags=_compile_workaround_flags_for_provider(
-                provider, ("te_triton_permute_with_mask_map",)
-            )
+            flags=_compile_workaround_flags_for_provider(provider, flags)
         )
 
     def install_preprocess_patch(self, model_chunks: Sequence[Any]) -> None:
