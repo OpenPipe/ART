@@ -597,6 +597,8 @@ class ArtInkling2TextOnlyBridge(MegatronModelBridge):
                 share_embeddings_and_output_weights=False,
                 position_embedding_type="none",
                 params_dtype=dtype,
+                # Match Inkling vLLM: avoid rounding the projection before LoRA and softcap.
+                logit_dtype=torch.float32,
                 bf16=True,
                 fp16=False,
                 num_moe_experts=spec.n_routed_experts,
