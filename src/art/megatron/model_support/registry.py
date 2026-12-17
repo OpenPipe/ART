@@ -280,6 +280,8 @@ GEMMA4_DENSE_SPEC = ModelSupportSpec(
     key="gemma4_dense",
     handler_key=_GEMMA4_DENSE_HANDLER_KEY,
     model_names=(
+        "google/gemma-4-12B",
+        "google/gemma-4-12B-it",
         "google/gemma-4-31B",
         "google/gemma-4-31B-it",
     ),
