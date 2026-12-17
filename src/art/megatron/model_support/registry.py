@@ -15,6 +15,7 @@ _QWEN3_5_DENSE_HANDLER_KEY = "qwen3_5_dense"
 _QWEN3_5_MOE_HANDLER_KEY = "qwen3_5_moe"
 _QWEN4_MOE_HANDLER_KEY = "qwen4_moe"
 _GEMMA4_DENSE_HANDLER_KEY = "gemma4_dense"
+_GEMMA4_EDGE_HANDLER_KEY = "gemma4_edge"
 _GEMMA4_MOE_HANDLER_KEY = "gemma4_moe"
 _DSV4_HANDLER_KEY = "dsv4"
 _DSV41_HANDLER_KEY = "dsv41"
@@ -293,6 +294,20 @@ GEMMA4_DENSE_SPEC = ModelSupportSpec(
     ),
 )
 
+GEMMA4_EDGE_SPEC = ModelSupportSpec(
+    key="gemma4_edge",
+    handler_key=_GEMMA4_EDGE_HANDLER_KEY,
+    model_names=(
+        "google/gemma-4-E4B",
+        "google/gemma-4-E4B-it",
+        "google/gemma-4-E2B",
+        "google/gemma-4-E2B-it",
+    ),
+    default_target_modules=(*_DENSE_TARGET_MODULES, "lm_head"),
+    native_vllm_lora_status=_WIP_NATIVE_VLLM_LORA_STATUS,
+    dependency_floor=DependencyFloor(transformers="5.26.0", megatron_bridge="0.7.1"),
+)
+
 DSV4_SPEC = ModelSupportSpec(
     key="dsv4",
     handler_key=_DSV4_HANDLER_KEY,
@@ -433,6 +448,7 @@ VALIDATED_MODEL_SUPPORT_SPECS = (
     QWEN4_MOE_SPEC,
     GEMMA4_MOE_SPEC,
     GEMMA4_DENSE_SPEC,
+    GEMMA4_EDGE_SPEC,
     DSV4_SPEC,
     DEEPSEEK_V41_MOE_SPEC,
     GLM52_SPEC,
@@ -491,6 +507,10 @@ _HANDLER_IMPORTS: dict[str, tuple[str, str]] = {
     _GEMMA4_MOE_HANDLER_KEY: (
         "art.megatron.model_support.handlers.gemma4",
         "GEMMA4_MOE_HANDLER",
+    ),
+    _GEMMA4_EDGE_HANDLER_KEY: (
+        "art.megatron.model_support.handlers.gemma4_edge",
+        "GEMMA4_EDGE_HANDLER",
     ),
     _GEMMA4_DENSE_HANDLER_KEY: (
         "art.megatron.model_support.handlers.gemma4",
