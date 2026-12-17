@@ -91,7 +91,7 @@ def convert_langgraph_messages(messages: List[object]) -> MessagesAndChoices:
     converted: MessagesAndChoices = []
 
     for msg in messages:
-        response_metadata = getattr(msg, "response_metadata")
+        response_metadata = getattr(msg, "response_metadata", None)
         if response_metadata and "logprobs" in response_metadata:
             tool_calls = getattr(msg, "tool_calls", None)
             if tool_calls:
