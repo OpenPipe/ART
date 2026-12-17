@@ -21,6 +21,35 @@ def test_guard_failure_delta_accepts_runtime_string_values(
     assert _telemetry._new_guard_failures() == ()
 
 
+def test_guard_failures_identify_their_own_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def projection() -> None:
+        pass
+
+    def postprocess() -> None:
+        pass
+
+    failures = {
+        projection.__code__: ["tensor 'output' size mismatch"],
+        postprocess.__code__: [
+            SimpleNamespace(reason="GLOBAL_STATE changed: grad_mode")
+        ],
+    }
+    monkeypatch.setattr(_telemetry.torch._dynamo, "guard_failures", failures)
+    monkeypatch.setattr(_telemetry, "_guard_counts", {})
+    first, second = _telemetry._new_guard_failures()
+    assert first == (
+        f"tensor 'output' size mismatch [test_trainer_rank_telemetry.py:"
+        f"{projection.__code__.co_firstlineno} {projection.__qualname__}]"
+    )
+    assert second == (
+        f"GLOBAL_STATE changed: grad_mode [test_trainer_rank_telemetry.py:"
+        f"{postprocess.__code__.co_firstlineno} {postprocess.__qualname__}]"
+    )
+    assert _telemetry._new_guard_failures() == ()
+
+
 def test_phase_reports_compile_attribution_and_recompiles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

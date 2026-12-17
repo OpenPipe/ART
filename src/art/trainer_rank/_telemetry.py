@@ -11,8 +11,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import logging
+import os
 import threading
 import time
+from types import CodeType
 from typing import Any, TypedDict
 
 import torch
@@ -94,9 +96,19 @@ def _new_guard_failures() -> tuple[str, ...]:
     with _state_lock:
         for code, values in failures.items():
             start = _guard_counts.get(code, 0)
-            reasons.extend(
-                str(getattr(value, "reason", value))[:1000] for value in values[start:]
-            )
+            # Frame IDs are process-local. Keep the originating code object
+            # with each new reason, including failures outside a timed phase.
+            if start < len(values):
+                source = ""
+                if isinstance(code, CodeType):
+                    source = (
+                        f" [{os.path.basename(code.co_filename)}:"
+                        f"{code.co_firstlineno} {code.co_qualname}]"
+                    )
+                reasons.extend(
+                    str(getattr(value, "reason", value))[:1000] + source
+                    for value in values[start:]
+                )
             _guard_counts[code] = len(values)
     return tuple(reasons)
 
