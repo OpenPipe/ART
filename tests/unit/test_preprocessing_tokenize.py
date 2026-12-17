@@ -544,7 +544,32 @@ def test_tokenize_sft_batch_masks_response_tokens_without_unsloth_import() -> No
 
 
 @pytest.mark.parametrize("assistant_turns", ["all", "last"])
-def test_sft_tojson_tool_arguments_are_objects(assistant_turns) -> None:
+@pytest.mark.parametrize(
+    ("argument_setup", "argument_value", "structured"),
+    [
+        ("", "{{ tool_call.function.arguments | tojson }}", True),
+        (
+            "{% set sampled = tool_call.function.arguments %}",
+            "{{ sampled | tojson }}",
+            True,
+        ),
+        ("", "{{ tool_call.function['arguments'] | tojson }}", True),
+        (
+            "{% set sampled = tool_call.function['arguments'] %}",
+            "{{ sampled | tojson }}",
+            True,
+        ),
+        (
+            "{% set sampled = tool_call.function.arguments %}",
+            "{% if sampled is string %}{{ sampled }}{% else %}"
+            "{{ tool_call.function.arguments | tojson }}{% endif %}",
+            False,
+        ),
+    ],
+)
+def test_sft_tojson_tool_arguments_are_objects(
+    assistant_turns, argument_setup: str, argument_value: str, structured: bool
+) -> None:
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
@@ -561,9 +586,10 @@ def test_sft_tojson_tool_arguments_are_objects(assistant_turns) -> None:
         "{% for message in messages %}{{ '<' + message.role + '>' }}"
         "{{ message.content or '' }}"
         "{% for tool_call in message.tool_calls | default([]) %}"
-        "{% set tool_call = tool_call.function %}"
-        '{"name": {{ tool_call.name | tojson }}, '
-        '"arguments": {{ tool_call.arguments | tojson }}}'
+        + argument_setup
+        + '{"name": {{ tool_call.function.name | tojson }}, "arguments": '
+        + argument_value
+        + "}"
         "{% endfor %}{% endfor %}"
         "{% if add_generation_prompt %}<assistant>{% endif %}"
     )
@@ -600,6 +626,8 @@ def test_sft_tojson_tool_arguments_are_objects(assistant_turns) -> None:
         "name": "get_weather",
         "arguments": {"location": "Hobart", "count": 1},
     }
+    if not structured:
+        assert arguments in target
     assert messages[1]["tool_calls"][0]["function"]["arguments"] == arguments
 
 

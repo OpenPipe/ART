@@ -686,8 +686,8 @@ def _template_requires_structured_tool_arguments(chat_template: object) -> bool:
     if not isinstance(chat_template, str):
         return False
     arguments_access = (
-        r"(?:(?<![.\w])(?:tool_call|tc|function)\s*(?:\.\s*"
-        r"(?:function\s*\.\s*)?arguments\b|\[\s*['\"]arguments['\"]\s*\])"
+        r"(?:(?<![.\w])(?:tool_call|tc|function)\s*(?:\.\s*function\s*)?"
+        r"(?:\.\s*arguments\b|\[\s*['\"]arguments['\"]\s*\])"
         r"|(?<![.\w])arguments\b)"
     )
     if re.search(rf"{arguments_access}\s*\|\s*items\b", chat_template):
@@ -697,7 +697,7 @@ def _template_requires_structured_tool_arguments(chat_template: object) -> bool:
     if re.search(rf"{arguments_access}\s+is\s+mapping\b", chat_template):
         return True
     aliases = re.findall(
-        r"{%[-+]?\s*set\s+([A-Za-z_]\w*)\s*=\s*([^%]*)[-+]?%}",
+        r"{%[-+]?\s*set\s+([A-Za-z_]\w*)\s*=\s*([^%]*?)\s*[-+]?%}",
         chat_template,
     )
     if any(
@@ -706,12 +706,19 @@ def _template_requires_structured_tool_arguments(chat_template: object) -> bool:
         for alias, expression in aliases
     ):
         return True
+    argument_references = [arguments_access]
+    argument_references.extend(
+        rf"(?<![.\w]){re.escape(alias)}\b"
+        for alias, expression in aliases
+        if re.fullmatch(arguments_access, expression)
+    )
+    argument_reference = "(?:" + "|".join(argument_references) + ")"
     # Unconditional JSON serialization needs an object, or it quotes the JSON
     # string again. String-aware templates must retain the sampled text verbatim.
     return bool(
-        re.search(rf"{arguments_access}\s*\|\s*tojson\b", chat_template)
+        re.search(rf"{argument_reference}\s*\|\s*tojson\b", chat_template)
         and not re.search(
-            rf"{arguments_access}\s+is\s+(?:not\s+)?string\b", chat_template
+            rf"{argument_reference}\s+is\s+(?:not\s+)?string\b", chat_template
         )
     )
 
