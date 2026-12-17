@@ -132,6 +132,7 @@ def create_prefix_tree_attention_state(
     *,
     input_pos: Tensor | None = None,
     sliding_windows: tuple[int, ...] = (),
+    image_span_id: Tensor | None = None,
 ) -> PrefixTreeAttentionState:
     """Build a compiled block mask for ART prefix-tree packing.
 
@@ -149,6 +150,7 @@ def create_prefix_tree_attention_state(
         parent_ids,
         input_pos=input_pos,
         sliding_windows=sliding_windows,
+        image_span_id=image_span_id,
     )
 
 

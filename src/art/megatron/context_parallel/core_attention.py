@@ -19,8 +19,88 @@ from art.megatron.flex_attn.attention import (
     _triton_num_stages_2_head_dims,
 )
 
+from .block_mask import build_block_mask_from_context, prepare_block_mask_context
 from .executor import run_context_parallel
-from .types import ArtContextParallelState
+from .types import (
+    ArtContextParallelState,
+    AttnMaskKind,
+    AttnSlice,
+    ExactMaskMetadata,
+    FlexMaskSpec,
+    TokenRange,
+)
+
+
+def prepare_vision_sliding_masks(
+    state: ArtContextParallelState,
+    image_span_id: Tensor,
+    local_positions: Tensor,
+    device: torch.device,
+) -> None:
+    """Build once per packed row, in the rank-major order of gathered K/V.
+
+    The causal CP schedule omits future peers entirely. Sliding vision layers
+    need keys from both directions, including when an image crosses ranks.
+    Only these layers gather K/V and use FlexAttention's own autograd mask.
+    """
+    layout = state.rank_plan.token_layout_index
+    width = max(layout.token_counts_by_rank)
+    keys = torch.full((len(layout.token_counts_by_rank), width), -1, dtype=torch.long)
+    for rank, ranges in enumerate(layout.ownership_ranges_by_rank):
+        for start, end, offset in ranges:
+            keys[rank, offset : offset + end - start] = torch.arange(start, end)
+    context = prepare_block_mask_context(
+        group_ids=state.group_ids,
+        parent_ids=state.parent_ids,
+        input_pos=state.input_pos,
+        image_span_id=image_span_id[0],
+    )
+    q_len = local_positions.numel()
+    k_len = keys.numel()
+    for variant in state.block_mask_variants:
+        window = variant.sliding_window
+        if window is None:
+            continue
+        spec = FlexMaskSpec(
+            q_len=q_len,
+            k_len=k_len,
+            block_size=variant.block_size,
+            slices=(
+                AttnSlice(
+                    TokenRange(0, q_len), TokenRange(0, k_len), AttnMaskKind.FULL, 0
+                ),
+            ),
+            exact_mask=ExactMaskMetadata(
+                local_positions.flatten(), keys.flatten(), f"vision:{window}"
+            ),
+        )
+        state.execution_cache.block_masks["vision", window] = (
+            build_block_mask_from_context(
+                spec,
+                context=context,
+                device=device,
+                sliding_window=window,
+                validate=False,
+            )
+        )
+
+
+def _gather_vision_kv(tensor: Tensor, state: ArtContextParallelState) -> Tensor:
+    from torch.distributed._functional_collectives import (
+        all_gather_tensor_autograd,
+        wait_tensor,
+    )
+
+    counts = state.rank_plan.token_layout_index.token_counts_by_rank
+    valid = counts[state.rank_plan.rank]
+    # Strip local TP padding, then pad to a common collective size.
+    padded = torch.nn.functional.pad(
+        tensor[:valid], (0, 0, 0, 0, 0, 0, 0, max(counts) - valid)
+    )
+    # Resolve the async wrapper before entering the compiled FlexAttention graph.
+    return wait_tensor(
+        all_gather_tensor_autograd(padded.contiguous(), 0, state.cp_group)
+    )
 
 
 class ArtContextParallelCoreAttention(torch.nn.Module):
@@ -88,6 +168,16 @@ class ArtContextParallelCoreAttention(torch.nn.Module):
             "PackedSeqParams is not used in the ART context parallel attention path."
         )
 
+        window = getattr(self, "art_sliding_window", None)
+        if isinstance(attention_bias, ArtContextParallelState) and window is not None:
+            vision_mask = attention_bias.execution_cache.block_masks.get(
+                ("vision", window)
+            )
+            if vision_mask is not None:
+                key = _gather_vision_kv(key, attention_bias)
+                value = _gather_vision_kv(value, attention_bias)
+                attention_bias = vision_mask
+
         if isinstance(attention_bias, ArtContextParallelState):
             assert query.ndim == 4 and key.ndim == 4 and value.ndim == 4, (
                 "ART context parallel attention expects [S, B, H, D] inputs."
@@ -104,15 +194,13 @@ class ArtContextParallelCoreAttention(torch.nn.Module):
                 enable_gqa=self.num_attention_heads_per_partition
                 != self.num_query_groups_per_partition,
                 compile_enabled=True,
-                sliding_window=getattr(self, "art_sliding_window", None),
+                sliding_window=window,
                 triton_num_stages_2_head_dims=self.triton_num_stages_2_head_dims,
                 softmax_offset=cast(Tensor | None, getattr(self, "softmax_offset")),
             )
         else:
             if isinstance(attention_bias, PrefixTreeAttentionState):
-                block_mask = attention_bias.block_mask_for_window(
-                    getattr(self, "art_sliding_window", None)
-                )
+                block_mask = attention_bias.block_mask_for_window(window)
             else:
                 assert isinstance(attention_bias, BlockMask), (
                     "Expected ArtContextParallelState, PrefixTreeAttentionState, or BlockMask in attention_bias."
