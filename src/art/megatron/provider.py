@@ -717,11 +717,15 @@ def _build_provider_bundle(
                 trust_remote_code=handler.trust_remote_code,
             )
         )
-    provider = (
-        bridge.to_megatron_provider()
-        if load_weights
-        else bridge.to_megatron_provider(load_weights=False)
-    )
+    build_provider = getattr(handler, "build_provider", None)
+    if build_provider is not None:
+        bridge, provider = build_provider(bridge, load_weights=load_weights)
+    else:
+        provider = (
+            bridge.to_megatron_provider()
+            if load_weights
+            else bridge.to_megatron_provider(load_weights=False)
+        )
     handler.patch_bridge(bridge)
     return ProviderBundle(
         provider=provider,
