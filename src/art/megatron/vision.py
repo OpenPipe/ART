@@ -1,7 +1,7 @@
 """Frozen sidecar vision encoders, 3D mRoPE indexing, and multimodal packing helpers.
 
-Phase 1 VLM support keeps Megatron's ``GPTModel`` intact and runs a frozen BF16
-sidecar ViT (``requires_grad=False``, ``eval()``) once per unique image ``sha256``
+Phase 1 VLM support keeps Megatron's ``GPTModel`` intact and runs a frozen IEEE-FP32
+vision sidecar (``requires_grad=False``, ``eval()``) once per unique image ``sha256``
 per wave under ``torch.no_grad()``. Language-only LoRA adapters receive gradients
 normally through ``decoder_input`` while text-only models incur zero HBM and zero
 compute overhead.
@@ -361,10 +361,45 @@ def pack_mrope_position_ids(
     return torch.cat(chunks, dim=1).unsqueeze(1).contiguous()
 
 
+def packed_image_span_ids(
+    positions_by_sequence: Sequence[torch.Tensor],
+    images_by_sequence: Sequence[Sequence[ImageInput]],
+    packed_length: int,
+) -> torch.Tensor | None:
+    """Number image occurrences by their packed start, independent of content.
+
+    Shared prefixes map to the same packed positions. Even adjacent repetitions
+    of the same image have separate starts. BOI and EOI are outside ImageInput.
+    """
+    if not any(images_by_sequence):
+        return None
+    spans = torch.zeros(packed_length, dtype=torch.int32)
+    next_id = 1
+    for positions, images in zip(
+        positions_by_sequence, images_by_sequence, strict=True
+    ):
+        for image in validate_sequence_images(images, positions.numel()):
+            indices = positions[image.offset : image.offset + image.num_tokens]
+            existing = spans[indices]
+            if bool((existing > 0).any()):
+                span_id = existing[0]
+                if (
+                    span_id <= 0
+                    or not bool((existing == span_id).all())
+                    or int((spans == span_id).sum().item()) != int(indices.numel())
+                ):
+                    raise ValueError("Prefix packing split a shared image span")
+                continue
+            spans[indices] = next_id
+            next_id += 1
+    return spans.unsqueeze(0)
+
+
 class VisionSidecar(ABC):
     """Pluggable frozen vision encoder sidecar for Megatron ``GPTModel`` training."""
 
     model_type: str
+    use_vision_bidirectional_sliding_attention: bool = False
     uses_mrope: bool = False
     spatial_merge_size: int = 2
     image_token_id: int | None = None
@@ -804,6 +839,159 @@ class _FrozenGridVisionSidecar(VisionSidecar):
         )
 
 
+class Gemma4VisionSidecar(VisionSidecar):
+    """Gemma 4's frozen 27-layer or clipped 16-layer vision encoder."""
+
+    model_type = "gemma4"
+    spatial_merge_size = 3
+
+    def __init__(self, config: Any, processor: Any, model: torch.nn.Module) -> None:
+        self.image_processor = processor
+        self.vision_model = model
+        self.image_token_id = config.image_token_id
+        self.vision_start_token_id = config.boi_token_id
+        self.vision_end_token_id = config.eoi_token_id
+        self.use_vision_bidirectional_sliding_attention = (
+            getattr(config.text_config, "use_bidirectional_attention", None) == "vision"
+        )
+
+    @staticmethod
+    def _load_model(path: str, config: Any, device: torch.device) -> torch.nn.Module:
+        from transformers.models.gemma4.modeling_gemma4 import (
+            Gemma4MultimodalEmbedder,
+            Gemma4VisionModel,
+        )
+
+        vision_config = config.vision_config
+        if getattr(vision_config, "_attn_implementation", None) in (
+            None,
+            "",
+            "flash_attention_2",
+            "flash_attention_3",
+        ):
+            vision_config._attn_implementation = "sdpa"
+        tower = _load_and_freeze_vision_model(
+            Gemma4VisionModel,
+            vision_config,
+            path,
+            key_prefixes=("model.vision_tower.",),
+            device=device,
+            dtype=torch.float32,
+        )
+        projection = Gemma4MultimodalEmbedder(config.vision_config, config.text_config)
+        projection.load_state_dict(
+            _load_visual_state_dict(
+                path,
+                key_prefixes=("model.embed_vision.",),
+                device=device,
+                dtype=torch.float32,
+            ),
+            assign=True,
+        )
+        return torch.nn.ModuleDict({"tower": tower, "projection": projection})
+
+    @classmethod
+    def from_hf_pretrained(
+        cls,
+        model_name_or_path: str,
+        *,
+        hf_config: Any,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> Gemma4VisionSidecar:
+        from transformers import AutoImageProcessor
+
+        del dtype  # Cast only the projected embeddings.
+        model = cls._load_model(model_name_or_path, hf_config, torch.device(device))
+        model.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
+        return cls(
+            hf_config, AutoImageProcessor.from_pretrained(model_name_or_path), model
+        )
+
+    def _project(self, pixels: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        model = cast(torch.nn.ModuleDict, self.vision_model)
+        features = model["tower"](
+            pixel_values=pixels, pixel_position_ids=positions
+        ).last_hidden_state
+        return model["projection"](features)
+
+    @torch.no_grad()
+    def encode_images(
+        self,
+        images: Sequence[ImageInput],
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        max_chunk_images: int = _DEFAULT_MAX_CHUNK_IMAGES,
+        max_chunk_patches: int = _DEFAULT_MAX_CHUNK_PATCHES,
+    ) -> dict[str, torch.Tensor]:
+        # Each image can have a different padded patch budget. Process singly
+        # to keep the largest (10,080-patch) ViT attention workspace bounded.
+        del max_chunk_images, max_chunk_patches
+        result = {}
+        with (
+            _ieee_fp32_compute(),
+            torch.autocast(device_type=device.type, enabled=False),
+        ):
+            for image in _deduplicate_image_inputs(images):
+                rgb = _decode_rgb_image(image.image_bytes)
+                # Stark supplies the actual, aspect-ratio-dependent span length.
+                # Probe the default 280 budget first to avoid extra processor runs.
+                for budget in (280, 70, 140, 560, 1120):
+                    if budget < image.num_tokens:
+                        continue
+                    inputs = self.image_processor(
+                        images=[rgb], max_soft_tokens=budget, return_tensors="pt"
+                    )
+                    if int(inputs["num_soft_tokens_per_image"][0]) == image.num_tokens:
+                        break
+                else:
+                    raise ValueError(
+                        f"No Gemma 4 image budget matches {image.num_tokens} tokens"
+                    )
+                embeds = self._project(
+                    inputs["pixel_values"].to(device=device, dtype=torch.float32),
+                    inputs["image_position_ids"].to(device=device),
+                )
+                if embeds.shape[0] != image.num_tokens:
+                    raise ValueError(
+                        f"Expected {image.num_tokens} image tokens, got {embeds.shape[0]}"
+                    )
+                result[image.sha256] = embeds.to(dtype=dtype)
+        return result
+
+
+class Gemma4UnifiedVisionSidecar(Gemma4VisionSidecar):
+    """Encoder-free Gemma 4, using HF's merged-patch and positional embedder."""
+
+    model_type = "gemma4_unified"
+
+    @staticmethod
+    def _load_model(path: str, config: Any, device: torch.device) -> torch.nn.Module:
+        from transformers.models.gemma4_unified.modeling_gemma4_unified import (
+            Gemma4UnifiedVisionEmbedder,
+        )
+
+        model = Gemma4UnifiedVisionEmbedder(config.vision_config, config.text_config)
+        weights = _load_visual_state_dict(
+            path,
+            key_prefixes=("model.vision_embedder.", "model.embed_vision."),
+            device=device,
+            dtype=torch.float32,
+        )
+        # HF 5.26 nests the original checkpoint's separate projector.
+        if "embedding_projection.weight" in weights:
+            weights["multimodal_embedder.embedding_projection.weight"] = weights.pop(
+                "embedding_projection.weight"
+            )
+        model.load_state_dict(weights, assign=True)
+        return model
+
+    def _project(self, pixels: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        outputs = self.vision_model(pixels, positions, return_dict=True)
+        return outputs.pooler_output[(positions != -1).all(dim=-1)]
+
+
 class Qwen35VisionSidecar(_FrozenGridVisionSidecar):
     """Frozen IEEE-FP32 HF ``Qwen3_5VisionModel`` sidecar with ``Qwen2VLImageProcessor``.
 
@@ -1028,6 +1216,8 @@ def _load_nemotron_omni_vision_sidecar(
     )
 
 
+register_vision_sidecar("gemma4", Gemma4VisionSidecar.from_hf_pretrained)
+register_vision_sidecar("gemma4_unified", Gemma4UnifiedVisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen3_5_moe", Qwen35VisionSidecar.from_hf_pretrained)
 register_vision_sidecar("qwen4_moe", Qwen35VisionSidecar.from_hf_pretrained)
@@ -1124,6 +1314,9 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "Gemma4VisionSidecar",
+    "Gemma4UnifiedVisionSidecar",
+    "packed_image_span_ids",
     "Glm5NextVisionSidecar",
     "ImageInput",
     "NemotronOmniVisionSidecar",

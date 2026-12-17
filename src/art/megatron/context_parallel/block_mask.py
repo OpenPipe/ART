@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 import torch
@@ -24,6 +25,7 @@ class PreparedBlockMaskContext:
     group_exit_np: np.ndarray
     input_pos_np: np.ndarray | None = None
     group_parent_enter_np: np.ndarray | None = None
+    image_span_id_np: np.ndarray | None = None
 
 
 def _build_interval_mask_mod(
@@ -37,6 +39,8 @@ def _build_interval_mask_mod(
     k_pos: np.ndarray | None,
     sliding_window: int | None,
     device: torch.device,
+    q_image: np.ndarray | None = None,
+    k_image: np.ndarray | None = None,
 ):
     metadata_dtype = _smallest_mask_metadata_dtype(
         q_abs,
@@ -89,6 +93,44 @@ def _build_interval_mask_mod(
         assert q_pos_tensor is not None and k_pos_tensor is not None
         delta = q_pos_tensor[query_idx] - k_pos_tensor[kv_idx]
         return allowed & (delta >= 0) & (delta < int(sliding_window))
+
+    if q_image is not None and k_image is not None and sliding_window is not None:
+        q_span = torch.as_tensor(q_image, dtype=torch.int32, device=device)
+        k_span = torch.as_tensor(k_image, dtype=torch.int32, device=device)
+        assert q_pos_tensor is not None and k_pos_tensor is not None
+
+        # FLASH cannot inline a symbolic Python integer when Dynamo
+        # specializes a second mask graph. Capture the window as a buffer.
+        window = torch.full_like(q_span, sliding_window)
+
+        def vision_mask_mod(b, h, q, k):
+            del b, h
+            delta = q_pos_tensor[q] - k_pos_tensor[k]
+            in_subtree = (k_enter_tensor[k] <= q_enter_tensor[q]) & (
+                q_enter_tensor[q] < k_exit_tensor[k]
+            )
+            causal = in_subtree & (q_abs_tensor[q] >= k_abs_tensor[k]) & (delta >= 0)
+            same_image = (q_span[q] > 0) & (q_span[q] == k_span[k])
+            return (causal | same_image) & (delta.abs() < window[q])
+
+        setattr(
+            vision_mask_mod,
+            "_art_interval_mask_buffers",
+            (
+                q_abs_tensor,
+                k_abs_tensor,
+                q_enter_tensor,
+                k_enter_tensor,
+                k_exit_tensor,
+                q_pos_tensor,
+                k_pos_tensor,
+                q_span,
+                k_span,
+                window,
+            ),
+        )
+        setattr(vision_mask_mod, "_art_sliding_window", int(sliding_window))
+        return vision_mask_mod
 
     if sliding_window is None:
         setattr(
@@ -468,7 +510,17 @@ def _build_sparse_block_mask(
         if sliding_window is not None
         else None
     )
+    q_image = k_image = None
+    if sliding_window is not None and context.image_span_id_np is not None:
+        q_image = _select_with_invalid_np(
+            context.image_span_id_np, q_abs, invalid_value=0
+        )
+        k_image = _select_with_invalid_np(
+            context.image_span_id_np, k_abs, invalid_value=0
+        )
     mask_mod = _build_interval_mask_mod(
+        q_image=q_image,
+        k_image=k_image,
         q_abs=q_abs,
         k_abs=k_abs,
         q_enter=q_enter,
@@ -617,6 +669,26 @@ def _build_sparse_block_mask(
                 if bool(hits.any()):
                     partial_blocks[bq[hits], bk[hits]] = True
 
+        if q_image is not None and k_image is not None:
+            # The causal tree table omits entirely future key blocks. Add
+            # intersecting image blocks as partial so the exact predicate
+            # still guards endpoints, adjacent images and the window edge.
+            def image_blocks(spans: np.ndarray, size: int) -> dict[int, set[int]]:
+                blocks: dict[int, set[int]] = {}
+                for idx in np.flatnonzero(spans > 0):
+                    blocks.setdefault(int(spans[idx]), set()).add(int(idx) // size)
+                return blocks
+
+            keys_by_span = image_blocks(k_image, k_block)
+            for span, queries in image_blocks(q_image, q_block).items():
+                for qb, kb in product(queries, keys_by_span.get(span, ())):
+                    if (
+                        not full_blocks[qb, kb]
+                        and k_min_pos[kb] - q_max_pos[qb] < window
+                        and q_min_pos[qb] - k_max_pos[kb] < window
+                    ):
+                        partial_blocks[qb, kb] = True
+
     kv_num_blocks, kv_indices = _dense_blocks_to_ordered(
         partial_blocks,
         device=device,
@@ -653,6 +725,7 @@ def prepare_block_mask_context(
     group_ids: torch.Tensor,
     parent_ids: torch.Tensor,
     input_pos: torch.Tensor | None = None,
+    image_span_id: torch.Tensor | None = None,
 ) -> PreparedBlockMaskContext:
     if group_ids.ndim != 1 or parent_ids.ndim != 1:
         raise RuntimeError(
@@ -666,6 +739,8 @@ def prepare_block_mask_context(
         raise RuntimeError(
             "Shared-prefix sparse block masks require input_pos to match group_ids length."
         )
+    if image_span_id is not None and image_span_id.shape != group_ids.shape:
+        raise ValueError("image_span_id must match the packed group_ids shape")
     flat_group_ids = group_ids.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
     flat_parent_ids = (
         parent_ids.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
@@ -687,6 +762,9 @@ def prepare_block_mask_context(
     )
     return PreparedBlockMaskContext(
         source_len=int(flat_group_ids.numel()),
+        image_span_id_np=None
+        if image_span_id is None
+        else image_span_id.detach().to(device="cpu", dtype=torch.int32).numpy(),
         group_enter_np=group_enter_np,
         group_exit_np=group_exit_np,
         input_pos_np=None if flat_input_pos is None else flat_input_pos.numpy(),

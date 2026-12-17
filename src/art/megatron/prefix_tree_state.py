@@ -63,6 +63,7 @@ def create_prefix_tree_state(
     target_device: torch.device | None = None,
     input_pos: Tensor | None = None,
     sliding_windows: tuple[int, ...] = (),
+    image_span_id: Tensor | None = None,
     build_gdn_execution_spec: bool = False,
     model_support_handler: Any | None = None,
     attention_token_layout_index: TokenLayoutIndex | None = None,
@@ -96,6 +97,7 @@ def create_prefix_tree_state(
             parent_ids_cpu=parent_ids_cpu,
             input_pos_cpu=input_pos_cpu,
             sliding_window=window,
+            image_span_id=image_span_id,
             device=device,
             block_size=block_size,
         )
@@ -180,6 +182,7 @@ def _build_sparse_prefix_tree_block_mask(
     sliding_window: int | None,
     device: torch.device,
     block_size: tuple[int, int],
+    image_span_id: Tensor | None = None,
 ):
     if group_ids_cpu.shape != parent_ids_cpu.shape:
         raise RuntimeError(
@@ -213,6 +216,8 @@ def _build_sparse_prefix_tree_block_mask(
         if sliding_window is None
         else f"identity:{seq_len}:sliding:{int(sliding_window)}"
     )
+    if image_span_id is not None:
+        cache_key += ":vision"
     exact_mask = ExactMaskMetadata(
         q_token_indices=token_indices,
         k_token_indices=token_indices,
@@ -230,6 +235,9 @@ def _build_sparse_prefix_tree_block_mask(
             flex_spec,
             context=prepare_block_mask_context(
                 group_ids=group_ids_cpu[row_index],
+                image_span_id=None
+                if image_span_id is None
+                else image_span_id[row_index],
                 parent_ids=parent_ids_cpu[row_index],
                 input_pos=None if input_pos_cpu is None else input_pos_cpu[row_index],
             ),

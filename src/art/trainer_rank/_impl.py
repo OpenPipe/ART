@@ -62,6 +62,7 @@ from art.megatron.vision import (
     ImageInput,
     VisionSidecar,
     load_vision_sidecar_for_runtime,
+    packed_image_span_ids,
     validate_sequence_images,
 )
 from art.trainer_rank import (  # noqa: F401  # ``_gdn_memory`` is read as ``_impl.X`` by _memory / _micro_batch_planner
@@ -6166,10 +6167,20 @@ class TrainerRank:
     ) -> _PreparedPackedForward:
         topology = self._topology()
         batch = _pad_packed_batch(batch, multiple=int(topology.tp))
+        image_span_id = None
+        if items and getattr(
+            self.vision_sidecar, "use_vision_bidirectional_sliding_attention", False
+        ):
+            image_span_id = packed_image_span_ids(
+                batch.positions_by_sequence,
+                [item.images for item in items],
+                batch.tokens.numel(),
+            )
         if int(topology.cp) > 1:
             return self._prepare_context_parallel_forward(
                 batch,
                 topology=topology,
+                image_span_id=image_span_id,
                 items=items,
                 vision_embeddings=vision_embeddings,
             )
@@ -6212,6 +6223,7 @@ class TrainerRank:
                 parent_ids=batch.parent_ids,
                 target_device=self.device,
                 input_pos=batch.position_ids,
+                image_span_id=image_span_id,
                 sliding_windows=_art_flex_sliding_windows(provider),
                 build_gdn_execution_spec=handler.build_gdn_execution_spec,
                 model_support_handler=handler,
@@ -6374,6 +6386,7 @@ class TrainerRank:
         batch: PrefixTreePack,
         *,
         topology: "ParallelTopology",
+        image_span_id: torch.Tensor | None = None,
         items: Sequence[_ForwardItem] | None = None,
         vision_embeddings: Mapping[str, torch.Tensor] | None = None,
     ) -> _PreparedPackedForward:
@@ -6408,6 +6421,7 @@ class TrainerRank:
         }
         handler = self.runtime.model_support_handler
         provider = self.runtime.provider
+        variants = _art_flex_cp_block_mask_variants(provider, self.device)
         prepared = prepare_cp_micro(
             micro=sparse_micro,
             topology=topology,
@@ -6420,7 +6434,11 @@ class TrainerRank:
             cp_rank=ps.get_context_parallel_rank(),
             build_gdn_execution_spec=handler.build_gdn_execution_spec,
             gdn_planner_config=_gdn_planner_config_for_provider(provider, handler),
-            block_mask_variants=_art_flex_cp_block_mask_variants(provider, self.device),
+            block_mask_variants=variants
+            if image_span_id is None
+            else tuple(
+                variant for variant in variants if variant.sliding_window is None
+            ),
             target_device=self.device,
             model_support_handler=handler,
             attention_head_dim=provider.kv_channels,
@@ -6437,6 +6455,15 @@ class TrainerRank:
             pad_value=-1,
             pad_multiple=prepared.pad_multiple,
         )
+        if image_span_id is not None:
+            from art.megatron.context_parallel.core_attention import (
+                prepare_vision_sliding_masks,
+            )
+
+            prepared.attention_state.block_mask_variants = variants
+            prepare_vision_sliding_masks(
+                prepared.attention_state, image_span_id, local_positions, self.device
+            )
         local_position_pairs = tuple(
             _local_position_pairs(local_positions, positions)
             for positions in batch.positions_by_sequence
