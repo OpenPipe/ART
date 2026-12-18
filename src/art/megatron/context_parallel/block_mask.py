@@ -72,6 +72,16 @@ def _build_interval_mask_mod(
     q_pos_tensor = q_pos_tensor_or_none
     k_pos_tensor = k_pos_tensor_or_none
 
+    # Dynamo can generalize a captured Python int to a SymInt after a
+    # window/length change. CuTe FLASH only accepts tensor captures here.
+    # Indexing a vector also works under Flex's nested vmaps. Keep the
+    # seven-buffer CP backward ABI below: its FX graph bakes in the window.
+    window = (
+        torch.full_like(q_abs_tensor, sliding_window)
+        if sliding_window is not None
+        else None
+    )
+
     def mask_mod(
         batch_idx: torch.Tensor,
         head_idx: torch.Tensor,
@@ -88,20 +98,17 @@ def _build_interval_mask_mod(
             q_enter_local < k_exit_local
         )
         allowed = (q_abs_local >= k_abs_local) & in_key_subtree
-        if sliding_window is None:
+        if window is None:
             return allowed
         assert q_pos_tensor is not None and k_pos_tensor is not None
         delta = q_pos_tensor[query_idx] - k_pos_tensor[kv_idx]
-        return allowed & (delta >= 0) & (delta < int(sliding_window))
+        return allowed & (delta >= 0) & (delta < window[query_idx])
 
     if q_image is not None and k_image is not None and sliding_window is not None:
         q_span = torch.as_tensor(q_image, dtype=torch.int32, device=device)
         k_span = torch.as_tensor(k_image, dtype=torch.int32, device=device)
         assert q_pos_tensor is not None and k_pos_tensor is not None
-
-        # FLASH cannot inline a symbolic Python integer when Dynamo
-        # specializes a second mask graph. Capture the window as a buffer.
-        window = torch.full_like(q_span, sliding_window)
+        assert window is not None
 
         def vision_mask_mod(b, h, q, k):
             del b, h

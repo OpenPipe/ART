@@ -18,6 +18,7 @@ from art.megatron.flex_attn.attention import (
     _configure_softmax_offset,
     _triton_num_stages_2_head_dims,
 )
+from art.megatron.flex_attn.compiled import prepare_sparse_flex_attention
 
 from .block_mask import build_block_mask_from_context, prepare_block_mask_context
 from .executor import run_context_parallel
@@ -29,6 +30,33 @@ from .types import (
     FlexMaskSpec,
     TokenRange,
 )
+
+
+def install_gemma4_attention_boundary(core: Any) -> None:
+    """Keep CP scheduling, mask selection and the Flex kernel cache out of Dynamo.
+
+    The provider has already bound the window and head geometry to this
+    layer. Only the packed sequence and mask tables change between calls.
+    CP stages mark their own dynamic axes in the executor. Do the same for
+    the dense CP1 and gathered vision paths before entering compiled Flex.
+    """
+    if getattr(core, "_art_gemma4_eager_boundary", False):
+        return
+    core.forward = torch.compiler.disable(core.forward)
+    dense = getattr(core, "dense_kernel", None)
+    if dense is None:
+        dense = core.flex_attention
+    dense.register_forward_pre_hook(_prepare_gemma4_flex, with_kwargs=True)
+    core._art_gemma4_eager_boundary = True
+
+
+def _prepare_gemma4_flex(
+    module: Any, args: tuple[Tensor, ...], kwargs: dict[str, Any]
+) -> None:
+    q, k, v = args
+    prepare_sparse_flex_attention(
+        q, k, v, block_mask=kwargs["block_mask"], enable_gqa=kwargs["enable_gqa"]
+    )
 
 
 def prepare_vision_sliding_masks(

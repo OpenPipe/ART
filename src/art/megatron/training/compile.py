@@ -122,8 +122,31 @@ def configure_training_compile(
     transformer_layers_compiled = (
         enabled and not compile_workaround_config.disable_compile
     )
+    handler_key = getattr(provider_bundle.handler, "key", None)
+    compile_kwargs: dict[str, Any] = {}
+    if handler_key in {"gemma4_dense", "gemma4_moe", "gemma4_edge"}:
+        from art.megatron.context_parallel.core_attention import (
+            install_gemma4_attention_boundary,
+        )
+        from art.megatron.training.gemma4_checkpoint import install_gemma4_checkpoint
+        from art.megatron.training.model_chunks import unwrap_language_model
+
+        # Preserve the intervening BF16 rounding points in fused kernels.
+        compile_kwargs["options"] = {"emulate_precision_casts": True}
+        for chunk in model:
+            decoder = unwrap_language_model(chunk).decoder
+            if transformer_layers_compiled:
+                for layer in decoder.layers:
+                    install_gemma4_attention_boundary(
+                        layer.self_attention.core_attention
+                    )
+            install_gemma4_checkpoint(
+                decoder,
+                edge=handler_key == "gemma4_edge",
+                compile_mlp=transformer_layers_compiled,
+            )
     if transformer_layers_compiled:
         _configure_dynamo()
         for chunk in model:
-            _compile_transformer_layers(chunk)
+            _compile_transformer_layers(chunk, **compile_kwargs)
     return transformer_layers_compiled
