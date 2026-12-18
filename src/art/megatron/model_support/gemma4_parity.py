@@ -112,15 +112,20 @@ def restore_packed_rows(
 
 @torch.no_grad()
 def expert_combine_reference(
-    weighted: Tensor, expert_ids: Tensor, *, experts_per_rank: int
+    weighted: Tensor,
+    expert_ids: Tensor,
+    *,
+    experts_per_rank: int,
+    round_partials: bool = True,
 ) -> tuple[Tensor, Tensor]:
-    """Compare one FP32 sum to HybridEP's two rounds of BF16 conversion.
+    """Compare a flat FP32 sum with a partitioned HybridEP combine.
 
     Supply the already weighted expert outputs [rows, top_k, hidden] in
     dispatch order with the corresponding global expert IDs [rows, top_k].
     On one node HybridEP unpermutes into a BF16 buffer per expert rank,
-    then sums those buffers in FP32. Return the full FP32 reference and
-    the final BF16 result predicted by that partition of the experts.
+    then sums those buffers in FP32. Set round_partials=False to retain
+    FP32 through exchange while keeping the same expert partition. The
+    second result always includes the final BF16 conversion.
     """
     if weighted.ndim != 3 or weighted.shape[:2] != expert_ids.shape:
         raise ValueError("Each weighted expert output needs one expert ID")
@@ -132,7 +137,7 @@ def expert_combine_reference(
     combined = torch.zeros_like(reference)
     for owner in owners.unique():
         partial_sum = values.masked_fill((owners != owner).unsqueeze(-1), 0).sum(dim=1)
-        combined.add_(partial_sum.bfloat16().float())
+        combined.add_(partial_sum.bfloat16() if round_partials else partial_sum)
     return reference, combined.bfloat16()
 
 

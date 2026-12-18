@@ -299,8 +299,26 @@ def test_expert_combine_rounding_on_first_bonnie_row():
     assert other.item() == reference.item() == -0.023433685302734375
     assert ep1.item() == reference.bfloat16().item() == -0.0234375
     assert ep4.item() == -0.022705078125
+    flat, unrounded = expert_combine_reference(
+        weighted, ids, experts_per_rank=32, round_partials=False
+    )
+    assert torch.equal(flat, reference)
+    assert torch.equal(unrounded, ep1)
     with pytest.raises(ValueError, match="one expert ID"):
         expert_combine_reference(weighted, ids[:, :-1], experts_per_rank=32)
+
+
+def test_fp32_exchange_preserves_expert_partition():
+    # The second rank loses a unit even in FP32. Removing a BF16 conversion
+    # cannot in general make the partitioned reduction a flat FP32 sum.
+    ids = torch.tensor([[0, 32, 33]])
+    values = torch.tensor([2**24, -(2**24), -1], dtype=torch.bfloat16).view(1, 3, 1)
+    flat, partitioned = expert_combine_reference(
+        values, ids, experts_per_rank=32, round_partials=False
+    )
+    assert flat.item() == -1
+    assert partitioned.dtype == torch.bfloat16
+    assert partitioned.item() == 0
 
 
 def test_dense_trace_separates_down_projection_from_its_input():

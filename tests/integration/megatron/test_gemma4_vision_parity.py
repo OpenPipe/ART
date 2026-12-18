@@ -189,6 +189,62 @@ def _attention_state(spans, cp, device, head_dim):
     return state, local[0].to(device)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or os.getenv("LOCAL_WORLD_SIZE") != "4"
+    or os.getenv("WORLD_SIZE") != "4",
+    reason="Requires torchrun --standalone --nproc-per-node=4 on one NVLink node",
+)
+@torch.no_grad()
+def test_hybridep_combine_rounding(request):
+    """Isolate the 26B expert reduction from attention and CP query layout."""
+    from art.megatron.model_support.gemma4_parity import expert_combine_reference
+
+    hybrid = pytest.importorskip("deep_ep.hybrid_ep_buffer")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", device_id=device)
+        request.addfinalizer(dist.destroy_process_group)
+    rng = torch.Generator(device=device).manual_seed(1321 + dist.get_rank())
+    buffer = hybrid.HybridEPBuffer(
+        dist.group.WORLD,
+        2816,
+        512,
+        32,
+        num_sms_dispatch_api=24,
+        num_sms_combine_api=24,
+    )
+    # 1,633 prompt tokens + 63 generated inputs split over eight CP ranks.
+    # The next two shapes exercise buffer reuse across an uneven length change.
+    for n in (212, 339, 170):
+        buffer.set_num_tokens_per_rank(n)
+        x = torch.randn(n, 2816, dtype=torch.bfloat16, device=device, generator=rng)
+        top = torch.randn(n, 128, device=device, generator=rng).topk(8)
+        weights = top.values.softmax(dim=1)
+        probs = torch.zeros(n, 128, device=device).scatter_(1, top.indices, weights)
+        rows, p, _, _, handle = buffer.dispatch_with_permute(
+            hidden=x,
+            routing_map=probs != 0,
+            probs=probs,
+            num_of_experts_per_rank=32,
+        )
+        # Each expert returns its input weighted by its route probability.
+        # The independent oracle never consumes the dispatcher's mappings.
+        weighted = (rows.float() * p[:, None]).bfloat16()
+        actual, _ = buffer.combine_with_unpermute(hidden=weighted, handle=handle)
+        local = (x[:, None].float() * weights[:, :, None]).bfloat16()
+        flat, rounded = expert_combine_reference(
+            local, top.indices, experts_per_rank=32
+        )
+        _, unrounded = expert_combine_reference(
+            local, top.indices, experts_per_rank=32, round_partials=False
+        )
+        assert torch.equal(unrounded, flat.bfloat16())
+        assert not torch.equal(rounded, unrounded)
+        assert torch.equal(actual, rounded)
+
+
 @pytest.mark.parametrize("variant", ["31B", "12B"])
 @torch.no_grad()
 def test_logits(variant, monkeypatch, request):
