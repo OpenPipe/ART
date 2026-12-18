@@ -57,7 +57,8 @@ def test_selective_lm_head_sums_lora_gradients_once(tmp_path):
     )
 
 
-def test_lm_head_lora_respects_dynamic_selective_projection(monkeypatch):
+@pytest.mark.parametrize("tied", [False, True])
+def test_lm_head_lora_respects_dynamic_selective_projection(monkeypatch, tied):
     calls = []
 
     def gather(x, group):
@@ -70,7 +71,9 @@ def test_lm_head_lora_respects_dynamic_selective_projection(monkeypatch):
 
     captured_prefixes: list[str] = []
 
-    def fake_build_lm_head_lora(*args: Any, **kwargs: Any) -> torch.nn.Module:
+    def fake_build_lm_head_lora(source: Any, **kwargs: Any) -> torch.nn.Module:
+        assert source.weight is weight
+        assert source.tp_group is output.tp_group
         captured_prefixes.append(kwargs["adapter_model_prefix"])
         return torch.nn.Identity()
 
@@ -92,8 +95,16 @@ def test_lm_head_lora_respects_dynamic_selective_projection(monkeypatch):
 
     output: Any = torch.nn.Identity()
     output.tp_group = object()
-    model = SimpleNamespace(output_layer=output)
+    weight = torch.nn.Parameter(torch.empty(4, 4))
+    output.weight = None if tied else weight
+    model = SimpleNamespace(
+        output_layer=output,
+        share_embeddings_and_output_weights=tied,
+        shared_embedding_or_output_weight=lambda: weight,
+    )
     apply_lm_head_lora([model], rank=2, alpha=4)
+    if tied:
+        assert output.weight is None
     assert captured_prefixes == ["base_model.model.lm_head"]
     x = torch.ones(3, 1, 4, requires_grad=True)
     for sp, disabled, expected in (

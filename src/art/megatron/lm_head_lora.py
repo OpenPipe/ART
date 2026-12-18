@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
@@ -35,8 +36,18 @@ def apply_lm_head_lora(
             output_layer, "lm_head_lora"
         ):
             continue
+        source = output_layer
+        if getattr(output_layer, "weight", None) is None and getattr(
+            lang_model, "share_embeddings_and_output_weights", False
+        ):
+            # A tied GPT supplies the vocabulary shard at forward time. Borrow
+            # its shape and dtype without registering a second base parameter.
+            source = SimpleNamespace(
+                weight=lang_model.shared_embedding_or_output_weight(),
+                tp_group=getattr(output_layer, "tp_group", None),
+            )
         lm_head_lora = build_lm_head_lora(
-            output_layer,
+            source,
             adapter_model_prefix=adapter_model_prefix,
             rank=rank,
             alpha=alpha,

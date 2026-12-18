@@ -345,6 +345,41 @@ def test_slot_reload_does_not_overwrite_surviving_slot(snapshot):
     assert len(set(lora._slot_keys.values())) == 2
 
 
+def test_qwen35_dense_tied_head_lora_and_export():
+    class TiedHead(torch.nn.Module):
+        weight = None
+
+        def forward(self, x, *, weight):
+            return torch.nn.functional.linear(x, weight), None
+
+    model = torch.nn.Module()
+    model.output_layer = TiedHead()
+    model.embedding = torch.nn.Embedding(7, 4).requires_grad_(False)
+    model.share_embeddings_and_output_weights = True
+    model.shared_embedding_or_output_weight = lambda: model.embedding.weight
+    handler = qwen.QWEN3_5_DENSE_HANDLER
+    handler.apply_lora_adapters(
+        [model], SimpleNamespace(), target_modules=["lm_head"], rank=2, alpha=2
+    )
+    head = model.output_layer
+    assert head.weight is None
+    lora = head.lm_head_lora
+    assert lora.A_T.shape == (4, 2)
+    assert lora.B_T.shape == (2, 7)
+    with torch.no_grad():
+        lora.A_T.fill_(1)
+        lora.B_T.fill_(1)
+    x = torch.ones(1, 4)
+    logits, _ = head(x, weight=model.embedding.weight)
+    torch.testing.assert_close(logits, x @ model.embedding.weight.T + 8)
+    logits.sum().backward()
+    assert lora.A_T.grad.abs().sum() > 0 and lora.B_T.grad.abs().sum() > 0
+    assert model.embedding.weight.grad is None
+    weights = handler.build_adapter_weights_by_base([model])
+    (adapter,) = weights["output_layer.weight"]
+    torch.testing.assert_close(adapter.linear_out_weight.weight, lora.B_T.T)
+
+
 class FakeInProj(torch.nn.Module):
     def __init__(self):
         super().__init__()

@@ -371,6 +371,12 @@ class Qwen35BaseHandler(DefaultDenseHandler):
         )
 
         target_set = set(target_modules)
+        if not self.is_moe and "lm_head" in target_set:
+            from art.megatron.lm_head_lora import apply_lm_head_lora
+
+            apply_lm_head_lora(
+                model_chunks, rank=rank, alpha=alpha, lora_layout=lora_layout
+            )
         for chunk in model_chunks:
             for module_name, module in chunk.named_modules():
                 if not isinstance(module, TransformerLayer):
@@ -423,11 +429,16 @@ class Qwen35BaseHandler(DefaultDenseHandler):
         from art.megatron.weights import adapter_export
 
         _ensure_bridge_qwen35_adapter_name_map()
-        return adapter_export.build_transformer_layer_adapter_weights(
+        weights = adapter_export.build_transformer_layer_adapter_weights(
             model_chunks,
             grouped_moe=self.is_moe,
             language_layers_only=True,
         )
+        if not self.is_moe:
+            adapter_export.add_lm_head_adapter_weights(
+                weights, model_chunks=model_chunks
+            )
+        return weights
 
     def _wrap_mlp_lora(
         self,
@@ -463,6 +474,17 @@ class Qwen35BaseHandler(DefaultDenseHandler):
 
 class Qwen35DenseHandler(Qwen35BaseHandler):
     key = "qwen3_5_dense"
+
+    def identity_lora_target_parameters(
+        self, model: Any, *, target_modules: list[str]
+    ) -> list[str]:
+        targets = super().identity_lora_target_parameters(
+            model, target_modules=target_modules
+        )
+        if "lm_head" in target_modules:
+            # named_parameters() deduplicates the tied head under embed_tokens.
+            targets.append("lm_head.weight")
+        return targets
 
 
 class Qwen35MoeHandler(Qwen35BaseHandler):
