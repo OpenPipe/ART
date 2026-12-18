@@ -254,6 +254,29 @@ def test_norm_probe_distinguishes_cast_order():
     assert b["fp32"]["max_abs"] == (once - twice).abs().max().item()
 
 
+def test_cp_merge_on_first_bonnie_boundary():
+    pytest.importorskip("triton")
+    pytest.importorskip("megatron.core")
+    from art.megatron.context_parallel.executor import _stage_merge_values
+
+    # H200 layer 0, packed row 3072, head 0, channel 0. Rank 1 attends
+    # to one local key and 1023 remote keys. The stages return BF16
+    # values and natural-log FP32 LSE. Isolate the two rounding sites.
+    stage = torch.tensor([-0.1376953125, 0.6953125], dtype=torch.bfloat16)
+    reference = torch.tensor([-0.1376953125, 0.694658100605011])
+    lse = torch.tensor([13.694514274597168, 20.03003692626953])
+    reference_lse = torch.tensor([13.6945161819458, 20.030044555664062])
+    for logs in (lse, reference_lse):
+        for values, expected in ((stage, 0.6953125), (reference, 0.69140625)):
+            out, total = _stage_merge_values(
+                values[:1, None].float(), logs[:1], values[1:, None], logs[1:]
+            )
+            assert out.dtype == total.dtype == torch.float32
+            torch.testing.assert_close(total[0], logs.logsumexp(0))
+            torch.testing.assert_close(out[0, 0], logs.softmax(0) @ values.float())
+            assert out.bfloat16().item() == expected
+
+
 def test_expert_combine_rounding_on_first_bonnie_row():
     # H200, 26B-A4B layer 0, row 0, channel 0. The same eight weighted
     # expert outputs entered both combines with the CP layout held fixed.
