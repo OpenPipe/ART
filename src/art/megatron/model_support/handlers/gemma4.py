@@ -1739,6 +1739,56 @@ def _mark_vision_sequence_lengths(
             torch._dynamo.maybe_mark_dynamic(tensor, 2)
 
 
+@lru_cache(maxsize=1)
+def _gemma4_flash_with_triton_backward() -> Any:
+    from art.megatron.flex_attn.compiled import _flex_attention_with_options
+    from art.megatron.flex_attn.flash_dlse_patch import (
+        SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY,
+    )
+
+    # Use ART's existing lowering to convert the saved FLASH LSE for Triton.
+    # Include the choice in the compiled graph's options so a cached default
+    # backward cannot be reused. Do not change any global backend settings.
+    options = {"BACKEND": "FLASH", SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY: True}
+    return torch.compile(_flex_attention_with_options(cast(Any, options)))
+
+
+class _Gemma4SlidingAttention(torch.nn.Module):
+    """Keep the usual forward and avoid the non-deterministic SM90 dQ sum."""
+
+    def __init__(self, dense: torch.nn.Module) -> None:
+        super().__init__()
+        self.dense = dense
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        from art.megatron.flex_attn.compiled import flex_backend_for_head_dims
+
+        if (
+            torch.is_grad_enabled()
+            and q.requires_grad
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and q.size(-1) == v.size(-1) == 256
+            and kwargs.get("softmax_offset") is None
+            and torch.cuda.get_device_capability(q.device)[0] == 9
+            and flex_backend_for_head_dims(
+                head_dim=256, head_dim_v=256, device=q.device
+            )
+            == "FLASH"
+        ):
+            return _gemma4_flash_with_triton_backward()(
+                q,
+                k,
+                v,
+                block_mask=kwargs["block_mask"],
+                scale=kwargs["scale"],
+                enable_gqa=kwargs["enable_gqa"],
+            )
+        return self.dense(q, k, v, **kwargs)
+
+
 def _gemma4_flex_core_attention_wrapper(
     provider: Any, base_cls: type[Any]
 ) -> type[Any]:
@@ -1760,6 +1810,16 @@ def _gemma4_flex_core_attention_wrapper(
                 provider,
                 layer_number,
             )
+
+            # The single-rank MoE trainer uses dense FlexAttention. In a
+            # 608-token image replay the first unstable derivative is the
+            # last sliding layer's dQ, even within one warmed adapter slot.
+            if (
+                self.art_sliding_window is not None
+                and getattr(provider, "num_moe_experts", None)
+                and hasattr(self, "flex_attention")
+            ):
+                self.flex_attention = _Gemma4SlidingAttention(self.flex_attention)
 
             # Only CP sliding attention with images calls the dense kernel.
             if self.art_sliding_window is not None and hasattr(self, "dense_kernel"):

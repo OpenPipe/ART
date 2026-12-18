@@ -481,6 +481,88 @@ def test_unified_adjacent_images():
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper FLASH sliding attention",
+)
+def test_hopper_moe_image_backward_repeats_with_matching_forward():
+    """Use the first r64 update's two image spans and prefill geometry."""
+    from art.megatron.flex_attn.attention import FlexAttentionWrapper
+    from art.megatron.model_support.handlers.gemma4 import (
+        _gemma4_flex_core_attention_wrapper,
+    )
+    from art.megatron.prefix_tree_state import create_prefix_tree_state
+
+    class Attention(torch.nn.Module):
+        def __init__(self, config, layer_number):
+            super().__init__()
+            self.flex_attention = FlexAttentionWrapper()
+
+    provider = SimpleNamespace(
+        context_parallel_size=1,
+        num_moe_experts=128,
+        window_size=1024,
+        art_gemma4_layer_types=("sliding_attention",),
+    )
+    cls = _gemma4_flex_core_attention_wrapper(provider, Attention)
+    kernel = cls(provider, 1).flex_attention
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(1321)
+    n = 608
+    group = torch.ones(1, n, dtype=torch.int32)
+    spans = torch.zeros_like(group)
+    spans[:, 8:264] = 1
+    spans[:, 269:525] = 2
+    state = create_prefix_tree_state(
+        group,
+        group,
+        target_device=device,
+        input_pos=torch.arange(n)[None],
+        sliding_windows=(1024,),
+        attention_head_dim=256,
+        image_span_id=spans,
+    )
+    opts = dict(
+        block_mask=state.block_mask_for_window(1024), scale=1.0, enable_gqa=True
+    )
+
+    def tensor(heads):
+        t = torch.randn(n, 1, heads, 256, device=device, generator=rng)
+        return (t * 0.25).to(torch.bfloat16).permute(1, 2, 0, 3)
+
+    inputs = tuple(tensor(h).requires_grad_() for h in (16, 8, 8))
+    grad = tensor(16)
+    torch.compiler.reset()
+    try:
+        with torch.no_grad():
+            original = FlexAttentionWrapper()(*inputs, **opts)
+            assert torch.equal(kernel(*inputs, **opts), original)
+        for trial in range(4):
+            y = kernel(*inputs, **opts)
+            assert torch.equal(y, original)
+            actual = torch.autograd.grad(y, inputs, grad)
+            if not trial:
+                first = actual
+            else:
+                for a, b in zip(first, actual, strict=True):
+                    assert torch.equal(a, b)
+        # Independent IEEE FP32 backward using the explicit two image spans.
+        with _ieee_fp32_compute():
+            q, k, v = (x.detach().float().requires_grad_() for x in inputs)
+            same_image = (spans.T == spans) & (spans.T != 0)
+            allowed = (torch.ones(n, n, dtype=torch.bool).tril() | same_image).to(
+                device
+            )
+            scores = q @ k.repeat_interleave(2, dim=1).transpose(-1, -2)
+            probs = scores.masked_fill(~allowed, -torch.inf).softmax(dim=-1)
+            reference = probs @ v.repeat_interleave(2, dim=1)
+            expected = torch.autograd.grad(reference, (q, k, v), grad.float())
+            for a, b in zip(actual, expected, strict=True):
+                assert (a.float() - b).norm() < 0.01 * b.norm()
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="Blackwell SM100/103 Triton specialization",
 )
