@@ -20,6 +20,7 @@ import torch
 
 from art.megatron import lora as art_lora
 from art.megatron.lora import LoraLayout, SelfAttentionLinearProjLoRA
+from art.megatron.model_support.gemma4_parity import active_trace
 from art.megatron.model_support.handlers.default_dense import (
     DefaultDenseHandler,
     DefaultMoeHandler,
@@ -1483,6 +1484,13 @@ def _install_gemma4_preprocess_patch(model_chunks: Sequence[Any]) -> None:
                 and decoder_input.is_leaf
             ):
                 decoder_input.requires_grad_(True)
+            trace = None if torch.compiler.is_compiling() else active_trace()
+            if (
+                trace is not None
+                and decoder_input is not None
+                and isinstance(position_ids, torch.Tensor)
+            ):
+                trace.decoder(position_ids, decoder_input)
             rotary_pos_emb = preproc_output[1]
             if not isinstance(position_ids, torch.Tensor) or not isinstance(
                 rotary_pos_emb,
@@ -1530,7 +1538,7 @@ def _install_gemma4_full_recompute_patch(model_chunks: Sequence[Any]) -> None:
         return original(block, **kwargs)
 
     setattr(dispatch, "_art_gemma4_dispatch", True)
-    transformer_block.checkpointed_forward = dispatch
+    setattr(transformer_block, "checkpointed_forward", dispatch)
 
 
 def _gemma4_checkpointed_forward(

@@ -41,6 +41,43 @@ def _sample(processor, budget, size, offset=1):
     return image, inputs
 
 
+def _check_embedding_scale(model, device):
+    """Exercise the Bridge embedding on checkpoint text and boundary rows."""
+    from megatron.bridge.models.gemma.gemma3_provider import (
+        Gemma3LanguageModelEmbedding,
+    )
+
+    from art.megatron.model_support.gemma4_parity import sampler_embedding_scale
+
+    weights = model.get_input_embeddings().weight[[2, 255999, 258882, 1001]].bfloat16()
+    width = weights.size(-1)
+    # Avoid initializing a process group for four local vocabulary rows.
+    embedding = Gemma3LanguageModelEmbedding.__new__(Gemma3LanguageModelEmbedding)
+    torch.nn.Module.__init__(embedding)
+    embedding.config = SimpleNamespace(
+        hidden_size=width,
+        use_mup=False,
+        fp32_residual_connection=False,
+        sequence_parallel=False,
+    )
+    embedding.word_embeddings = torch.nn.Embedding.from_pretrained(weights)
+    embedding.tokentype_embeddings = None
+    embedding.add_position_embedding = False
+    embedding.reduce_scatter_embeddings = False
+    embedding.embedding_dropout = torch.nn.Identity()
+    ids = torch.arange(4, device=device)[None]
+    original = embedding(input_ids=ids, position_ids=None)
+    with sampler_embedding_scale(embedding):
+        actual = embedding(input_ids=ids, position_ids=None)
+    torch.testing.assert_close(
+        embedding(input_ids=ids, position_ids=None), original, atol=0, rtol=0
+    )
+    scale = torch.tensor(width**0.5, dtype=torch.bfloat16, device=device)
+    reference = (weights.float() * scale.float()).bfloat16()
+    torch.testing.assert_close(actual[:, 0], reference, atol=0, rtol=0)
+    assert not torch.equal(reference, (weights.float() * (width**0.5)).bfloat16())
+
+
 @pytest.mark.parametrize("variant", ["26B-A4B", "31B", "12B", "E4B"])
 @torch.no_grad()
 def test_embeddings(variant):
@@ -56,6 +93,8 @@ def test_embeddings(variant):
     processor = AutoImageProcessor.from_pretrained(name)
     sidecar = load_vision_sidecar(name, device=device)
     assert sidecar is not None
+    if variant in ("26B-A4B", "12B"):
+        _check_embedding_scale(model, device)
     for budget in (70, 280, 560, 1120):
         for size in ((384, 640), (512, 512)):
             image, inputs = _sample(processor, budget, size)
@@ -162,6 +201,9 @@ def test_logits(variant, monkeypatch, request):
     )
     from art.transformers.patches import _preprocess_mask_arguments
 
+    # Each deployment has one geometry. Sharing a Dynamo cache between 31B
+    # and 12B promotes a mask scalar to a SymInt unsupported by FLASH.
+    torch.compiler.reset()
     cp = int(os.environ.get("WORLD_SIZE", 1))
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     torch.cuda.set_device(device)
@@ -212,23 +254,42 @@ def test_logits(variant, monkeypatch, request):
         mm_token_type_ids=types,
     )
 
-    def logits(**vision):
+    def logits(keep=8, **vision):
         return model(
             input_ids=tokens,
             attention_mask=masks,
             mm_token_type_ids=types,
             **vision,
             use_cache=False,
-            logits_to_keep=8,
+            logits_to_keep=keep,
         ).logits.float()
 
     with _ieee_fp32_compute():
+        # Use the row predicting EOI for each image, independently of the
+        # final eight text scores used in the attention comparison.
+        ends = [image.offset + image.num_tokens for image in images]
+        keep = torch.tensor(
+            [e - 1 for e in ends] + list(range(len(ids) - 8, len(ids))), device=device
+        )
         reference = logits(
+            keep=keep if variant == "12B" else 8,
             pixel_values=torch.cat([p.pixel_values for p in pixels]).to(device),
             image_position_ids=torch.cat([p.image_position_ids for p in pixels]).to(
                 device
             ),
         )
+    if variant == "12B":
+        from transformers.generation.logits_process import SuppressTokensLogitsProcessor
+
+        raw = reference[0, :2]
+        suppress = SuppressTokensLogitsProcessor(
+            model.generation_config.suppress_tokens, device=str(device)
+        )
+        masked = suppress(tokens, raw.clone())
+        assert torch.isfinite(raw[:, 258882]).all()
+        assert torch.isneginf(masked[:, 258882]).all()
+        assert torch.equal(raw[:, 1001], masked[:, 1001])
+        reference = reference[:, 2:]
     outputs = SimpleNamespace(pooler_output=tuple(embeddings[i.sha256] for i in images))
     sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
     config = model.config.text_config
@@ -283,3 +344,137 @@ def test_logits(variant, monkeypatch, request):
             )
     assert errors[1] < errors[0]
     assert cosine > 0.999
+
+
+@torch.no_grad()
+def test_unified_adjacent_images():
+    """Reproduce 12B's unequal spans, numbered and reversed, with real HF processing."""
+    from PIL import ImageDraw
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import (
+        Gemma4UnifiedVisionConfig,
+    )
+    from transformers.models.gemma4_unified.image_processing_gemma4_unified import (
+        Gemma4UnifiedImageProcessor,
+    )
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import (
+        Gemma4UnifiedVisionEmbedder,
+    )
+
+    from art.megatron.model_support.gemma4_parity import Gemma4ParityTrace
+    from art.megatron.vision import Gemma4UnifiedVisionSidecar
+    from art.trainer_rank._impl import _build_vision_scatter
+
+    device = torch.device("cpu")
+    # A small projection keeps this regression runnable offline. The same test
+    # accepts a local 12B snapshot with the original vision weights.
+    snapshot = os.environ.get("ART_GEMMA4_UNIFIED_SNAPSHOT")
+    if snapshot:
+        sidecar = load_vision_sidecar(snapshot, device=device)
+        assert isinstance(sidecar, Gemma4UnifiedVisionSidecar)
+    else:
+        cfg = Gemma4UnifiedVisionConfig(mm_embed_dim=16, output_proj_dims=16)
+        text = SimpleNamespace(hidden_size=16, use_bidirectional_attention="vision")
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(37)
+            model = Gemma4UnifiedVisionEmbedder(cfg, cast(Any, text)).eval()
+        sidecar = Gemma4UnifiedVisionSidecar(
+            SimpleNamespace(
+                image_token_id=258880,
+                boi_token_id=255999,
+                eoi_token_id=258882,
+                text_config=text,
+            ),
+            Gemma4UnifiedImageProcessor(),
+            model,
+        )
+    red = Image.new("RGB", (256, 256), "red")
+    blue = Image.new("RGB", (240, 160), "yellow")
+    ImageDraw.Draw(blue).ellipse(
+        (60, 20, 180, 140), fill="blue", outline="black", width=3
+    )
+    events = []
+    trace = Gemma4ParityTrace(events.append, image_cache={})
+    reference = {}
+    for rgb, length in ((red, 256), (blue, 260)):
+        inputs = sidecar.image_processor(
+            images=[rgb], max_soft_tokens=280, return_tensors="pt"
+        )
+        positions = inputs["image_position_ids"]
+        pooled = sidecar.vision_model(
+            inputs["pixel_values"], positions, return_dict=True
+        ).pooler_output
+        # Independent reference strips only the trailing padded patches.
+        assert (positions[0, :length] >= 0).all() and (
+            positions[0, length:] == -1
+        ).all()
+        reference[id(rgb)] = pooled[0, :length].clone()
+
+    for reverse in (False, True):
+        for numbered in (False, True):
+            images = []
+            offset = 4
+            order = (blue, red) if reverse else (red, blue)
+            for rgb in order:
+                buf = io.BytesIO()
+                rgb.save(buf, format="PNG")
+                data = buf.getvalue()
+                length = len(reference[id(rgb)])
+                offset += 5 if numbered else 1  # Optional four-token label and BOI.
+                images.append(
+                    ImageInput(
+                        data,
+                        hashlib.sha256(data).hexdigest(),
+                        length,
+                        offset,
+                        (1, 1, length),
+                    )
+                )
+                offset += length + 1
+            n = offset + 22
+            assert n == (554 if numbered else 546)
+            with trace.capture(torch.nn.Identity(), f"{reverse}/{numbered}"):
+                # One shared prefix and an extra occurrence, encoded only once.
+                embeddings = sidecar.encode_images(
+                    [*images, images[0]],
+                    device=device,
+                    dtype=torch.float32,
+                )
+            spans = packed_image_span_ids([torch.arange(n)], [images], n)
+            assert spans is not None
+            # Exercise the same row mapping as TrainerRank, in nonmonotonic CP order.
+            uids = torch.arange(n).roll(128)
+            scatter = _build_vision_scatter(
+                batch=cast(
+                    Any,
+                    SimpleNamespace(
+                        tokens=torch.zeros(1, n),
+                        segments=[
+                            SimpleNamespace(
+                                sequence_indices=[0], start=0, end=n, packed_start=0
+                            )
+                        ],
+                    ),
+                ),
+                items=[cast(Any, SimpleNamespace(images=images))],
+                vision_embeddings=embeddings,
+                local_token_uids=uids,
+                sequence_parallel=False,
+                tp_size=1,
+                tp_rank=0,
+                device=device,
+            )
+            dst = uids[scatter.dst_rows]
+            assert torch.equal(dst.sort().values, spans[0].nonzero().flatten())
+            actual = scatter.packed_embeddings[scatter.src_rows[dst.argsort()]]
+            expected = torch.cat([reference[id(rgb)] for rgb in order])
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            for i, img in enumerate(images, 1):
+                end = img.offset + img.num_tokens
+                assert (spans[0, img.offset : end] == i).all()
+                assert spans[0, end] == spans[0, img.offset - 1] == 0
+    projects = [e for e in events if e["op"] == "project"]
+    assert len(projects) == 8
+    for i, e in enumerate(projects):
+        assert e["max_abs"] == 0.0 and e["sha256"] == e["recomputed_sha256"]
+        assert e["cache_hit"] == (i >= 2)
+        assert e["previous_sha256"] == (None if i < 2 else e["sha256"])
