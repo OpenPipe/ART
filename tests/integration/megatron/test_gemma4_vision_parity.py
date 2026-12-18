@@ -557,6 +557,76 @@ def test_hopper_vision_query_block_boundaries():
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper global Triton attention",
+)
+@torch.no_grad()
+def test_hopper_global_partial_query_block():
+    """CP8 rank 0 has 212 real rows and 44 padding rows at global layer 5."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    from art.megatron.context_parallel.executor import FlexAttentionKernel
+    from art.megatron.flex_attn.attention import FlexAttentionWrapper
+    from art.megatron.model_support.gemma4_parity import vision_attention_reference
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(1321)
+    n, padded, total = 212, 256, 1696
+
+    def tensor(heads):
+        t = torch.randn(total, 1, heads, 512, device=device, generator=rng)
+        return (t * 0.25).bfloat16().permute(1, 2, 0, 3)
+
+    q, k, v = tensor(16), tensor(1), tensor(1)
+    stage = FlexAttentionKernel(
+        compile_enabled=True, triton_num_stages_2_head_dims=(512,)
+    )
+    dense = FlexAttentionWrapper(triton_num_stages_2_head_dims=(512,))
+
+    def mask(size, queries, keys):
+        def causal(b, h, i, j):
+            return (i >= j) & (i < queries) & (j < keys)
+
+        return create_block_mask(
+            causal, None, None, size, size, device="cuda", BLOCK_SIZE=128
+        )
+
+    def run(m):
+        local = [
+            torch.nn.functional.pad(x[:, :, :n], (0, 0, 0, padded - n)).contiguous()
+            for x in (q, k, v)
+        ]
+        out, lse = stage.run(*local, block_mask=m, scale=1.0, enable_gqa=True)
+        return out[:, :, :n], lse[:, :, :n]
+
+    torch.compiler.reset()
+    try:
+        whole = dense(
+            q, k, v, block_mask=mask(total, total, total), scale=1.0, enable_gqa=True
+        )[:, :, :n]
+        # Change visibility only for the discarded padding queries. Block
+        # [128:256, 0:128] then moves from partial to full. No remote stage
+        # contributes to rank 0 or changes any valid row's causal key set.
+        native, extended = mask(padded, n, n), mask(padded, padded, n)
+        assert native.full_kv_num_blocks is not None
+        assert extended.full_kv_num_blocks is not None
+        assert native.full_kv_num_blocks[0, 0, 1] == 0
+        assert extended.full_kv_num_blocks[0, 0, 1] == 1
+        orig, lse = run(native)
+        aligned, other_lse = run(extended)
+        ref = vision_attention_reference(
+            q[:, :, :n], k[:, :, :n], v[:, :, :n], block_mask=native, scale=1.0
+        )
+        assert torch.equal(orig[:, :, :128], whole[:, :, :128])
+        assert torch.equal(aligned, whole)
+        torch.testing.assert_close(lse, other_lse, atol=2e-5, rtol=0)
+        for out in (orig, aligned):
+            assert (out.float() - ref).square().mean().sqrt() < 0.002
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="Hopper FLASH sliding attention",
 )
 def test_hopper_moe_image_backward_repeats_with_matching_forward():
