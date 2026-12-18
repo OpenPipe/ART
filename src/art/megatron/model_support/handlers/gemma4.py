@@ -1510,6 +1510,9 @@ def _install_gemma4_preprocess_patch(model_chunks: Sequence[Any]) -> None:
                     position_ids=position_ids,
                 ),
             )
+            if trace is not None:
+                trace.tensor("rotary.local", preproc_output[1][0])
+                trace.tensor("rotary.global", preproc_output[1][1])
             return tuple(preproc_output)
 
         setattr(gpt_module, "_preprocess", preprocess_hook)

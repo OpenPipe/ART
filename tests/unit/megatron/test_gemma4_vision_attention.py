@@ -10,6 +10,8 @@ from art.megatron.model_support.gemma4_parity import (
     Gemma4ParityTrace,
     active_trace,
     compare_prompt_scores,
+    expert_combine_reference,
+    restore_packed_rows,
     rms_norm_probe,
 )
 
@@ -252,6 +254,58 @@ def test_norm_probe_distinguishes_cast_order():
     assert b["fp32"]["max_abs"] == (once - twice).abs().max().item()
 
 
+def test_expert_combine_rounding_on_first_bonnie_row():
+    # H200, 26B-A4B layer 0, row 0, channel 0. The same eight weighted
+    # expert outputs entered both combines with the CP layout held fixed.
+    ids = torch.tensor([[19, 46, 54, 58, 79, 84, 102, 114]])
+    weighted = torch.tensor(
+        [
+            -0.01220703125,
+            0.009765625,
+            0.03564453125,
+            -0.006988525390625,
+            -0.259765625,
+            -0.000881195068359375,
+            0.2177734375,
+            -0.00677490234375,
+        ],
+        dtype=torch.bfloat16,
+    ).view(1, 8, 1)
+    reference, ep1 = expert_combine_reference(weighted, ids, experts_per_rank=128)
+    other, ep4 = expert_combine_reference(weighted, ids, experts_per_rank=32)
+    assert other.item() == reference.item() == -0.023433685302734375
+    assert ep1.item() == reference.bfloat16().item() == -0.0234375
+    assert ep4.item() == -0.022705078125
+    with pytest.raises(ValueError, match="one expert ID"):
+        expert_combine_reference(weighted, ids[:, :-1], experts_per_rank=32)
+
+
+def test_expert_trace_preserves_dispatch_keys_and_autograd():
+    class Experts(torch.nn.Module):
+        def forward(self, hidden, counts, probabilities):
+            return hidden * probabilities[:, None], None
+
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    experts = Experts()
+    layer.mlp.add_module("experts", experts)
+    hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    probabilities = torch.tensor([0.25, 0.75])
+    tensors = {}
+    trace = Gemma4ParityTrace(lambda _: None, tensor_sink=tensors.__setitem__)
+    with trace.capture(torch.nn.Sequential(layer), "ep"):
+        weighted, _ = experts(hidden, [0, 2], probabilities)
+    prefix = "0.mlp.experts."
+    assert torch.equal(tensors[prefix + "input"], hidden)
+    assert tensors[prefix + "counts"].tolist() == [0, 2]
+    assert torch.equal(tensors[prefix + "probs"], probabilities)
+    assert torch.equal(tensors[prefix + "weighted"], weighted)
+    assert all(not t.requires_grad for t in tensors.values())
+    assert not experts._forward_hooks
+    weighted.sum().backward()
+    torch.testing.assert_close(hidden.grad, probabilities[:, None].expand_as(hidden))
+
+
 def test_route_trace_uses_actual_dispatch_and_restores_on_error():
     class Router(torch.nn.Module):
         def gating(self, x):
@@ -274,7 +328,8 @@ def test_route_trace_uses_actual_dispatch_and_restores_on_error():
     logits = torch.arange(9.0)[None].repeat(2, 1)
     logits[1, 0] = 1.5
     events = []
-    trace = Gemma4ParityTrace(events.append)
+    tensors = {}
+    trace = Gemma4ParityTrace(events.append, tensor_sink=tensors.__setitem__)
     expected = router(logits)
     replay = router.routing
     with pytest.raises(RuntimeError, match="abort"):
@@ -289,6 +344,8 @@ def test_route_trace_uses_actual_dispatch_and_restores_on_error():
     assert "gating" not in vars(router)
     assert not router._forward_hooks
     assert not norm._forward_hooks
+    assert torch.equal(tensors["0.router.logits"], logits)
+    assert torch.equal(tensors["0.router.probs"], expected[0])
     assert events[0]["fp32"]["max_abs"] == 0
     assert events[1]["agrees"] == [True, False]
     assert events[1]["margin"] == [1.0, 0.5]
@@ -321,6 +378,50 @@ def test_trace_hashes_image_boundaries():
             layer.core_attention(q, q, q, attention_bias=state)
     first, second, again = [e["mask_sha256"] for e in events]
     assert first == again and first != second
+
+
+def test_cross_rank_parity_uses_packed_rows_not_rotary_positions():
+    class Attention(torch.nn.Module):
+        art_sliding_window = 1024
+
+        def forward(self, q, k, v, attention_bias):
+            return v
+
+    model = torch.nn.Module()
+    attention = Attention()
+    model.add_module("core_attention", attention)
+    model = torch.nn.Sequential(model)
+    sink = {}
+    trace = Gemma4ParityTrace(
+        lambda _: None, tensor_sink=lambda name, t: sink.update({name: t.clone()})
+    )
+    layout = SimpleNamespace(
+        ownership_ranges_by_rank=(((0, 1, 0), (4, 6, 1)), ((1, 4, 0),))
+    )
+    # Two sibling branches can contain the same positions. Only the packed
+    # indices, including the non-contiguous ownership of rank 0, are unique.
+    positions = torch.tensor([0, 1, 2, 3, 2, 3])
+    inputs = torch.arange(12.0).view(6, 1, 1, 2).requires_grad_()
+    shards = []
+    for rank, order in enumerate(([0, 4, 5, 0], [1, 2, 3])):
+        bias = SimpleNamespace(
+            rank_plan=SimpleNamespace(rank=rank, token_layout_index=layout),
+            execution_cache=SimpleNamespace(block_masks={}),
+        )
+        local = inputs[order]
+        with trace.capture(model, "packed"):
+            trace.decoder(positions[order][None], local)
+            attention(local, local, local, attention_bias=bias)
+        assert not sink["0.core_attention.v"].requires_grad
+        assert torch.equal(sink["0.core_attention.v"], sink["0.core_attention"])
+        shards.append((sink["packed_rows"], sink["0.core_attention"]))
+    assert shards[0][0].tolist() == [0, 4, 5, -1]
+    assert torch.equal(restore_packed_rows(shards[::-1], row_count=6), inputs)
+    for bad in (shards[:1], [shards[0], shards[0]], [(positions, inputs)]):
+        with pytest.raises(ValueError, match="exactly once"):
+            restore_packed_rows(bad, row_count=6)
+    with pytest.raises(ValueError, match="one int64"):
+        restore_packed_rows([(positions[:2], inputs)], row_count=6)
 
 
 def test_vision_precision_restores_operator_state():
