@@ -20,6 +20,7 @@ import torch
 
 from art.megatron import lora as art_lora
 from art.megatron.lora import LoraLayout, SelfAttentionLinearProjLoRA
+from art.megatron.model_support.gemma4_parity import active_trace
 from art.megatron.model_support.handlers.default_dense import (
     DefaultDenseHandler,
     DefaultMoeHandler,
@@ -1483,6 +1484,13 @@ def _install_gemma4_preprocess_patch(model_chunks: Sequence[Any]) -> None:
                 and decoder_input.is_leaf
             ):
                 decoder_input.requires_grad_(True)
+            trace = None if torch.compiler.is_compiling() else active_trace()
+            if (
+                trace is not None
+                and decoder_input is not None
+                and isinstance(position_ids, torch.Tensor)
+            ):
+                trace.decoder(position_ids, decoder_input)
             rotary_pos_emb = preproc_output[1]
             if not isinstance(position_ids, torch.Tensor) or not isinstance(
                 rotary_pos_emb,
@@ -1502,6 +1510,9 @@ def _install_gemma4_preprocess_patch(model_chunks: Sequence[Any]) -> None:
                     position_ids=position_ids,
                 ),
             )
+            if trace is not None:
+                trace.tensor("rotary.local", preproc_output[1][0])
+                trace.tensor("rotary.global", preproc_output[1][1])
             return tuple(preproc_output)
 
         setattr(gpt_module, "_preprocess", preprocess_hook)
@@ -1530,7 +1541,7 @@ def _install_gemma4_full_recompute_patch(model_chunks: Sequence[Any]) -> None:
         return original(block, **kwargs)
 
     setattr(dispatch, "_art_gemma4_dispatch", True)
-    transformer_block.checkpointed_forward = dispatch
+    setattr(transformer_block, "checkpointed_forward", dispatch)
 
 
 def _gemma4_checkpointed_forward(
@@ -1709,6 +1720,75 @@ def _install_gemma4_flex_core_attention_wrapper(provider: Any) -> None:
     provider.art_flex_core_attention_wrapper = _wrapper
 
 
+def _mark_vision_sequence_lengths(
+    _module: torch.nn.Module, args: tuple[torch.Tensor, ...]
+) -> None:
+    # The gathered CP vision path passes fresh [B, H, S, D] views. On SM10x
+    # Triton, a cold, aligned length selects IS_DIVISIBLE=True. After a shape
+    # change Dynamo instead lowers the same inputs with bounds checks. The two
+    # paths round differently. Request the variable-length path from call one.
+    if torch.compiler.is_compiling():
+        return
+    q, k, v = args
+    if (
+        q.is_cuda
+        and q.size(-1) == 256
+        and torch.cuda.get_device_capability(q.device)[0] == 10
+    ):
+        for tensor in (q, k, v):
+            torch._dynamo.maybe_mark_dynamic(tensor, 2)
+
+
+@lru_cache(maxsize=1)
+def _gemma4_flash_with_triton_backward() -> Any:
+    from art.megatron.flex_attn.compiled import _flex_attention_with_options
+    from art.megatron.flex_attn.flash_dlse_patch import (
+        SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY,
+    )
+
+    # Use ART's existing lowering to convert the saved FLASH LSE for Triton.
+    # Include the choice in the compiled graph's options so a cached default
+    # backward cannot be reused. Do not change any global backend settings.
+    options = {"BACKEND": "FLASH", SHORT_DETERMINISTIC_BACKWARD_OPTION_KEY: True}
+    return torch.compile(_flex_attention_with_options(cast(Any, options)))
+
+
+class _Gemma4SlidingAttention(torch.nn.Module):
+    """Keep the usual forward and avoid the non-deterministic SM90 dQ sum."""
+
+    def __init__(self, dense: torch.nn.Module) -> None:
+        super().__init__()
+        self.dense = dense
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        from art.megatron.flex_attn.compiled import flex_backend_for_head_dims
+
+        if (
+            torch.is_grad_enabled()
+            and q.requires_grad
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and q.size(-1) == v.size(-1) == 256
+            and kwargs.get("softmax_offset") is None
+            and torch.cuda.get_device_capability(q.device)[0] == 9
+            and flex_backend_for_head_dims(
+                head_dim=256, head_dim_v=256, device=q.device
+            )
+            == "FLASH"
+        ):
+            return _gemma4_flash_with_triton_backward()(
+                q,
+                k,
+                v,
+                block_mask=kwargs["block_mask"],
+                scale=kwargs["scale"],
+                enable_gqa=kwargs["enable_gqa"],
+            )
+        return self.dense(q, k, v, **kwargs)
+
+
 def _gemma4_flex_core_attention_wrapper(
     provider: Any, base_cls: type[Any]
 ) -> type[Any]:
@@ -1730,6 +1810,22 @@ def _gemma4_flex_core_attention_wrapper(
                 provider,
                 layer_number,
             )
+
+            # The single-rank MoE trainer uses dense FlexAttention. In a
+            # 608-token image replay the first unstable derivative is the
+            # last sliding layer's dQ, even within one warmed adapter slot.
+            if (
+                self.art_sliding_window is not None
+                and getattr(provider, "num_moe_experts", None)
+                and hasattr(self, "flex_attention")
+            ):
+                self.flex_attention = _Gemma4SlidingAttention(self.flex_attention)
+
+            # Only CP sliding attention with images calls the dense kernel.
+            if self.art_sliding_window is not None and hasattr(self, "dense_kernel"):
+                self.dense_kernel.register_forward_pre_hook(
+                    _mark_vision_sequence_lengths
+                )
 
         if _context_parallel_world_size(provider) == 1:
             # FLASH cannot lower symbolic mask captures. Keep the window static
