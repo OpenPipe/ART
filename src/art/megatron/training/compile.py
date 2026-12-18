@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch._dynamo import config as dynamo_config
 
 from art.megatron.compile_workarounds import (
+    _disable,
     _isolate_moe_compile_cache,
     install_torch_compile_workarounds,
 )
@@ -85,6 +87,25 @@ def _gemma4_fast_gelu(x: torch.Tensor) -> torch.Tensor:
     from megatron.core.activations import fast_gelu
 
     return fast_gelu(x)
+
+
+def _preserve_gemma4_mlp_precision(mlp: torch.nn.Module) -> None:
+    """Preserve MCore's standalone rounding in dense and both expert paths."""
+    from megatron.core.activations import fast_gelu
+
+    # With fixed top-k replay, inlining the grouped expert forward changes
+    # adapter gradients even when every logit agrees. Keep this boundary
+    # local to the routed experts. The shared path can still be compiled.
+    experts = getattr(mlp, "experts", None)
+    if experts is not None:
+        experts.forward = _disable(experts.forward)
+
+    # Grouped and shared experts cache the function at construction. Updating
+    # just the config misses those call sites in forward and recomputation.
+    for module in mlp.modules():
+        for obj in (module, getattr(module, "config", None)):
+            if getattr(obj, "activation_func", None) is fast_gelu:
+                setattr(obj, "activation_func", _gemma4_fast_gelu)
 
 
 def _compile_transformer_layers(
@@ -167,23 +188,28 @@ def configure_training_compile(
         from art.megatron.training.model_chunks import unwrap_language_model
 
         compile_kwargs["backend"] = gemma4_backend
+        if (
+            transformer_layers_compiled
+            and handler_key == "gemma4_edge"
+            and sys.version_info >= (3, 12)
+            and torch.__version__.startswith("2.11.")
+        ):
+            # CPython dict watchers in 2.11 can outlive the Edge module tree.
+            # On teardown, dict_recursive_tag_watch_callback then aborts in
+            # GuardManager::unwatch_all_saved_dict_pointers. Use ordinary
+            # guards for this worker, including backward and MLP compilation.
+            _DYNAMO_CONFIG.use_recursive_dict_tags_for_guards = False
         for chunk in model:
             decoder = unwrap_language_model(chunk).decoder
             # Flex is independently compiled, even under the layer rollback.
             # Keep its CP1 reductions identical on cold and warm invocations.
             if transformer_layers_compiled or decoder.config.context_parallel_size == 1:
-                from megatron.core.activations import fast_gelu
-
                 for layer in decoder.layers:
                     install_gemma4_attention_boundary(
                         layer.self_attention.core_attention
                     )
-                    if (
-                        transformer_layers_compiled
-                        and handler_key == "gemma4_dense"
-                        and layer.mlp.config.activation_func is fast_gelu
-                    ):
-                        layer.mlp.config.activation_func = _gemma4_fast_gelu
+                    if transformer_layers_compiled and handler_key != "gemma4_edge":
+                        _preserve_gemma4_mlp_precision(layer.mlp)
             install_gemma4_checkpoint(
                 decoder,
                 edge=handler_key == "gemma4_edge",

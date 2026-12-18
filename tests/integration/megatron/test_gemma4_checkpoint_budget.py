@@ -53,8 +53,22 @@ def _inputs(model, bundle, lengths, tokens=None):
     from tests.integration.megatron.test_gemma4_edge_parity import _inputs as packed
 
     inputs, selection = packed(bundle, lengths, 128, tokens=tokens)
-    if bundle.handler.key == "gemma4_dense":
+    if bundle.handler.key in {"gemma4_dense", "gemma4_moe"}:
         bias = inputs.pop("extra_block_kwargs")["attention_bias"]
+        if bundle.handler.key == "gemma4_moe":
+            from art.megatron.train import (
+                _ensure_hybridep_capacity,
+                _set_hybridep_token_count,
+            )
+
+            rows = max(bias.rank_plan.token_layout_index.token_counts_by_rank)
+            _ensure_hybridep_capacity(
+                bundle,
+                packed_sequence_length=sum(lengths),
+                context_parallel_size=dist.get_world_size(),
+                required_capacity=rows,
+            )
+            _set_hybridep_token_count(rows)
         if dist.get_world_size() == 1:
             from art.megatron.prefix_tree_state import create_prefix_tree_state
 
@@ -68,6 +82,30 @@ def _inputs(model, bundle, lengths, tokens=None):
             )
         inputs.update(bundle.handler.get_forward_kwargs(model, attention_bias=bias))
     return inputs, selection
+
+
+@torch.no_grad()
+def _replay_routes(model, bundle, lengths, path, *, record):
+    """Record the eager top-k once per rank and vector, outside the timer."""
+    from megatron.core.transformer.moe.router_replay import (
+        RouterReplay,
+        RouterReplayAction,
+    )
+
+    from art.megatron.selective_lm_head import forward_token_logits
+
+    RouterReplay.clear_global_indices()
+    if record:
+        inputs, selection = _inputs(model, bundle, lengths)
+        RouterReplay.set_global_router_replay_action(RouterReplayAction.RECORD)
+        forward_token_logits(model, selection=selection, forward_kwargs=inputs)
+        indices = RouterReplay.get_recorded_data()
+        assert len(indices) == len(model.decoder.layers)
+        torch.save([x.cpu() for x in indices], path)
+        RouterReplay.clear_global_indices()
+    routes = torch.load(path, weights_only=True, map_location="cuda")
+    RouterReplay.set_replay_data(routes)
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
 
 
 def _rollout_inputs(model, bundle, lengths, rollout):
@@ -218,15 +256,16 @@ def _rollout_metrics(logits, ref, labels, aligned):
 
 def _fill_pool(model, slots: int, hot: int, slot_bytes: int, gradient_bytes: int):
     """Populate r32 slots and hold the remaining trainer budgets through backward."""
-    from art.megatron.lora import LoRA, LoRASlotRef
+    from art.megatron.lora import LoRA, LoRASlotRef, lora_factor_view
 
     sites = [m for m in model.modules() if isinstance(m, LoRA)]
     assert 0 < hot <= slots and sites and slot_bytes > 0 and gradient_bytes > 0
     # Original parameters are the active slot.
     for site in sites:
         weights = {
-            site._expected_weight_keys("lora_A")[0]: site.A_T.detach().T,
-            site._expected_weight_keys("lora_B")[0]: site.B_T.detach().T,
+            key: lora_factor_view(factor.detach(), i if site.is_expert else None).T
+            for suffix, factor in (("lora_A", site.A_T), ("lora_B", site.B_T))
+            for i, key in enumerate(site._expected_weight_keys(suffix))
         }
         for i in range(1, slots):
             assert site.load_lora_slot(
@@ -414,8 +453,8 @@ def _run(
     rollout: Path | None,
     rollout_counts: list[int] | None,
 ):
-    from art.megatron.lora import LoRA
-    from art.megatron.provider import get_provider_bundle
+    from art.megatron.lora import LoRA, LoraLayout
+    from art.megatron.provider import finalize_provider_bundle, prepare_provider_bundle
     from art.megatron.training.compile import configure_training_compile
     from art.megatron.training.model_chunks import unwrap_language_model
     from tests.integration.megatron.test_gemma4_edge_parity import _perturb
@@ -424,8 +463,19 @@ def _run(
     cp, rank = dist.get_world_size(), dist.get_rank()
     os.environ["ART_MEGATRON_CONTEXT_PARALLEL_SIZE"] = str(cp)
     os.environ["ART_GEMMA4_SELECTIVE_AC"] = "1" if stress else "0"
-    bundle = get_provider_bundle(f"google/gemma-4-{size}-it")
+    moe = size == "26B-A4B"
+    if moe:
+        assert cp == 4 and not rollout, "Use CP4 and fixed routes for 26B-A4B"
+        os.environ["ART_MEGATRON_EXPERT_MODEL_PARALLEL_SIZE"] = str(cp)
+    bundle = prepare_provider_bundle(f"google/gemma-4-{size}-it")
     provider = bundle.provider
+    layout = None
+    if moe:
+        layout = LoraLayout(expert="shared_outer")
+        provider._art_lora_layout = layout
+        provider.moe_router_fusion = False
+        provider.moe_enable_routing_replay = not stress
+    finalize_provider_bundle(bundle)
     chunks = provider.provide_distributed_model(
         wrap_with_ddp=False, init_model_with_meta_device=True
     )
@@ -436,10 +486,13 @@ def _run(
         target_modules=list(bundle.spec.default_target_modules),
         rank=32,
         alpha=32,
+        **({"lora_layout": layout} if layout is not None else {}),
     )
     bundle.handler.install_preprocess_patch(chunks)
     adapters = {n: m for n, m in model.named_modules() if isinstance(m, LoRA)}
     _perturb(adapters)
+    if moe:
+        bundle.handler.zero_internal_padding_params(chunks)
     sample = None
     if rollout:
         if rollout.suffix == ".pt":
@@ -487,7 +540,9 @@ def _run(
         if selective:
             os.environ["ART_GEMMA4_SELECTIVE_AC"] = "1"
             install_gemma4_checkpoint(
-                model.decoder, edge=size == "E4B", compile_mlp=compiled
+                model.decoder,
+                edge=bundle.handler.key == "gemma4_edge",
+                compile_mlp=compiled,
             )
         prefix = f"{size}-{cp}-{int(compiled)}-{int(selective)}"
         fixed = (
@@ -521,6 +576,19 @@ def _run(
                 for i, v in enumerate(([8177, 8831], [19577, 17813, 20610]))
             )
         for phase, lengths, rep in batches:
+            if moe and not graphs and phase in {"warm", "fixed"} and lengths in fixed:
+                _replay_routes(
+                    model,
+                    bundle,
+                    lengths,
+                    directory / f"routes-{rank}-{sum(lengths)}.pt",
+                    record=not (compiled or selective) and phase == "warm",
+                )
+            elif moe:
+                from megatron.core.transformer.moe.router_replay import RouterReplay
+
+                RouterReplay.clear_global_indices()
+                RouterReplay.clear_global_router_replay_action()
             ref = (
                 directory
                 / f"{size}-{cp}-{rank}-{sum(lengths)}-{'rl' if rollout else 'probe'}.pt"
@@ -659,7 +727,7 @@ def test_vision_compact_backward(monkeypatch, request):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("size", ["E4B", "12B"])
+@pytest.mark.parametrize("size", ["E2B", "E4B", "12B"])
 def test_gemma4_checkpoint_budget(tmp_path, size):
     import subprocess
     import sys
@@ -695,7 +763,7 @@ if __name__ == "__main__":
     import pynvml  # ty: ignore[unresolved-import]  # CUDA runtime only
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("size", choices=("E4B", "12B"))
+    parser.add_argument("size", choices=("E2B", "E4B", "12B", "26B-A4B"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--unseen", action="store_true")
     parser.add_argument("--graphs", action="store_true")

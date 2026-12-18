@@ -123,7 +123,13 @@ class Gemma4Checkpoint:
             gather = (
                 self.cp * kv if self.cp > 1 and window is not None and not ple else 0
             )
-            self.text_costs.append(base)
+            # Dense text retains the residual and normalization inputs plus
+            # BF16 QKV before/after rotation and attention. Charge four FP32
+            # hidden widths and three BF16 projection widths. On 12B CP4
+            # this is 108–114 KiB/token/layer vs 48–73 KiB incremental peak.
+            # Keep the larger charge for vision, Edge and routed layers.
+            text = 4 * 4 * hidden + 2 * 3 * (q + kv) if bf16_dense else base
+            self.text_costs.append(text)
             self.costs.append(base + 4 * gather)
         self.order = global_layers + sliding_layers
         self.baseline_per_token += max(self.costs) + 16 * cfg.ffn_hidden_size

@@ -115,8 +115,10 @@ def test_dense_budget_charges_gather_only_for_vision(monkeypatch):
     decoder.config.per_layer_embed_dim = 0
     decoder.config.params_dtype = torch.bfloat16
     ctrl = ac.Gemma4Checkpoint(decoder, ac.Gemma4Budget(0, 0, 0))
-    assert ctrl.costs[1] == ctrl.text_costs[1]
-    assert ctrl.costs[0] - ctrl.text_costs[0] == 4 * 4 * (2 * 256 * 2)
+    assert ctrl.text_costs[1] == 4 * 4 * 2560 + 2 * 3 * (8 + 2 * 2) * 512
+    assert ctrl.costs[1] == 4 * 6 * 2560 + 2 * 4 * (8 + 2 * 2) * 512
+    conservative = 4 * 6 * 2560 + 2 * 4 * (8 + 2 * 2) * 256
+    assert ctrl.costs[0] - conservative == 4 * 4 * (2 * 256 * 2)
     total = 140 << 30
     n = 8192
     free = (
@@ -223,6 +225,64 @@ def test_replay_drops_only_inactive_mlp_manager(monkeypatch, offload):
         layer._forward_mlp(x).sum().backward()
     assert calls == [True]
     torch.testing.assert_close(x.grad, x.cos())
+
+
+@pytest.mark.parametrize(
+    "key,disabled,recursive",
+    [
+        ("gemma4_edge", False, False),
+        ("gemma4_edge", True, True),
+        ("gemma4_dense", False, True),
+    ],
+)
+def test_edge_guard_workaround_only_applies_when_compiled(
+    monkeypatch, key, disabled, recursive
+):
+    pytest.importorskip("megatron.core")
+    from art.megatron.training import compile as compiler
+
+    policy = SimpleNamespace(use_recursive_dict_tags_for_guards=True)
+    monkeypatch.setattr(compiler, "_DYNAMO_CONFIG", policy)
+    monkeypatch.setattr(compiler, "_configure_dynamo", lambda: None)
+    monkeypatch.setattr(compiler, "sys", SimpleNamespace(version_info=(3, 12)))
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu128")
+    monkeypatch.setenv("ART_DISABLE_MEGATRON_COMPILE", str(int(disabled)))
+    cfg = SimpleNamespace(disable_compile=False, flags=(), unconditional_flags=())
+    handler = SimpleNamespace(key=key, compile_workaround_config=lambda _: cfg)
+    bundle: Any = SimpleNamespace(handler=handler)
+    assert (
+        compiler.configure_training_compile(
+            model=[], provider=None, provider_bundle=bundle
+        )
+        is not disabled
+    )
+    assert policy.use_recursive_dict_tags_for_guards is recursive
+
+
+def test_preserve_fast_gelu_in_grouped_and_shared_experts():
+    pytest.importorskip("megatron.core")
+    from megatron.core.activations import fast_gelu
+
+    from art.megatron.training import compile as compiler
+
+    mlp = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+    config = SimpleNamespace(activation_func=fast_gelu)
+    for expert in mlp[:2]:
+        setattr(expert, "config", config)
+        setattr(expert, "activation_func", fast_gelu)
+    setattr(mlp[2], "activation_func", torch.nn.functional.silu)
+    routed = torch.nn.Identity()
+    mlp.add_module("experts", routed)
+    compiler._preserve_gemma4_mlp_precision(mlp)
+    boundary = routed.forward
+    compiler._preserve_gemma4_mlp_precision(mlp)
+    assert getattr(boundary, "__art_compile_disabled__", False)
+    assert routed.forward is boundary
+    assert not getattr(mlp[0].forward, "__art_compile_disabled__", False)
+    assert config.activation_func is compiler._gemma4_fast_gelu
+    for expert in mlp[:2]:
+        assert getattr(expert, "activation_func") is compiler._gemma4_fast_gelu
+    assert getattr(mlp[2], "activation_func") is torch.nn.functional.silu
 
 
 def test_precision_boundaries_cover_forward_and_backward(monkeypatch):
