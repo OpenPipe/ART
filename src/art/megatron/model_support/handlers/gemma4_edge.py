@@ -42,6 +42,10 @@ from art.megatron.model_support.spec import (
     FlexAttentionCompileCrashConfig,
     LayerFamilyInstance,
 )
+from art.megatron.training.gemma4_checkpoint import (
+    activate_gemma4_plan,
+    supports_gemma4_ac,
+)
 from art.megatron.training.model_chunks import unwrap_language_model
 
 
@@ -205,7 +209,7 @@ def _edge_decoder_forward(
     rotary_pos_emb: tuple[tuple[Tensor, Tensor], Tensor],
     **kwargs: Any,
 ) -> Tensor:
-    kwargs["rotary_pos_emb"], per_layer_inputs = rotary_pos_emb
+    angles, per_layer_inputs = rotary_pos_emb
     recompute = (
         torch.is_grad_enabled()
         and block.training
@@ -216,13 +220,31 @@ def _edge_decoder_forward(
     # The first checkpoint needs a grad input even with a frozen embedding.
     if recompute and not hidden_states.requires_grad:
         hidden_states = hidden_states.detach().requires_grad_()
+    controller = getattr(block, "_art_gemma4_checkpoint", None)
+    plan = (
+        controller.resolve(hidden_states)
+        if recompute and controller and supports_gemma4_ac(block)
+        else None
+    )
     shared: dict[int, tuple[Tensor, ...]] = {}
-    for layer in block.layers:
+    for index, layer in enumerate(block.layers):
         attn = layer.self_attention
         kv = shared[attn.kv_shared_layer_index] if attn.is_kv_shared_layer else ()
         args = (hidden_states, _gemma4_layer_input(per_layer_inputs, layer), *kv)
-        run = partial(_run_layer, layer=layer, **kwargs)
-        if recompute:
+        # Bridge indexes a Python list by layer_number when passed both
+        # tables, specializing the graph on every physical layer.
+        rotary = (
+            angles[0 if attn.is_gemma4_sliding_layer else 1]
+            if hasattr(attn, "is_gemma4_sliding_layer")
+            else angles
+        )
+        run = partial(_run_layer, layer=layer, rotary_pos_emb=rotary, **kwargs)
+        if plan is not None and plan.layer_specs[index].mode != "full":
+            # Keep the ordinary PLE and owner/consumer edges in autograd.
+            # The MLP checkpoint never needs to look up a mutable KV source.
+            with activate_gemma4_plan(plan):
+                result = run(*args)
+        elif recompute:
             result = torch.utils.checkpoint.checkpoint(run, *args, use_reentrant=True)
         else:
             result = run(*args)

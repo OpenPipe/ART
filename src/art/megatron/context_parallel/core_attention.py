@@ -8,6 +8,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import divide
+import numpy as np
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask
@@ -29,6 +30,36 @@ from .types import (
     FlexMaskSpec,
     TokenRange,
 )
+
+
+def _vision_key_indices(
+    keys: Tensor,
+    queries: Tensor,
+    positions: np.ndarray,
+    window: int,
+    block_size: int,
+) -> Tensor | None:
+    """Drop only whole KV blocks unreachable by *any* local query.
+
+    Both the causal and same-image branches require |q_pos-k_pos| < window.
+    Use logical positions, not offsets in the packed row. Repeated positions
+    on other branches can only keep extra keys. Preserve rank-major order and
+    tile boundaries for the existing Flex reductions and CP reduce-scatter.
+    """
+    q = queries.detach().cpu().flatten().numpy()
+    q_pos = np.sort(positions[q[q >= 0]])
+    if not q_pos.size:
+        return None
+    k = keys.numpy()
+    k_pos = positions[k]
+    lo = np.searchsorted(q_pos, k_pos - window, side="right")
+    hi = np.searchsorted(q_pos, k_pos + window, side="left")
+    keep = (k >= 0) & (lo < hi)
+    blocks = np.logical_or.reduceat(keep, np.arange(0, k.size, block_size))
+    # Avoid an extra copy for short or densely interleaved packs.
+    if not blocks.any() or blocks.sum() * block_size * 2 > k.size:
+        return None
+    return torch.from_numpy(np.flatnonzero(blocks.repeat(block_size)[: k.size]))
 
 
 def prepare_vision_sliding_masks(
@@ -56,11 +87,25 @@ def prepare_vision_sliding_masks(
         image_span_id=image_span_id[0],
     )
     q_len = local_positions.numel()
-    k_len = keys.numel()
     for variant in state.block_mask_variants:
         window = variant.sliding_window
         if window is None:
             continue
+        assert context.input_pos_np is not None
+        columns = keys.flatten()
+        indices = _vision_key_indices(
+            columns,
+            local_positions,
+            context.input_pos_np,
+            window,
+            variant.block_size[1],
+        )
+        cache = state.execution_cache.k_align_index_tensors
+        cache.pop(("vision", window), None)
+        if indices is not None:
+            columns = columns.index_select(0, indices)
+            cache["vision", window] = indices.to(device)
+        k_len = columns.numel()
         spec = FlexMaskSpec(
             q_len=q_len,
             k_len=k_len,
@@ -71,7 +116,7 @@ def prepare_vision_sliding_masks(
                 ),
             ),
             exact_mask=ExactMaskMetadata(
-                local_positions.flatten(), keys.flatten(), f"vision:{window}"
+                local_positions.flatten(), columns, f"vision:{window}"
             ),
         )
         state.execution_cache.block_masks["vision", window] = (
@@ -85,7 +130,9 @@ def prepare_vision_sliding_masks(
         )
 
 
-def _gather_vision_kv(tensor: Tensor, state: ArtContextParallelState) -> Tensor:
+def _gather_vision_kv(
+    tensor: Tensor, state: ArtContextParallelState, indices: Tensor | None
+) -> Tensor:
     from torch.distributed._functional_collectives import (
         all_gather_tensor_autograd,
         wait_tensor,
@@ -94,13 +141,16 @@ def _gather_vision_kv(tensor: Tensor, state: ArtContextParallelState) -> Tensor:
     counts = state.rank_plan.token_layout_index.token_counts_by_rank
     valid = counts[state.rank_plan.rank]
     # Strip local TP padding, then pad to a common collective size.
-    padded = torch.nn.functional.pad(
-        tensor[:valid], (0, 0, 0, 0, 0, 0, 0, max(counts) - valid)
-    )
+    padded = tensor[:valid]
+    if (pad := max(counts) - valid) > 0:
+        padded = torch.nn.functional.pad(padded, (0, 0, 0, 0, 0, 0, 0, pad))
     # Resolve the async wrapper before entering the compiled FlexAttention graph.
-    return wait_tensor(
+    gathered = wait_tensor(
         all_gather_tensor_autograd(padded.contiguous(), 0, state.cp_group)
     )
+    # index_select saves only indices, so the full gather dies before V is
+    # gathered. Its backward restores zero rows before the CP reduce-scatter.
+    return gathered if indices is None else gathered.index_select(0, indices)
 
 
 class ArtContextParallelCoreAttention(torch.nn.Module):
@@ -174,8 +224,11 @@ class ArtContextParallelCoreAttention(torch.nn.Module):
                 ("vision", window)
             )
             if vision_mask is not None:
-                key = _gather_vision_kv(key, attention_bias)
-                value = _gather_vision_kv(value, attention_bias)
+                indices = attention_bias.execution_cache.k_align_index_tensors.get(
+                    ("vision", window)
+                )
+                key = _gather_vision_kv(key, attention_bias, indices)
+                value = _gather_vision_kv(value, attention_bias, indices)
                 attention_bias = vision_mask
 
         if isinstance(attention_bias, ArtContextParallelState):

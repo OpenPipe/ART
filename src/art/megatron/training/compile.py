@@ -122,6 +122,14 @@ def configure_training_compile(
     transformer_layers_compiled = (
         enabled and not compile_workaround_config.disable_compile
     )
+    handler_key = getattr(provider_bundle.handler, "key", None)
+    if handler_key in {"gemma4_dense", "gemma4_moe", "gemma4_edge"}:
+        from art.megatron.training.gemma4_checkpoint import install_gemma4_checkpoint
+        from art.megatron.training.model_chunks import unwrap_language_model
+
+        for chunk in model:
+            decoder = unwrap_language_model(chunk).decoder
+            install_gemma4_checkpoint(decoder, edge=handler_key == "gemma4_edge")
     if transformer_layers_compiled:
         _configure_dynamo()
         for chunk in model:
