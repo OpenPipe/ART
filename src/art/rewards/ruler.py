@@ -94,6 +94,7 @@ async def ruler(
     tools: art.Tools | None = None,
     *,
     debug: bool = False,
+    trajectory_tools: list[art.Tools | None] | None = None,
 ) -> list[TrajectoryScore]:
     """Core RULER implementation that scores a list of message trajectories.
 
@@ -123,6 +124,8 @@ async def ruler(
         rubric: The grading rubric. The default rubric works well for most tasks.
         tools: Optional list of tool definitions available to the agent. When provided,
             the judge will see which tools were available when evaluating tool usage.
+        trajectory_tools: Available tools for each message list, in order. Supply
+            these instead of shared `tools` when tool availability differs.
         debug: If True, pretty-print the judge's reasoning to help understand scores.
 
     Returns:
@@ -142,6 +145,15 @@ async def ruler(
         0.9
     """
 
+    if trajectory_tools is not None:
+        if tools is not None or len(trajectory_tools) != len(message_lists):
+            raise ValueError("Supply one tool list per trajectory and no shared tools")
+        if trajectory_tools and all(
+            (item or []) == (trajectory_tools[0] or []) for item in trajectory_tools
+        ):
+            tools = trajectory_tools[0]
+            trajectory_tools = None
+
     # Short-circuit for the trivial case
     if not message_lists:
         return []
@@ -149,7 +161,6 @@ async def ruler(
     # Determine the length of the longest common prefix shared by all trajectories.
     # This optimization reduces token usage when all trajectories share the same
     # system prompt or initial messages.
-    message_lists = message_lists
     common_prefix_len = 0
     for idx, msg in enumerate(message_lists[0]):
         if all(
@@ -160,7 +171,7 @@ async def ruler(
             break
 
     # Detect if all trajectories are identical
-    all_identical = all(
+    all_identical = trajectory_tools is None and all(
         len(msg_list) == common_prefix_len for msg_list in message_lists
     )
 
@@ -198,8 +209,16 @@ async def ruler(
         # Serialize each unique trajectory
         for idx, full_messages in enumerate(message_lists, start=1):
             trimmed_messages = full_messages[common_prefix_len:]
+            tool_context = ""
+            if trajectory_tools is not None:
+                tool_context = (
+                    "<available_tools>\n"
+                    + json.dumps(trajectory_tools[idx - 1] or [])
+                    + "\n</available_tools>\n"
+                )
             serialized_trajectories.append(
                 f'<trajectory id="{idx}">\n'
+                + tool_context
                 + json.dumps(trimmed_messages)
                 + "\n</trajectory>"
             )
@@ -406,14 +425,13 @@ async def ruler_score_group(
         message_lists: list[list[ChatCompletionMessageParam]] = [
             history.messages for history in histories
         ]
-        tools = histories[0].tools if histories else None
         # Call the core ruler function to get scores
         scores = await ruler(
             message_lists,
             judge_model=judge_model,
             extra_litellm_params=extra_litellm_params,
             rubric=rubric,
-            tools=tools,
+            trajectory_tools=[history.tools for history in histories],
             debug=debug,
         )
     except Exception as e:
