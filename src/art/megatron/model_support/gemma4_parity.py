@@ -85,6 +85,33 @@ def _difference(actual: Tensor, reference: Tensor) -> dict[str, Any]:
     }
 
 
+@torch.no_grad()
+def vision_attention_reference(
+    q: Tensor, k: Tensor, v: Tensor, *, block_mask: Any, scale: float
+) -> Tensor:
+    """IEEE FP32 oracle for Gemma's dense, gathered sliding vision path.
+
+    Use the token predicate directly, independently of the sparse tables.
+    Inputs have shape [batch, heads, sequence, width]. Tile the query rows
+    so this can also diagnose an image crossing a CP or window boundary.
+    """
+    from art.megatron.vision import _ieee_fp32_compute
+
+    groups = q.size(1) // k.size(1)
+    with _ieee_fp32_compute(), torch.autocast(device_type=q.device.type, enabled=False):
+        keys = k.float().repeat_interleave(groups, dim=1).transpose(-2, -1)
+        values = v.float().repeat_interleave(groups, dim=1)
+        columns = torch.arange(k.size(2), device=k.device)[None, :]
+        parts = []
+        for rows in torch.arange(q.size(2), device=q.device).split(128):
+            valid = block_mask.mask_mod(0, 0, rows[:, None], columns)
+            scores = (q.index_select(2, rows).float() @ keys) * scale
+            probs = scores.masked_fill(~valid, -torch.inf).softmax(dim=-1)
+            # All-masked padding queries contribute a zero row.
+            parts.append(probs.masked_fill(~valid, 0.0) @ values)
+        return torch.cat(parts, dim=2)
+
+
 def rms_norm_probe(
     x: Tensor, weight: Tensor, eps: float, output: Tensor
 ) -> dict[str, Any]:

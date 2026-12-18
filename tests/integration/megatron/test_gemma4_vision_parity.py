@@ -478,3 +478,85 @@ def test_unified_adjacent_images():
         assert e["max_abs"] == 0.0 and e["sha256"] == e["recomputed_sha256"]
         assert e["cache_hit"] == (i >= 2)
         assert e["previous_sha256"] == (None if i < 2 else e["sha256"])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="Blackwell SM100/103 Triton specialization",
+)
+@torch.no_grad()
+def test_blackwell_vision_shape_order():
+    """Exercise the gathered CP4 sliding kernel without loading a checkpoint."""
+    from art.megatron.context_parallel.core_attention import (
+        prepare_vision_sliding_masks,
+    )
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.context_parallel.types import (
+        ArtContextParallelState,
+        ContextParallelConfig,
+        CpBlockMaskVariant,
+    )
+    from art.megatron.flex_attn.attention import FlexAttentionWrapper
+    from art.megatron.model_support.gemma4_parity import vision_attention_reference
+    from art.megatron.model_support.handlers.gemma4 import (
+        _gemma4_flex_core_attention_wrapper,
+    )
+
+    class Attention(torch.nn.Module):
+        def __init__(self, config, layer_number):
+            super().__init__()
+            self.dense_kernel = FlexAttentionWrapper()
+
+    provider = SimpleNamespace(
+        context_parallel_size=4,
+        window_size=1024,
+        art_gemma4_layer_types=("sliding_attention",),
+    )
+    cls = _gemma4_flex_core_attention_wrapper(provider, Attention)
+    kernel = cls(provider, 1).dense_kernel
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(1321)
+
+    def sample(width):
+        layout = TokenLayoutIndex(
+            tuple(((i * width, (i + 1) * width, 0),) for i in range(4)), (width,) * 4
+        )
+        pos = torch.arange(4 * width)
+        state = ArtContextParallelState(
+            rank_plan=cast(Any, SimpleNamespace(token_layout_index=layout, rank=1)),
+            cp_group=None,
+            config=ContextParallelConfig(),
+            group_ids=torch.ones_like(pos),
+            parent_ids=torch.ones_like(pos),
+            input_pos=pos,
+            block_mask_variants=(CpBlockMaskVariant((128, 128), 1024),),
+        )
+        spans = torch.zeros_like(pos, dtype=torch.int32)[None]
+        spans[:, 2 * width - 96 : 2 * width + 160] = 1
+        prepare_vision_sliding_masks(state, spans, pos[None, width : 2 * width], device)
+        mask = state.execution_cache.block_masks["vision", 1024]
+
+        def tensor(n, h):
+            return torch.randn(
+                n, 1, h, 256, device=device, dtype=torch.bfloat16, generator=rng
+            ).permute(1, 2, 0, 3)
+
+        return (tensor(width, 16), tensor(4 * width, 8), tensor(4 * width, 8)), dict(
+            block_mask=mask, scale=1 / 16, enable_gqa=True
+        )
+
+    long, opts = sample(512)
+    short, warm = sample(256)
+    torch.compiler.reset()
+    try:
+        cold = kernel(*long, **opts)
+        torch.compiler.reset()
+        kernel(*short, **warm)
+        after = kernel(*long, **opts)
+        torch.testing.assert_close(cold, after, atol=0, rtol=0)
+        ref = vision_attention_reference(
+            *long, block_mask=opts["block_mask"], scale=opts["scale"]
+        )
+        assert (ref - cold.float()).square().mean().sqrt() < 0.002
+    finally:
+        torch.compiler.reset()

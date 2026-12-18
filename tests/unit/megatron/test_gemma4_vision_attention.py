@@ -399,3 +399,32 @@ def test_image_trace_detects_stale_rows_and_separates_patch_layouts():
     assert events[-1]["max_abs"] == 3
     trace.image("image", layout.flip(0), changed, changed)
     assert not events[-1]["cache_hit"]
+
+
+def test_vision_attention_reference_gqa_and_masked_padding():
+    from art.megatron.model_support.gemma4_parity import vision_attention_reference
+
+    # First two rows are one bidirectional image, the third can only see
+    # the last image row and itself. The fourth is CP padding.
+    mask = torch.tensor(
+        [
+            [True, True, False],
+            [True, True, False],
+            [False, True, True],
+            [False, False, False],
+        ]
+    )
+    q = torch.zeros(1, 2, 4, 1, dtype=torch.bfloat16)
+    q[0, 1, 0] = 1
+    k = torch.tensor([[[[1.0], [0.0], [0.0]]]], dtype=torch.bfloat16)
+    v = torch.tensor([[[[4.0], [2.0], [6.0]]]], dtype=torch.bfloat16)
+    actual = vision_attention_reference(
+        q,
+        k,
+        v,
+        block_mask=SimpleNamespace(mask_mod=lambda b, h, i, j: mask[i, j]),
+        scale=1.0,
+    )
+    expected = torch.tensor([3.0, 3.0, 4.0, 0.0]).repeat(1, 2, 1)
+    expected[0, 1, 0] = 2 + 2 * torch.sigmoid(torch.tensor(1.0))
+    torch.testing.assert_close(actual[..., 0], expected)

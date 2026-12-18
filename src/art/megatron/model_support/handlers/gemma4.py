@@ -1717,6 +1717,25 @@ def _install_gemma4_flex_core_attention_wrapper(provider: Any) -> None:
     provider.art_flex_core_attention_wrapper = _wrapper
 
 
+def _mark_vision_sequence_lengths(
+    _module: torch.nn.Module, args: tuple[torch.Tensor, ...]
+) -> None:
+    # The gathered CP vision path passes fresh [B, H, S, D] views. On SM10x
+    # Triton, a cold, aligned length selects IS_DIVISIBLE=True. After a shape
+    # change Dynamo instead lowers the same inputs with bounds checks. The two
+    # paths round differently. Request the variable-length path from call one.
+    if torch.compiler.is_compiling():
+        return
+    q, k, v = args
+    if (
+        q.is_cuda
+        and q.size(-1) == 256
+        and torch.cuda.get_device_capability(q.device)[0] == 10
+    ):
+        for tensor in (q, k, v):
+            torch._dynamo.maybe_mark_dynamic(tensor, 2)
+
+
 def _gemma4_flex_core_attention_wrapper(
     provider: Any, base_cls: type[Any]
 ) -> type[Any]:
@@ -1738,6 +1757,12 @@ def _gemma4_flex_core_attention_wrapper(
                 provider,
                 layer_number,
             )
+
+            # Only CP sliding attention with images calls the dense kernel.
+            if self.art_sliding_window is not None and hasattr(self, "dense_kernel"):
+                self.dense_kernel.register_forward_pre_hook(
+                    _mark_vision_sequence_lengths
+                )
 
         if _context_parallel_world_size(provider) == 1:
             # FLASH cannot lower symbolic mask captures. Keep the window static
