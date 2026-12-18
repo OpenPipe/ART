@@ -227,8 +227,6 @@ def _run(
     stress: list[int] | None,
     graphs: bool,
 ):
-    import pynvml  # ty: ignore[unresolved-import]  # CUDA runtime only
-
     from art.megatron.lora import LoRA
     from art.megatron.provider import get_provider_bundle
     from art.megatron.training.compile import configure_training_compile
@@ -236,11 +234,6 @@ def _run(
     from tests.integration.megatron.test_gemma4_edge_parity import _perturb
 
     directory.mkdir(parents=True, exist_ok=True)
-    if smoke:
-        torch.use_deterministic_algorithms(True)
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl")
-    pynvml.nvmlInit()
     cp, rank = dist.get_world_size(), dist.get_rank()
     os.environ["ART_MEGATRON_CONTEXT_PARALLEL_SIZE"] = str(cp)
     os.environ["ART_GEMMA4_SELECTIVE_AC"] = "1" if stress else "0"
@@ -285,14 +278,6 @@ def _run(
         dist.all_gather_object(stress_ranks, result)
         if rank == 0:
             print("G2 stress", json.dumps(stress_ranks), flush=True)
-        # Drop the multi-GiB pool and any checkpoint closures while their
-        # process groups are still alive. All measurements above are final.
-        del state, sidecar, model, chunks
-        gc.collect()
-        torch.cuda.synchronize()
-        dist.barrier()
-        pynvml.nvmlShutdown()
-        dist.destroy_process_group()
         assert all(r["reserve"] >= 0.1 for r in stress_ranks)
         return
     repeatability = {"grad_diff": 0.0, "loss_diff": 0.0}
@@ -370,8 +355,6 @@ def _run(
                     ),
                     flush=True,
                 )
-    pynvml.nvmlShutdown()
-    dist.destroy_process_group()
     if graphs:
         assert not graph_misses, graph_misses
 
@@ -408,6 +391,8 @@ def test_gemma4_checkpoint_budget(tmp_path):
 
 
 if __name__ == "__main__":
+    import pynvml  # ty: ignore[unresolved-import]  # CUDA runtime only
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("size", choices=("E4B", "12B"))
     parser.add_argument("directory", type=Path)
@@ -421,11 +406,22 @@ if __name__ == "__main__":
         metavar=("CONTEXT", "SLOTS", "HOT", "SLOT_BYTES", "STAGED_GRAD_BYTES"),
     )
     options = parser.parse_args()
-    _run(
-        options.size,
-        options.directory,
-        unseen=options.unseen,
-        smoke=options.smoke,
-        stress=options.stress,
-        graphs=options.graphs,
-    )
+    if options.smoke:
+        torch.use_deterministic_algorithms(True)
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl")
+    pynvml.nvmlInit()
+    try:
+        _run(**vars(options))
+        # Drop the multi-GiB pool and compiled checkpoint closures while
+        # their process groups are still alive, after recording all samples.
+        torch.compiler.reset()
+        gc.collect()
+        torch.cuda.synchronize()
+        dist.barrier()
+    finally:
+        from megatron.core import parallel_state
+
+        pynvml.nvmlShutdown()
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
