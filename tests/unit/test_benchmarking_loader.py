@@ -41,6 +41,52 @@ async def test_load_trajectories_group_columns(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+async def test_load_trajectories_keeps_tool_call_ids(tmp_path, legacy):
+    traj_dir = tmp_path / "proj" / "models" / "model" / "trajectories" / "val"
+    traj_dir.mkdir(parents=True)
+    path = traj_dir / "0000.parquet"
+    first_id, second_id = "call_first", "call_second"
+    trajectory = Trajectory(
+        reward=1.0,
+        messages_and_choices=[
+            {"role": "user", "content": "Check the two workers"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "id": call_id,
+                        "function": {"name": "poll", "arguments": "{}"},
+                    }
+                    for call_id in (first_id, second_id)
+                ],
+            },
+            {"role": "tool", "tool_call_id": second_id, "content": "done"},
+            {"role": "tool", "tool_call_id": first_id, "content": "waiting"},
+        ],
+    )
+    write_trajectory_groups_parquet([TrajectoryGroup([trajectory])], path)
+    if legacy:
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(path).drop(
+            ["format_version", "group_json", "trajectory_json"]
+        )
+        pq.write_table(table, path)
+
+    df = await load_trajectories(project_name="proj", art_path=str(tmp_path))
+
+    dialogue = df.select("messages").to_dicts()[0]["messages"]
+    assert (
+        [call.get("id") for call in dialogue[1]["tool_calls"]],
+        [message.get("tool_call_id") for message in dialogue[2:]],
+    ) == ([first_id, second_id], [second_id, first_id])
+    assert dialogue[0]["tool_call_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_load_aggregated_trajectories_includes_reward(tmp_path):
     from art.utils.benchmarking.aggregate_trajectories import (
         load_aggregated_trajectories,
