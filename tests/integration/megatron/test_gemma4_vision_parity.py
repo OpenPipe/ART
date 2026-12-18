@@ -688,6 +688,7 @@ def test_hopper_global_partial_query_block():
 def test_hopper_moe_image_backward_repeats_with_matching_forward():
     """Use the first r64 update's two image spans and prefill geometry."""
     from art.megatron.flex_attn.attention import FlexAttentionWrapper
+    from art.megatron.model_support.gemma4_parity import sliding_mask_row_ends
     from art.megatron.model_support.handlers.gemma4 import (
         _gemma4_flex_core_attention_wrapper,
     )
@@ -753,6 +754,9 @@ def test_hopper_moe_image_backward_repeats_with_matching_forward():
             allowed = (torch.ones(n, n, dtype=torch.bool).tril() | same_image).to(
                 device
             )
+            ends = sliding_mask_row_ends(state.block_mask_for_window(1024), window=1024)
+            assert ends is not None
+            assert torch.equal(torch.arange(n, device=device) < ends[:, None], allowed)
             scores = q @ k.repeat_interleave(2, dim=1).transpose(-1, -2)
             probs = scores.masked_fill(~allowed, -torch.inf).softmax(dim=-1)
             reference = probs @ v.repeat_interleave(2, dim=1)

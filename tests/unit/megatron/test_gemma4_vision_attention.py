@@ -13,6 +13,7 @@ from art.megatron.model_support.gemma4_parity import (
     expert_combine_reference,
     restore_packed_rows,
     rms_norm_probe,
+    sliding_mask_row_ends,
 )
 
 
@@ -100,6 +101,8 @@ def test_hf_boundary_and_text_only_graph(monkeypatch) -> None:
     bidi_mask_mod = state.block_mask_for_window(1024).mask_mod
     assert bidi_mask_mod._art_sliding_window == 1024
     assert len(bidi_mask_mod._art_interval_mask_buffers) == 10
+    ends = sliding_mask_row_ends(state.block_mask_for_window(1024), window=1024)
+    assert ends is not None and ends.tolist() == [1, 2, 4, 4, 5, 6, 8, 8, 9, 10]
 
 
 def test_sibling_images_and_shared_prefix() -> None:
@@ -120,6 +123,7 @@ def test_sibling_images_and_shared_prefix() -> None:
     assert result[3:, :3].all()
     assert not result[:3, 3:].any()
     assert not result[3:5, 5:].any() and not result[5:, 3:5].any()
+    assert sliding_mask_row_ends(state.block_mask_for_window(1024), window=1024) is None
 
 
 @pytest.mark.parametrize("cp", [1, 2, 4])
@@ -148,6 +152,9 @@ def test_image_straddles_cp_ranks_and_sliding_window(cp: int) -> None:
         state = _state(spans)
         assert torch.equal(_dense(state.block_mask_for_window(1024)), expected)
         assert torch.equal(_dense(state.block_mask), delta >= 0)
+        ends = sliding_mask_row_ends(state.block_mask_for_window(1024), window=1024)
+        assert ends is not None and ends.dtype == torch.int32
+        assert torch.equal((delta < 1024) & (pos[None, :] < ends[:, None]), expected)
         return
     # Uneven, non-monotonic ownership and collective padding.
     chunks = torch.tensor_split(pos, [i * (length // cp) + 1 for i in range(1, cp)])[

@@ -142,6 +142,36 @@ def expert_combine_reference(
 
 
 @torch.no_grad()
+def sliding_mask_row_ends(block_mask: Any, *, window: int) -> Tensor | None:
+    """Check whether a short replay can use one exclusive key end per query.
+
+    The dense CuTe backward probe represents each row i by the interval
+    [max(0, i + 1 - window), end[i]). Counting visible keys alone would
+    silently expose siblings in a packed tree. Compare the entire reconstructed
+    predicate and decline layouts with holes or a different left boundary.
+    This diagnostic is quadratic in sequence length and synchronizes CUDA.
+    """
+    if window <= 0:
+        raise ValueError("Expected a positive sliding window")
+    batch, heads, n, keys = block_mask.shape
+    if batch != 1 or heads != 1 or n != keys:
+        return None
+    positions = torch.arange(n, device=block_mask.kv_num_blocks.device)
+    columns = positions[None, :]
+    ends = torch.empty_like(positions, dtype=torch.int32)
+    for rows in positions.split(1024):
+        valid = block_mask.mask_mod(0, 0, rows[:, None], columns)
+        start = (rows + 1 - window).clamp_min(0)
+        end = start + valid.sum(dim=1)
+        if not torch.equal(
+            valid, (start[:, None] <= columns) & (columns < end[:, None])
+        ):
+            return None
+        ends[rows] = end.int()
+    return ends
+
+
+@torch.no_grad()
 def vision_attention_reference(
     q: Tensor, k: Tensor, v: Tensor, *, block_mask: Any, scale: float
 ) -> Tensor:
