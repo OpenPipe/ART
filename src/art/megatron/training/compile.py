@@ -190,11 +190,11 @@ def configure_training_compile(
         compile_kwargs["backend"] = gemma4_backend
         if (
             transformer_layers_compiled
-            and handler_key == "gemma4_edge"
+            and handler_key in {"gemma4_edge", "gemma4_moe"}
             and sys.version_info >= (3, 12)
             and torch.__version__.startswith("2.11.")
         ):
-            # CPython dict watchers in 2.11 can outlive the Edge module tree.
+            # CPython dict watchers in 2.11 can outlive Edge and MoE layers.
             # On teardown, dict_recursive_tag_watch_callback then aborts in
             # GuardManager::unwatch_all_saved_dict_pointers. Use ordinary
             # guards for this worker, including backward and MLP compilation.

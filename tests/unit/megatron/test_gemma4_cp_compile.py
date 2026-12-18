@@ -232,10 +232,12 @@ def test_replay_drops_only_inactive_mlp_manager(monkeypatch, offload):
     [
         ("gemma4_edge", False, False),
         ("gemma4_edge", True, True),
+        ("gemma4_moe", False, False),
+        ("gemma4_moe", True, True),
         ("gemma4_dense", False, True),
     ],
 )
-def test_edge_guard_workaround_only_applies_when_compiled(
+def test_guard_workaround_only_applies_to_compiled_edge_and_moe(
     monkeypatch, key, disabled, recursive
 ):
     pytest.importorskip("megatron.core")

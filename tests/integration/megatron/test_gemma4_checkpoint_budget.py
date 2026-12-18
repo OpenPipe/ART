@@ -801,6 +801,12 @@ if __name__ == "__main__":
     pynvml.nvmlInit()
     try:
         _run(**vars(options))
+        if options.size == "26B-A4B":
+            from megatron.core.transformer.moe.router_replay import RouterReplay
+
+            RouterReplay.clear_global_indices()
+            RouterReplay.clear_global_router_replay_action()
+            RouterReplay.clear_global_router_replay_instances()
         # Drop the multi-GiB pool and compiled checkpoint closures while
         # their process groups are still alive, after recording all samples.
         torch.compiler.reset()
