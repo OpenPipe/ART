@@ -382,6 +382,11 @@ class Gemma4ParityTrace:
         elif name.endswith("norm"):
             self.tensor(name + ".input", args[0])
             details.update(rms_norm_probe(args[0], module.weight, module.eps, result))
+        elif name.endswith((".mlp.linear_fc1", ".mlp.linear_fc2")):
+            # The dense 12B CP tail can enter the down projection with an
+            # identical activation but select a different BF16 GEMM shape.
+            self.tensor(name + ".input", args[0])
+            details.update(input_sha256=_digest(args[0]))
         self.tensor(name, result)
         self.record(name, sha256=_digest(result), **details)
 
@@ -467,7 +472,14 @@ class Gemma4ParityTrace:
                     stack.callback(handle.remove)
                 elif (
                     name.endswith(
-                        (".core_attention", ".linear_qkv", ".linear_proj", ".mlp")
+                        (
+                            ".core_attention",
+                            ".linear_qkv",
+                            ".linear_proj",
+                            ".mlp",
+                            ".mlp.linear_fc1",
+                            ".mlp.linear_fc2",
+                        )
                     )
                     or (
                         name.endswith("norm")

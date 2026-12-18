@@ -482,6 +482,81 @@ def test_unified_adjacent_images():
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper FLASH query blocks",
+)
+@torch.no_grad()
+def test_hopper_vision_query_block_boundaries():
+    """Replay CP8 rank 4, including the first changed row in both Core models."""
+    from art.megatron.context_parallel.core_attention import (
+        prepare_vision_sliding_masks,
+    )
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.context_parallel.types import (
+        ArtContextParallelState,
+        ContextParallelConfig,
+        CpBlockMaskVariant,
+    )
+    from art.megatron.flex_attn.attention import FlexAttentionWrapper
+    from art.megatron.flex_attn.compiled import flash_sparse_block_size_for_head_dim
+    from art.megatron.model_support.gemma4_parity import vision_attention_reference
+
+    device = torch.device("cuda")
+    block = flash_sparse_block_size_for_head_dim(
+        head_dim=256, head_dim_v=256, device=device
+    )
+    pos = torch.arange(1696)
+    spans = torch.zeros_like(pos, dtype=torch.int32)[None]
+    spans[:, 1059:1315] = 1
+    spans[:, 1320:1576] = 2
+    layout = TokenLayoutIndex(
+        tuple(((i * 212, (i + 1) * 212, 0),) for i in range(8)), (212,) * 8
+    )
+    state = ArtContextParallelState(
+        rank_plan=cast(Any, SimpleNamespace(token_layout_index=layout, rank=4)),
+        cp_group=None,
+        config=ContextParallelConfig(),
+        group_ids=torch.ones_like(pos),
+        parent_ids=torch.ones_like(pos),
+        input_pos=pos,
+        block_mask_variants=(CpBlockMaskVariant(block, 1024),),
+    )
+    kernel = FlexAttentionWrapper()
+    rng = torch.Generator(device=device).manual_seed(1321)
+
+    def tensor(heads):
+        x = torch.randn(1696, 1, heads, 256, device=device, generator=rng)
+        return (x * 0.25).bfloat16().permute(1, 2, 0, 3)
+
+    q, k, v = tensor(16), tensor(8), tensor(8)
+    lo, hi = 848, 1060
+
+    def run(start, end):
+        prepare_vision_sliding_masks(state, spans, pos[None, start:end], device)
+        mask = state.execution_cache.block_masks["vision", 1024]
+        # Only the rank's own queries contain data. The extra rows restore
+        # CP1's full vs partial KV block classification without gathering Q.
+        local = torch.zeros_like(q[:, :, start:end])
+        local[:, :, lo - start : hi - start] = q[:, :, lo:hi]
+        y = kernel(local, k, v, block_mask=mask, scale=1.0, enable_gqa=True)
+        return y[:, :, lo - start : hi - start], mask
+
+    torch.compiler.reset()
+    try:
+        full, _ = run(0, len(pos))
+        native, mask = run(lo, hi)
+        aligned, _ = run(lo - lo % block[0], hi + (-hi) % block[0])
+        torch.testing.assert_close(aligned, full, atol=0, rtol=0)
+        ref = vision_attention_reference(
+            q[:, :, lo:hi], k, v, block_mask=mask, scale=1.0
+        )
+        for out in (native, aligned):
+            assert (out.float() - ref).square().mean().sqrt() < 0.002
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="Hopper FLASH sliding attention",
 )
 def test_hopper_moe_image_backward_repeats_with_matching_forward():

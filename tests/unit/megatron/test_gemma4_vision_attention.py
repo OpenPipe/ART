@@ -303,6 +303,35 @@ def test_expert_combine_rounding_on_first_bonnie_row():
         expert_combine_reference(weighted, ids[:, :-1], experts_per_rank=32)
 
 
+def test_dense_trace_separates_down_projection_from_its_input():
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    up = torch.nn.Linear(2, 2, bias=False)
+    down = torch.nn.Linear(2, 1, bias=False)
+    layer.mlp.add_module("linear_fc1", up)
+    layer.mlp.add_module("linear_fc2", down)
+    model = torch.nn.Sequential(layer)
+    events = []
+    tensors = {}
+    trace = Gemma4ParityTrace(events.append, tensor_sink=tensors.__setitem__)
+    with torch.no_grad():
+        up.weight.copy_(torch.eye(2))
+        down.weight.fill_(1)
+    x = torch.tensor([[2.0, 3.0], [-1.0, 1.0]])
+    for key in ("first", "second"):
+        with trace.capture(model, key):
+            activation = up(x).relu()
+            output = down(activation)
+        with torch.no_grad():
+            down.weight.add_(1)
+    assert events[0]["sha256"] == events[2]["sha256"]
+    assert events[1]["input_sha256"] == events[3]["input_sha256"]
+    assert events[1]["sha256"] != events[3]["sha256"]
+    assert torch.equal(tensors["0.mlp.linear_fc2.input"], activation)
+    assert torch.equal(tensors["0.mlp.linear_fc2"], output)
+    assert not up._forward_hooks and not down._forward_hooks
+
+
 def test_expert_trace_preserves_dispatch_keys_and_autograd():
     class Experts(torch.nn.Module):
         def forward(self, hidden, counts, probabilities):
