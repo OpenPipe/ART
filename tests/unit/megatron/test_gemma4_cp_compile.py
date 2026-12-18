@@ -56,6 +56,7 @@ def test_rank_minimum_and_bucket_fallback(monkeypatch):
     import torch.distributed as dist
 
     ctrl = ac.Gemma4Checkpoint(_decoder(), ac.Gemma4Budget(0, 0, 0))
+    monkeypatch.setattr(ac, "_reusable_blocks", lambda device: 0)
     hidden: Any = SimpleNamespace(is_cuda=True, device="cpu", shape=(8192, 1, 2560))
     monkeypatch.setattr(
         torch.cuda, "mem_get_info", lambda device: (90 << 30, 140 << 30)
@@ -65,7 +66,7 @@ def test_rank_minimum_and_bucket_fallback(monkeypatch):
     )
 
     def reduce(limit, op, group):
-        assert group == "cp" and op == dist.ReduceOp.MIN and limit.item() == 3
+        assert group == "cp" and op == dist.ReduceOp.MIN and limit.item() == 6
         limit.fill_(1)
 
     monkeypatch.setattr(dist, "all_reduce", reduce)
@@ -87,7 +88,7 @@ def test_growth_and_live_allocations_each_reduce_budget(field):
     base = ac.Gemma4Checkpoint(_decoder(), ac.Gemma4Budget(0, 0, 0))
     assert base.order[0] == 1
     assert base.admits(0, 100 << 30, 140 << 30) == 0
-    assert base.admits(8192, 100 << 30, 140 << 30) == 3
+    assert base.admits(8192, 100 << 30, 140 << 30) == 6
     assert base.admits(8192, 30 << 30, 140 << 30) == 0
     costs = dict(slots=0, gradients=0, graphs=0)
     costs[field] = 70 << 30
@@ -103,6 +104,177 @@ def test_growth_and_live_allocations_each_reduce_budget(field):
     assert base.admits(8192, required, total) == 1
     assert base.admits(8192, required - 1, total) == 0
     assert base.admits(8193, required, total) == 0
+    all_attention = required + 8192 * (base.costs[0] + base.costs[2])
+    first_mlp = all_attention + 8192 * base.mlp_cost
+    assert base.admits(8192, first_mlp - 1, total) == 3
+    assert base.admits(8192, first_mlp, total) == 4
+
+
+def test_dense_budget_charges_gather_only_for_vision(monkeypatch):
+    decoder = _decoder()
+    decoder.config.per_layer_embed_dim = 0
+    decoder.config.params_dtype = torch.bfloat16
+    ctrl = ac.Gemma4Checkpoint(decoder, ac.Gemma4Budget(0, 0, 0))
+    assert ctrl.costs[1] == ctrl.text_costs[1]
+    assert ctrl.costs[0] - ctrl.text_costs[0] == 4 * 4 * (2 * 256 * 2)
+    total = 140 << 30
+    n = 8192
+    free = (
+        (total * 15 + 99) // 100
+        + (8 << 30)
+        + n * (ctrl.baseline_per_token + ctrl.text_costs[1] + ctrl.text_costs[0])
+    )
+    assert ctrl.admits(n, free, total) == 1
+    assert ctrl.admits(n, free, total, vision=False) == 2
+    # Exercise the cache decision without initializing a process group.
+    ctrl.cp = 1
+    monkeypatch.setattr(ac, "_reusable_blocks", lambda device: 0)
+    hidden: Any = SimpleNamespace(is_cuda=True, device="cpu", shape=(n, 1, 2560))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, total))
+    cache = SimpleNamespace(block_masks={})
+    bias = SimpleNamespace(execution_cache=cache)
+    ctrl.resolve(hidden, bias)
+    assert ctrl.last_retained == 2
+    cache.block_masks["vision", 1024] = object()
+    ctrl.resolve(hidden, bias)
+    assert ctrl.last_retained == 1
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (100 << 30, total))
+    plan = ctrl.resolve(hidden, bias)
+    assert [s.mode for s in plan.layer_specs] == ["none"] * 3
+    assert ctrl.last_retained == ctrl.last_mlp_retained == 3
+
+
+def test_routed_mlp_always_replays():
+    decoder = _decoder()
+    decoder.config.num_moe_experts = 128
+    decoder.config.moe_router_topk = 8
+    decoder.config.moe_ffn_hidden_size = 2048
+    decoder.config.per_layer_embed_dim = 0
+    ctrl = ac.Gemma4Checkpoint(decoder, ac.Gemma4Budget(0, 0, 0))
+    assert ctrl.admits(1024, 100 << 30, 140 << 30) == len(decoder.layers)
+
+
+def test_only_large_idle_blocks_on_current_stream_count(monkeypatch):
+    size = 128 << 20
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 5 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 2 << 30)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=42)
+    )
+    segment = dict(
+        device=1,
+        stream=42,
+        segment_pool_id=(0, 0),
+        blocks=[
+            dict(state="inactive", size=size),
+            dict(state="active_awaiting_free", size=size),
+            dict(state="active_allocated", size=size),
+            dict(state="inactive", size=1024),
+        ],
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_snapshot",
+        lambda **kw: [
+            segment,
+            dict(segment, stream=43),
+            dict(segment, device=0),
+            dict(segment, segment_pool_id=(0, 1)),
+        ],
+    )
+    assert ac._reusable_blocks(torch.device("cuda:1")) == size
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_replay_drops_only_inactive_mlp_manager(monkeypatch, offload):
+    layer = SimpleNamespace()
+    calls = []
+
+    def mlp(x):
+        calls.append(torch.is_grad_enabled())
+        layer.mlp_norm_manager = SimpleNamespace(offload=offload, tensor=x)
+        return x.sin()
+
+    layer._forward_mlp = mlp
+    ac._install_mlp_checkpoint(layer, compile_mlp=False)
+    monkeypatch.setattr(
+        ac,
+        "_checkpoint_tensor_only_call",
+        lambda fn, args, kwargs: torch.utils.checkpoint.checkpoint(
+            fn, *args, use_reentrant=True
+        ),
+    )
+    x = torch.randn(4, requires_grad=True)
+    layer._forward_mlp(x)
+    assert (layer.mlp_norm_manager is not None) == offload
+    plan = SelectiveRecomputePlan("gemma4", (LayerRecomputeSpec(mode="attn_keep"),))
+    with ac.activate_gemma4_plan(plan):
+        y = layer._forward_mlp(x)
+    assert (layer.mlp_norm_manager is not None) == offload
+    y.sum().backward()
+    assert calls == [True, False, True]
+    assert (layer.mlp_norm_manager is not None) == offload
+    torch.testing.assert_close(x.grad, x.cos())
+    calls.clear()
+    x.grad = None
+    with ac.activate_gemma4_plan(
+        SelectiveRecomputePlan("gemma4", (LayerRecomputeSpec(mode="none"),))
+    ):
+        layer._forward_mlp(x).sum().backward()
+    assert calls == [True]
+    torch.testing.assert_close(x.grad, x.cos())
+
+
+def test_precision_boundaries_cover_forward_and_backward(monkeypatch):
+    import torch._inductor
+
+    from art.megatron.training.compile import gemma4_backend
+
+    calls = []
+
+    def compile_graph(graph, inputs, *, options):
+        calls.append(options)
+        return graph.forward
+
+    monkeypatch.setattr(torch._inductor, "compile", compile_graph)
+    x = torch.randn(8, 16, requires_grad=True)
+    for fn in (
+        lambda x: x / (x.pow(2).mean(-1, keepdim=True) + 1e-6).sqrt(),
+        lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
+        lambda x: x.cos() * x.sin(),
+    ):
+        graph = torch.fx.symbolic_trace(fn)
+        y = gemma4_backend(graph, [x])(x)
+        ref = fn(x)
+        torch.testing.assert_close(y, ref, rtol=0, atol=0)
+        torch.testing.assert_close(
+            torch.autograd.grad(y.sum(), x),
+            torch.autograd.grad(ref.sum(), x),
+            rtol=0,
+            atol=0,
+        )
+    assert calls == [{"emulate_precision_casts": True}]
+
+
+def test_vision_compaction_preserves_position_windows_and_tile_order():
+    pytest.importorskip("megatron.core")
+    from art.megatron.context_parallel.core_attention import _vision_key_indices
+
+    # Two branches have the same logical positions. Keys are rank major,
+    # with collective padding and a final incomplete block.
+    pos = np.tile(np.arange(2048), 2)
+    keys = torch.cat((torch.arange(2048, 4096), torch.tensor([-1]), torch.arange(2048)))
+    queries = torch.tensor([2400, 353, -1])
+    idx = _vision_key_indices(keys, queries, pos, window=64, block_size=32)
+    assert idx is not None and idx.numel() < keys.numel() // 2
+    assert torch.all(idx[1:] > idx[:-1])
+    assert torch.equal(idx % 32, torch.arange(len(idx)) % 32)
+    relevant = (
+        torch.from_numpy(pos)[keys, None] - torch.tensor([352, 353])
+    ).abs().amin(1) < 64
+    assert torch.isin(torch.where(relevant)[0], idx).all()
+    assert _vision_key_indices(keys, torch.arange(2048), pos, 64, 32) is None
+    assert _vision_key_indices(keys, torch.tensor([-1]), pos, 64, 32) is None
 
 
 def test_opt_in_and_no_grad_fallback(monkeypatch):
@@ -152,7 +324,7 @@ def test_core_dispatch_restores_original_path_and_plan(monkeypatch):
     forward: Any = transformer_block.checkpointed_forward
     # No CUDA budget. Even an installed controller must delegate unchanged.
     assert forward(decoder, hidden_states=hidden) is hidden
-    decoder._art_gemma4_checkpoint = SimpleNamespace(resolve=lambda x: plan)
+    decoder._art_gemma4_checkpoint = SimpleNamespace(resolve=lambda x, bias: plan)
     torch.testing.assert_close(forward(decoder, hidden), hidden + 1)
     assert _ACTIVE_DYNAMIC_PLAN_VAR.get() is None
     decoder.config.recompute_num_layers = 2
@@ -171,6 +343,8 @@ def test_dynamic_axes_exclude_head_geometry(dense_name):
 
     class Kernel(torch.nn.Module):
         def forward(self, q, k, v, **kwargs):
+            if dense_name == "flex_attention":
+                assert not torch._dynamo.config.assume_static_by_default
             return q
 
     core = torch.nn.Identity()
@@ -190,7 +364,11 @@ def test_dynamic_axes_exclude_head_geometry(dense_name):
             as_tuple=lambda: (77, 119, table),
             mask_mod=lambda b, h, i, j: positions[i] >= j,
         )
-        kernel(q, k, v, block_mask=block, enable_gqa=True)
+        # Core wraps CP1 in a static-shape context. Override only inside
+        # the Flex kernel, then restore even for eager Transformer layers.
+        with torch._dynamo.config.patch(assume_static_by_default=True):
+            kernel(q, k, v, block_mask=block, enable_gqa=True)
+            assert torch._dynamo.config.assume_static_by_default
         for tensor in (q, k, v):
             assert getattr(tensor, "_dynamo_dynamic_indices") == {2}
         assert getattr(table, "_dynamo_dynamic_indices") == {2, 3}

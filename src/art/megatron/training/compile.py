@@ -52,6 +52,41 @@ def _is_compiled_callable(fn: Any) -> bool:
     return getattr(fn, "_torchdynamo_orig_callable", None) is not None
 
 
+def gemma4_backend(graph: torch.fx.GraphModule, inputs: list[Any]) -> Any:
+    """Use ATen for the small RMS and tanh GELU graphs, including backward.
+
+    Dynamic Inductor reductions can round differently *before* casting back
+    to BF16. The GELU forward can agree even when its backward does not.
+    Keep these decisions local to Gemma layers and their replayed MLPs.
+    """
+    import torch._inductor
+
+    for node in graph.graph.nodes:
+        if (
+            node.op == "call_method"
+            and node.target == "mean"
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0].target == "pow"
+        ) or (
+            node.target is torch.nn.functional.gelu
+            and node.kwargs.get("approximate") == "tanh"
+        ):
+            return graph.forward
+    return torch._inductor.compile(
+        graph, inputs, options={"emulate_precision_casts": True}
+    )
+
+
+@torch.compiler.disable
+def _gemma4_fast_gelu(x: torch.Tensor) -> torch.Tensor:
+    # MCore's jit_fuser compiles fast_gelu even in the eager trainer. Keep
+    # that kernel intact: inlining it into the gated multiply changes BF16
+    # rounding, even with an eager backend for the outer graph.
+    from megatron.core.activations import fast_gelu
+
+    return fast_gelu(x)
+
+
 def _compile_transformer_layers(
     module: torch.nn.Module,
     *,
@@ -131,15 +166,24 @@ def configure_training_compile(
         from art.megatron.training.gemma4_checkpoint import install_gemma4_checkpoint
         from art.megatron.training.model_chunks import unwrap_language_model
 
-        # Preserve the intervening BF16 rounding points in fused kernels.
-        compile_kwargs["options"] = {"emulate_precision_casts": True}
+        compile_kwargs["backend"] = gemma4_backend
         for chunk in model:
             decoder = unwrap_language_model(chunk).decoder
-            if transformer_layers_compiled:
+            # Flex is independently compiled, even under the layer rollback.
+            # Keep its CP1 reductions identical on cold and warm invocations.
+            if transformer_layers_compiled or decoder.config.context_parallel_size == 1:
+                from megatron.core.activations import fast_gelu
+
                 for layer in decoder.layers:
                     install_gemma4_attention_boundary(
                         layer.self_attention.core_attention
                     )
+                    if (
+                        transformer_layers_compiled
+                        and handler_key == "gemma4_dense"
+                        and layer.mlp.config.activation_func is fast_gelu
+                    ):
+                        layer.mlp.config.activation_func = _gemma4_fast_gelu
             install_gemma4_checkpoint(
                 decoder,
                 edge=handler_key == "gemma4_edge",

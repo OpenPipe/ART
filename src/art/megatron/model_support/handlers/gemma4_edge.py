@@ -239,7 +239,7 @@ def _edge_decoder_forward(
             else angles
         )
         run = partial(_run_layer, layer=layer, rotary_pos_emb=rotary, **kwargs)
-        if plan is not None and plan.layer_specs[index].mode == "attn_keep":
+        if plan is not None and plan.layer_specs[index].mode != "full":
             # Keep the ordinary PLE and owner/consumer edges in autograd.
             # The MLP checkpoint never needs to look up a mutable KV source.
             with activate_gemma4_plan(plan):
