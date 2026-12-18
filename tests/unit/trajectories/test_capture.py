@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from codecs import BOM_UTF8
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -36,7 +37,7 @@ from art.trajectories import (
     ResponsesExchange,
     _compat,
 )
-from art.trajectories._capture.core import _append_exchange, begin, reset
+from art.trajectories._capture.core import CaptureState, _append_exchange, begin, reset
 from art.trajectories._protocols import Endpoint, build_exchange, endpoint_for_url
 
 
@@ -1246,6 +1247,38 @@ def _sse(events: list[tuple[str | None, dict[str, Any] | str]]) -> bytes:
         f"{value if isinstance(value, str) else json.dumps(value)}\n\n"
         for name, value in events
     ).encode()
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("with_bom", [False, True])
+def test_capture_preserves_unicode_separators_in_streamed_text(
+    newline: str, with_bom: bool
+) -> None:
+    text = "first\u2028second\u2029third\u0085last\ufeffend"
+    response = copy.deepcopy(RESPONSE)
+    response["output"][0]["content"][0]["text"] = text
+    payload = json.dumps(
+        {"type": "response.completed", "response": response}, ensure_ascii=False
+    )
+    trajectory = art.Trajectory()
+    state = CaptureState(
+        trajectory,
+        "responses",
+        {"model": "test/model", "input": "hi", "stream": True},
+        status_code=200,
+    )
+
+    # With no event field, capture must find the terminal type in the data.
+    if with_bom:
+        for byte in BOM_UTF8:
+            state.add(bytes([byte]))
+    else:
+        state.add(f": comment{newline}".encode())
+    state.add(f"data: {payload}{newline}{newline}".encode())
+
+    assert state.captured
+    (exchange,) = trajectory.exchanges.responses
+    assert exchange.response.output_text == text
 
 
 def test_all_streaming_protocols_reconstruct_final_responses() -> None:

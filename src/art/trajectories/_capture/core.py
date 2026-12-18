@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 import contextvars
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -15,7 +16,13 @@ from .. import (
     ResponsesExchange,
     Trajectory,
 )
-from .._protocols import Endpoint, Exchange, build_exchange, endpoint_for_url
+from .._protocols import (
+    Endpoint,
+    Exchange,
+    _decode_sse_text,
+    build_exchange,
+    endpoint_for_url,
+)
 from .._scope import _get_current_scope
 
 logger = logging.getLogger(__name__)
@@ -27,7 +34,7 @@ _SSE_DELIMITERS = (b"\r\n\r\n", b"\n\n", b"\r\r")
 
 def _terminal_sse_event(endpoint: Endpoint, block: bytes) -> bool:
     try:
-        lines = block.decode("utf-8").splitlines()
+        lines = _decode_sse_text(block).split("\n")
     except UnicodeDecodeError:
         return False
     event_name: str | None = None
@@ -91,6 +98,8 @@ class CaptureState:
                 return False
             index, delimiter_length = min(boundaries)
             block = bytes(self.body[self._event_start : index])
+            if self._event_start == 0:
+                block = block.removeprefix(BOM_UTF8)
             self._event_start = index + delimiter_length
             self._scan_start = self._event_start
             if _terminal_sse_event(self.endpoint, block):

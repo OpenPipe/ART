@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 from collections.abc import Mapping
 from datetime import datetime
 import json
@@ -57,8 +58,14 @@ def endpoint_for_url(url: str) -> Endpoint | None:
     )
 
 
+def _decode_sse_text(body: bytes) -> str:
+    # SSE only treats CR, LF and CRLF as line endings. Other Unicode line
+    # separators can appear literally inside the JSON payload.
+    return body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _sse_events(body: bytes) -> list[tuple[str | None, SSEPayload]]:
-    text = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    text = _decode_sse_text(body.removeprefix(BOM_UTF8))
     events: list[tuple[str | None, SSEPayload]] = []
     blocks = text.split("\n\n")
     if not text.endswith("\n\n"):
@@ -66,7 +73,7 @@ def _sse_events(body: bytes) -> list[tuple[str | None, SSEPayload]]:
     for block in blocks:
         event_name: str | None = None
         data_lines: list[str] = []
-        for line in block.splitlines():
+        for line in block.split("\n"):
             if line.startswith("event:"):
                 event_name = line[6:].strip()
             elif line.startswith("data:"):
