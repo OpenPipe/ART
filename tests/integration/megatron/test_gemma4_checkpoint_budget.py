@@ -108,6 +108,35 @@ def _replay_routes(model, bundle, lengths, path, *, record):
     RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
 
 
+def _absolute_indices(inputs):
+    """Map local query rows back to packed positions, including CP padding."""
+    ids = inputs["input_ids"]
+    absolute = torch.full((ids.numel(),), -1, dtype=torch.long)
+    if dist.get_world_size() == 1:
+        absolute[:] = torch.arange(ids.numel())
+    else:
+        plan = inputs["extra_block_kwargs"]["attention_bias"].rank_plan
+        for start, end, offset in plan.token_layout_index.ownership_ranges_by_rank[
+            plan.rank
+        ]:
+            absolute[offset : offset + end - start] = torch.arange(start, end)
+    return absolute
+
+
+def _probe_labels(inputs, selection, lengths):
+    # Recover the next token even if the successor sits on another CP
+    # rank. Mask final tokens at every segment boundary and padding rows.
+    ids = inputs["input_ids"].flatten()
+    absolute = _absolute_indices(inputs).to(ids.device)
+    valid = absolute >= 0
+    tokens = ids.new_full((sum(lengths) + 1,), -100)
+    tokens[absolute[valid]] = ids[valid]
+    dist.all_reduce(tokens, op=dist.ReduceOp.MAX)
+    tokens[0] = -100
+    tokens[torch.tensor(lengths, device=ids.device).cumsum(0)] = -100
+    return tokens[absolute[selection.flat_indices] + 1].long()
+
+
 def _rollout_inputs(model, bundle, lengths, rollout):
     """Replay an actual CISPO group with shifted targets and masked prompts."""
     from art.loss import AlignedLossInputs
@@ -163,15 +192,7 @@ def _rollout_inputs(model, bundle, lengths, rollout):
     ids = inputs["input_ids"]
     # Map the sparse completion targets to the same CP ownership as the
     # inputs, even for non-monotone chunks or a split inside a completion.
-    absolute = torch.full((ids.numel(),), -1, dtype=torch.long)
-    if dist.get_world_size() == 1:
-        absolute[:] = torch.arange(ids.numel())
-    else:
-        plan = inputs["extra_block_kwargs"]["attention_bias"].rank_plan
-        for start, end, offset in plan.token_layout_index.ownership_ranges_by_rank[
-            plan.rank
-        ]:
-            absolute[offset : offset + end - start] = torch.arange(start, end)
+    absolute = _absolute_indices(inputs)
     targets = torch.full((tokens.numel() + 1,), -100, dtype=torch.long)
     old = torch.zeros_like(targets, dtype=torch.float32)
     advantages = torch.zeros_like(old)
@@ -201,26 +222,37 @@ def _rollout_inputs(model, bundle, lengths, rollout):
     return inputs, selection, labels, aligned
 
 
-def _rollout_metrics(logits, ref, labels, aligned):
+def _score_metrics(logits, ref, labels, aligned):
     # Do not materialize several full FP64 vocab tensors for thousands of
     # completions on one rank. These comparisons are outside the timed step.
     values = logits.new_zeros(12, dtype=torch.float64)
-    largest = logits.new_zeros(())
+    largest = logits.new_zeros((), dtype=torch.float32)
     for start in range(0, len(labels), 128):
         chunk = slice(start, start + 128)
-        valid = aligned.assistant_mask[chunk]
-        cur = logits.detach()[chunk][valid].double()
+        valid = (
+            labels[chunk] != -100 if aligned is None else aligned.assistant_mask[chunk]
+        )
+        scores = logits.detach()[chunk]
+        saved = ref[chunk].to(logits.device)
+        if scores.numel():
+            largest = torch.maximum(
+                largest, (scores.float() - saved.float()).abs().max()
+            )
+        cur = scores[valid].double()
         if not cur.numel():
             continue
-        base = ref[chunk].to(logits.device)[valid].double()
+        base = saved[valid].double()
         target = labels[chunk][valid]
         ce = F.cross_entropy(cur, target, reduction="none")
         baseline = F.cross_entropy(base, target, reduction="none")
-        delta = -ce - aligned.old_logprobs[chunk][valid]
+        delta = (
+            -ce - aligned.old_logprobs[chunk][valid]
+            if aligned is not None
+            else torch.zeros_like(ce)
+        )
         kl = F.kl_div(
             cur.log_softmax(-1), base.log_softmax(-1), log_target=True, reduction="sum"
         )
-        largest = torch.maximum(largest, (cur - base).abs().max())
         values += torch.stack(
             [
                 valid.sum(),
@@ -239,19 +271,23 @@ def _rollout_metrics(logits, ref, labels, aligned):
         )
     dist.all_reduce(values)
     n, c, b, kl_sum, k2, k3, x, y, diff, dot, signed, absolute = values.tolist()
-    return dict(
-        completion_tokens=n,
+    metrics = dict(
         ce=c / n,
         ce_diff=abs(c - b) / n,
         kl=kl_sum / n,
-        sampler_k2=k2 / n,
-        sampler_k3=k3 / n,
-        sampler_signed=signed / n,
-        sampler_mae=absolute / n,
         logit_max=largest.item(),
         logit_cos=min(1.0, max(-1.0, dot / (x * y) ** 0.5)),
         logit_rel_l2=(diff / y) ** 0.5,
     )
+    if aligned is not None:
+        metrics.update(
+            completion_tokens=n,
+            sampler_k2=k2 / n,
+            sampler_k3=k3 / n,
+            sampler_signed=signed / n,
+            sampler_mae=absolute / n,
+        )
+    return metrics
 
 
 def _fill_pool(model, slots: int, hot: int, slot_bytes: int, gradient_bytes: int):
@@ -324,7 +360,15 @@ def _image_tail(model, inputs, length, sidecar):
 
 
 def _measure(
-    model, bundle, lengths, reference, write_reference, sidecar=None, rollout=None
+    model,
+    bundle,
+    lengths,
+    reference,
+    write_reference,
+    sidecar=None,
+    rollout=None,
+    *,
+    profile=False,
 ):
     import pynvml  # ty: ignore[unresolved-import]  # CUDA runtime only
     from torch._dynamo.callback import callback_handler
@@ -369,6 +413,11 @@ def _measure(
         dist.barrier()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
+        profiler = (
+            torch.profiler.profile() if profile and dist.get_rank() == 0 else None
+        )
+        if profiler is not None:
+            profiler.start()
         start = time.perf_counter()
         logits = forward_token_logits(model, selection=selection, forward_kwargs=inputs)
         if rollout is None:
@@ -390,6 +439,24 @@ def _measure(
         loss.backward()
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
+        if profiler is not None:
+            profiler.stop()
+            # One extra synchronized pass, excluded from all timing medians.
+            # Preserve device kernel names and ATen operator attribution.
+            from torch.autograd import DeviceType
+
+            gpu, cpu = {}, {}
+            for event in profiler.events():
+                if event.device_type == DeviceType.CUDA:
+                    entry = gpu.setdefault(event.name, [0, 0.0])
+                    entry[0] += 1
+                    entry[1] += event.device_time_total / 1000
+                elif event.device_type == DeviceType.CPU:
+                    entry = cpu.setdefault(event.name, [0, 0.0, 0.0])
+                    entry[0] += 1
+                    entry[1] += event.self_cpu_time_total / 1000
+                    entry[2] += event.self_device_time_total / 1000
+            print("G2PROF", json.dumps(dict(gpu=gpu, cpu=cpu)), flush=True)
     finally:
         callback_handler.remove_start_callback(on_compile)
         done.set()
@@ -418,7 +485,7 @@ def _measure(
                 assert p.grad is not None, name
                 gradients[name] = p.grad.detach().cpu()
         if write_reference:
-            scores = logits.detach().cpu() if rollout is not None else None
+            scores = logits.detach().cpu()
             torch.save((record["loss"], gradients, scores), reference)
         ref_loss, ref, scores = torch.load(reference, weights_only=True, mmap=True)
         assert ref.keys() == gradients.keys()
@@ -428,14 +495,15 @@ def _measure(
             for k, g in gradients.items()
         )
         assert all(torch.isfinite(g).all() for g in gradients.values())
+        if rollout is None:
+            labels, aligned = _probe_labels(inputs, selection, lengths), None
+        record.update(_score_metrics(logits, scores, labels, aligned))
+        a, b = [
+            torch.cat([d[k].flatten() for k in ref]).double() for d in (gradients, ref)
+        ]
+        record["grad_cos"] = F.cosine_similarity(a, b, dim=0).clamp(-1, 1).item()
+        record["grad_rel_l2"] = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
         if rollout is not None:
-            record.update(_rollout_metrics(logits, scores, labels, aligned))
-            a, b = [
-                torch.cat([d[k].flatten() for k in ref]).double()
-                for d in (gradients, ref)
-            ]
-            record["grad_cos"] = F.cosine_similarity(a, b, dim=0).clamp(-1, 1).item()
-            record["grad_rel_l2"] = ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
             value = loss.detach().clone()
             dist.all_reduce(value)
             record["policy_loss"] = value.item() / record["completion_tokens"]
@@ -452,6 +520,8 @@ def _run(
     graphs: bool,
     rollout: Path | None,
     rollout_counts: list[int] | None,
+    per_expert: bool,
+    profile: bool,
 ):
     from art.megatron.lora import LoRA, LoraLayout
     from art.megatron.provider import finalize_provider_bundle, prepare_provider_bundle
@@ -470,12 +540,15 @@ def _run(
     bundle = prepare_provider_bundle(f"google/gemma-4-{size}-it")
     provider = bundle.provider
     layout = None
-    if moe:
+    if moe and not per_expert:
         layout = LoraLayout(expert="shared_outer")
         provider._art_lora_layout = layout
         provider.moe_router_fusion = False
         provider.moe_enable_routing_replay = not stress
     finalize_provider_bundle(bundle)
+    if per_expert:
+        provider.moe_router_fusion = False
+        provider.moe_enable_routing_replay = True
     chunks = provider.provide_distributed_model(
         wrap_with_ddp=False, init_model_with_meta_device=True
     )
@@ -542,7 +615,6 @@ def _run(
             install_gemma4_checkpoint(
                 model.decoder,
                 edge=bundle.handler.key == "gemma4_edge",
-                compile_mlp=compiled,
             )
         prefix = f"{size}-{cp}-{int(compiled)}-{int(selective)}"
         fixed = (
@@ -550,6 +622,9 @@ def _run(
             if smoke
             else [[8192] * 2, [8192] * 4, [7307, 6251, 8033, 9070, 7702]]
         )
+        if per_expert:
+            # The separate per-expert control uses a single paired 16K batch.
+            fixed = [[8192] * 2]
         if sample is not None and "tokens" in sample:
             fixed = [[sample["tokens"].numel()]]
         elif sample is not None:
@@ -575,8 +650,15 @@ def _run(
                 ("extent", v, i)
                 for i, v in enumerate(([8177, 8831], [19577, 17813, 20610]))
             )
+        if profile and selective:
+            batches.append(("profile", fixed[0], 0))
         for phase, lengths, rep in batches:
-            if moe and not graphs and phase in {"warm", "fixed"} and lengths in fixed:
+            if (
+                moe
+                and not graphs
+                and phase in {"warm", "fixed", "profile"}
+                and lengths in fixed
+            ):
                 _replay_routes(
                     model,
                     bundle,
@@ -606,6 +688,7 @@ def _run(
                 ref,
                 not compiled and not selective and rep == 0,
                 rollout=sample,
+                profile=phase == "profile",
             )
             ranks: list[Any] = [None] * cp
             dist.all_gather_object(ranks, result)
@@ -617,7 +700,11 @@ def _run(
                 torch.are_deterministic_algorithms_enabled()
                 and ref is not None
                 and any(
-                    r["grad_diff"] or r["loss_diff"] or r.get("logit_max")
+                    r["grad_diff"]
+                    or r["loss_diff"]
+                    or r["logit_max"]
+                    or r["ce_diff"]
+                    or r["kl"]
                     for r in ranks
                 )
             ):
@@ -655,6 +742,77 @@ def _run(
     if graphs or unseen:
         assert not graph_misses, graph_misses
     assert not parity_misses, parity_misses
+
+
+@pytest.mark.gpu
+def test_fused_gemma4_operators_match_eager():
+    """Check both casts, the residual branch, and the saved backward state."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("megatron.bridge")
+    from megatron.bridge.models.gemma.modeling_gemma4 import _gemma4_rms_norm
+    from megatron.core.activations import fast_gelu
+
+    from art.megatron.training.compile import (
+        _FrozenGemma4Norm,
+        _Gemma4GeGLU,
+        _Gemma4ValueNorm,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(123)
+
+    def random(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, dtype=dtype, generator=generator, device="cuda")
+
+    def check(eager, candidate, x, *, residual):
+        x.requires_grad_()
+        # In a transformer layer the norm input already has a residual
+        # gradient. Adding both norm terms before that gradient loses bits.
+        v = x * 1
+        y = eager(v)
+        dy = random(*y.shape, dtype=y.dtype)
+        dx = random(*x.shape, dtype=x.dtype)
+
+        def grad(output):
+            if residual:
+                return torch.autograd.grad((output, v), x, (dy, dx), retain_graph=True)
+            return torch.autograd.grad(output, x, dy, retain_graph=True)
+
+        z = candidate(v)
+        torch.testing.assert_close(z, y, rtol=0, atol=0)
+        torch.testing.assert_close(grad(z), grad(y), rtol=0, atol=0)
+
+    # More width/dtype combinations than a single production model uses.
+    with torch._dynamo.config.patch(recompile_limit=32):
+        for width in (256, 512, 1536, 2560, 2816, 3840):
+            weight = random(width)
+            for dtype in (torch.bfloat16, torch.float32):
+                check(
+                    lambda x, w=weight: _gemma4_rms_norm(x, w, 1e-6),
+                    lambda x, w=weight: _FrozenGemma4Norm.apply(x, x, w, 1e-6),
+                    random(891, width, dtype=dtype),
+                    residual=True,
+                )
+
+        def value_norm(x):
+            v = x.float()
+            return (v / (v.pow(2).mean(-1, keepdim=True) + 1e-6).sqrt()).to(x.dtype)
+
+        for width in (256, 512):
+            for dtype in (torch.bfloat16, torch.float32):
+                check(
+                    value_norm,
+                    lambda x: _Gemma4ValueNorm.apply(x, 1e-6),
+                    random(891, width, dtype=dtype),
+                    residual=False,
+                )
+
+        def geglu(x):
+            gate, value = x.chunk(2, dim=-1)
+            return fast_gelu(gate) * (value + 0.0)
+
+        for n, width in ((71, 704), (768, 1536), (891, 15360)):
+            check(geglu, _Gemma4GeGLU.apply, random(n, width * 2), residual=False)
 
 
 @pytest.mark.gpu
@@ -775,6 +933,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--deterministic", action="store_true")
     parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Profile one extra rank-zero pass after timing",
+    )
+    parser.add_argument(
+        "--per-expert",
+        action="store_true",
+        help="Run the 26B per-expert 16K control in a separate reference directory",
+    )
+    parser.add_argument(
         "--rollout-counts",
         type=int,
         nargs="+",
@@ -788,6 +956,12 @@ if __name__ == "__main__":
     )
     options = parser.parse_args()
     deterministic = vars(options).pop("deterministic")
+    if options.per_expert and (
+        options.size != "26B-A4B" or options.stress or options.smoke or options.rollout
+    ):
+        parser.error("--per-expert requires 26B-A4B in fixed-vector or graph mode")
+    if options.profile and (options.graphs or options.smoke or options.stress):
+        parser.error("--profile requires timed vectors")
     if options.rollout_counts and not options.rollout:
         parser.error("--rollout-counts requires --rollout")
     if options.rollout and (

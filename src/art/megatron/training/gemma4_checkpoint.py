@@ -224,15 +224,11 @@ def activate_gemma4_plan(plan: SelectiveRecomputePlan) -> Iterator[None]:
         _ACTIVE_DYNAMIC_PLAN_VAR.reset(token)
 
 
-def _install_mlp_checkpoint(layer: Any, compile_mlp: bool) -> None:
+def _install_mlp_checkpoint(layer: Any) -> None:
     # Bridge's Edge implementation ignores MCore's recompute_mlp flag.
     # Wrap the complete MLP so native MoE routing also replays exactly once.
     index = getattr(layer, "layer_number", 1) - 1
     mlp = layer._forward_mlp
-    if compile_mlp:
-        from art.megatron.training.compile import gemma4_backend
-
-        mlp = torch.compile(mlp, backend=gemma4_backend)
 
     def run(*args: Any, **kwargs: Any) -> Any:
         try:
@@ -308,7 +304,7 @@ def supports_gemma4_ac(decoder: Any) -> bool:
     )
 
 
-def install_gemma4_checkpoint(decoder: Any, *, edge: bool, compile_mlp: bool) -> None:
+def install_gemma4_checkpoint(decoder: Any, *, edge: bool) -> None:
     if (
         os.getenv("ART_GEMMA4_SELECTIVE_AC", "0") != "1"
         or getattr(decoder, "_art_gemma4_checkpoint", None) is not None
@@ -323,6 +319,6 @@ def install_gemma4_checkpoint(decoder: Any, *, edge: bool, compile_mlp: bool) ->
     )
     decoder._art_gemma4_checkpoint = Gemma4Checkpoint(decoder, budget)
     for layer in decoder.layers:
-        _install_mlp_checkpoint(layer, compile_mlp)
+        _install_mlp_checkpoint(layer)
     if not edge:
         _install_core_dispatch()
