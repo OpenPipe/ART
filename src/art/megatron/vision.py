@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import io
 import json
@@ -39,22 +39,25 @@ _GLM5_NEXT_BLOCK_RMS_NORM_EPS = 1e-6
 @contextmanager
 def _ieee_fp32_compute() -> Iterator[None]:
     """Temporarily disable CUDA matmul and cuDNN TF32 for exact IEEE-754 FP32."""
-    cuda_backends = getattr(torch.backends, "cuda", None)
-    matmul = getattr(cuda_backends, "matmul", None)
+    matmul = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
     cudnn = getattr(torch.backends, "cudnn", None)
-    prev_matmul = getattr(matmul, "allow_tf32", None)
-    prev_cudnn = getattr(cudnn, "allow_tf32", None)
-    try:
-        if prev_matmul is not None:
-            matmul.allow_tf32 = False
-        if prev_cudnn is not None:
-            cudnn.allow_tf32 = False
+    conv = getattr(cudnn, "conv", None)
+    # The legacy boolean loses the distinction between inherited and explicit
+    # IEEE. Reading cudnn.allow_tf32 can also fail when conv and RNN disagree.
+    # Use the same operator-specific settings as the sampler on recent torch.
+    with ExitStack() as restore:
+        if hasattr(matmul, "fp32_precision") and hasattr(conv, "fp32_precision"):
+            for backend in (matmul, conv):
+                restore.callback(
+                    setattr, backend, "fp32_precision", backend.fp32_precision
+                )
+                backend.fp32_precision = "ieee"
+        else:
+            for backend in (matmul, cudnn):
+                if backend is not None and hasattr(backend, "allow_tf32"):
+                    restore.callback(setattr, backend, "allow_tf32", backend.allow_tf32)
+                    backend.allow_tf32 = False
         yield
-    finally:
-        if prev_matmul is not None:
-            matmul.allow_tf32 = prev_matmul
-        if prev_cudnn is not None:
-            cudnn.allow_tf32 = prev_cudnn
 
 
 def _align_glm5next_vision_block_norm_eps(

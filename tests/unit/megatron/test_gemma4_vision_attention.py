@@ -6,18 +6,6 @@ from typing import cast
 import pytest
 import torch
 
-pytest.importorskip("megatron.core")
-
-from art.megatron.context_parallel.core_attention import prepare_vision_sliding_masks
-from art.megatron.context_parallel.layout_index import TokenLayoutIndex
-from art.megatron.context_parallel.types import (
-    ArtContextParallelState,
-    ContextParallelConfig,
-    CpBlockMaskVariant,
-    RankRuntimePlan,
-)
-from art.megatron.flex_attn.attention import create_prefix_tree_attention_state
-
 
 def _dense(mask):
     """Evaluate the actual sparse tables, including implicit full blocks."""
@@ -39,6 +27,10 @@ def _dense(mask):
 
 
 def _state(spans, *, enabled=True):
+    pytest.importorskip("triton")
+    pytest.importorskip("megatron.core")
+    from art.megatron.flex_attn.attention import create_prefix_tree_attention_state
+
     group = torch.ones_like(spans)
     return create_prefix_tree_attention_state(
         group,
@@ -102,6 +94,10 @@ def test_hf_boundary_and_text_only_graph(monkeypatch) -> None:
 
 
 def test_sibling_images_and_shared_prefix() -> None:
+    pytest.importorskip("triton")
+    pytest.importorskip("megatron.core")
+    from art.megatron.flex_attn.attention import create_prefix_tree_attention_state
+
     groups = torch.tensor([[1, 1, 1, 2, 2, 3, 3]])
     state = create_prefix_tree_attention_state(
         groups,
@@ -119,6 +115,19 @@ def test_sibling_images_and_shared_prefix() -> None:
 
 @pytest.mark.parametrize("cp", [1, 2, 4])
 def test_image_straddles_cp_ranks_and_sliding_window(cp: int) -> None:
+    pytest.importorskip("triton")
+    pytest.importorskip("megatron.core")
+    from art.megatron.context_parallel.core_attention import (
+        prepare_vision_sliding_masks,
+    )
+    from art.megatron.context_parallel.layout_index import TokenLayoutIndex
+    from art.megatron.context_parallel.types import (
+        ArtContextParallelState,
+        ContextParallelConfig,
+        CpBlockMaskVariant,
+        RankRuntimePlan,
+    )
+
     # Repeated adjacent images without a delimiter must not merge.
     spans = torch.tensor([[0, *([1] * 1120), *([2] * 150), 0]], dtype=torch.int32)
     length = spans.numel()
@@ -186,3 +195,38 @@ def test_compiled_mask_reuses_graph_across_batches() -> None:
     assert not torch.equal(bidi, causal)
     assert not torch.equal(split, bidi)
     assert counter.frame_count == warm_count
+
+
+def test_vision_precision_restores_operator_state() -> None:
+    from art.megatron.vision import _ieee_fp32_compute
+
+    matmul = torch.backends.cuda.matmul
+    cudnn = torch.backends.cudnn
+    if not hasattr(matmul, "fp32_precision") or not hasattr(cudnn, "conv"):
+        pytest.skip("Requires operator-specific PyTorch precision settings")
+
+    # Reading the old cudnn.allow_tf32 flag can itself raise in this state.
+    def current():
+        return (
+            matmul.fp32_precision,
+            cudnn.conv.fp32_precision,
+            cudnn.rnn.fp32_precision,
+        )
+
+    saved = current()
+    try:
+        matmul.fp32_precision = "none"
+        cudnn.conv.fp32_precision = "ieee"
+        cudnn.rnn.fp32_precision = "tf32"
+        before = current()
+        with pytest.raises(RuntimeError, match="projection failed"):
+            with _ieee_fp32_compute():
+                with _ieee_fp32_compute():
+                    assert current() == ("ieee", "ieee", "tf32")
+                assert matmul.fp32_precision == "ieee"
+                raise RuntimeError("projection failed")
+        assert current() == before
+    finally:
+        matmul.fp32_precision, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision = (
+            saved
+        )
