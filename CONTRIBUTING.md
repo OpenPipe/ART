@@ -15,7 +15,7 @@ uv sync --group dev
 
 ### Code Quality Checks (prek)
 
-This project uses [prek](https://github.com/j178/prek) to run local checks (ruff, pyright, uv.lock sync, and unit tests). Before submitting a pull request, please ensure your code passes all quality checks:
+This project uses [prek](https://github.com/j178/prek) to run local checks (ruff, ty, uv.lock sync, and unit tests). Before submitting a pull request, please ensure your code passes all quality checks:
 
 ```bash
 # Install git hooks (optional but recommended)
@@ -30,7 +30,7 @@ You can also run individual hooks:
 ```bash
 uv run prek run ruff
 uv run prek run ruff-format
-uv run prek run pyright
+uv run prek run ty
 uv run prek run uv-lock-check
 uv run prek run pytest
 ```
