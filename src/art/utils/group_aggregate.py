@@ -58,8 +58,13 @@ def group_aggregate(
     if values.dim() < 2:
         raise ValueError("`values` must have at least 2 dimensions [B, S].")
 
-    if by.shape[:2] != values.shape[:2]:
+    if by.dim() < 2 or by.shape[:2] != values.shape[:2]:
         raise ValueError("`by` must match the first two dimensions of `values` (B, S).")
+
+    if any(d != 1 for d in by.shape[2:]):
+        raise ValueError(
+            "`by` trailing dimensions beyond (B, S) must all be of size 1."
+        )
 
     B, S, *feat_dims = values.shape
     device, dtype = values.device, values.dtype
@@ -83,7 +88,7 @@ def group_aggregate(
     # Flatten all dims to obtain the mapping once for the entire mini-batch.
     flat_ids = by.reshape(-1)
     _, inverse = torch.unique(flat_ids, sorted=False, return_inverse=True)
-    mapped_ids = inverse.view_as(by[:, :])  # shape [B, S]
+    mapped_ids = inverse.reshape(B, S)  # shape [B, S]
 
     num_groups = int(mapped_ids.max().item()) + 1  # contiguous 0..K-1
 
