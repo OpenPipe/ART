@@ -88,7 +88,7 @@ def group_aggregate(
     # Flatten all dims to obtain the mapping once for the entire mini-batch.
     flat_ids = by.reshape(-1)
     _, inverse = torch.unique(flat_ids, sorted=False, return_inverse=True)
-    mapped_ids = inverse.reshape(B, S) # shape [B, S]
+    mapped_ids = inverse.reshape(B, S)  # shape [B, S]
 
     num_groups = int(mapped_ids.max().item()) + 1  # contiguous 0..K-1
 
