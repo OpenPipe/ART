@@ -21,6 +21,7 @@ from .client import Scenario, TauBenchClient, _get_default_client, _sharded_tran
 openai_clients: dict[tuple[str, str], AsyncOpenAI] = {}
 CONTEXT_TOKEN_LIMIT = 32_768
 DEFAULT_MAX_COMPLETION_TOKENS = 4096
+DEFAULT_USER_MODEL_NAME = "gpt-6-luna"
 _POLICY_KEEPALIVE_LIMIT = 100_000
 _POLICY_CONNECT_RETRIES = 2
 _POLICY_MAX_RETRIES = 1
@@ -38,7 +39,7 @@ async def rollout(
     environment_idle_timeout_seconds: float | None = None,
     max_turns: int | None = None,
     chat_completion_kwargs: dict[str, Any] | None = None,
-    user_model_name: str = "gpt-4.1-2025-04-14",
+    user_model_name: str = DEFAULT_USER_MODEL_NAME,
     user_chat_completion_kwargs: dict[str, Any] | None = None,
     assert_costs: bool = False,
     retrieval_config: str | None = None,
@@ -59,7 +60,7 @@ async def rollout(
     base_model: str | None = None,
     max_turns: int | None = None,
     chat_completion_kwargs: dict[str, Any] | None = None,
-    user_model_name: str = "gpt-4.1-2025-04-14",
+    user_model_name: str = DEFAULT_USER_MODEL_NAME,
     user_chat_completion_kwargs: dict[str, Any] | None = None,
     assert_costs: bool = False,
     retrieval_config: str | None = None,
@@ -79,7 +80,7 @@ async def rollout(
     base_model: str | None = None,
     max_turns: int | None = None,
     chat_completion_kwargs: dict[str, Any] | None = None,
-    user_model_name: str = "gpt-4.1-2025-04-14",
+    user_model_name: str = DEFAULT_USER_MODEL_NAME,
     user_chat_completion_kwargs: dict[str, Any] | None = None,
     assert_costs: bool = False,
     retrieval_config: str | None = None,
@@ -349,9 +350,16 @@ def _requested_completion_tokens(
     return requested_completion_tokens
 
 
+def _is_gpt_6_luna(normalized_model_name: str) -> bool:
+    return normalized_model_name.rsplit("/", 1)[-1].startswith("gpt-6-luna")
+
+
 def default_user_llm_args(user_model_name: str) -> dict[str, Any]:
     args: dict[str, Any] = {"temperature": 0.0}
     normalized = user_model_name.lower()
+
+    if _is_gpt_6_luna(normalized):
+        args["reasoning_effort"] = "none"
 
     api_key_env: str | None = None
     if normalized.startswith("openrouter/"):
