@@ -702,7 +702,9 @@ async def test_rollout_supports_string_model_args(
     assert trajectory.metrics["tokens/prompt"] == 10
     assert trajectory.metrics["tokens/completion"] == 5
     assert client.deleted == ["env-1"]
-    assert client.create_kwargs["user_llm"] == "gpt-4.1-2025-04-14"
+    assert client.create_kwargs["user_llm"] == "gpt-6-luna"
+    assert client.create_kwargs["user_llm_args"]["temperature"] == 0.0
+    assert client.create_kwargs["user_llm_args"]["reasoning_effort"] == "none"
     assert client.create_kwargs["idle_timeout_seconds"] == (idle_timeout or 30 * 60)
     policy_client: Any = rollout_module.openai_clients[
         ("http://model.test/v1", "model-key")
@@ -1236,3 +1238,58 @@ async def test_environment_parent_cancel_does_not_renew_delete_deadline(
         await asyncio.gather(task, return_exceptions=True)
     await asyncio.sleep(0)
     assert asyncio.all_tasks() == before
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_env", "expected_key"),
+    [
+        ("gpt-6-luna", "OPENAI_API_KEY", "sk-openai"),
+        ("openai/gpt-6-luna", "OPENAI_API_KEY", "sk-openai"),
+        ("openrouter/openai/gpt-6-luna", "OPENROUTER_API_KEY", "sk-openrouter"),
+        ("GPT-6-Luna-2026-10-01", "OPENAI_API_KEY", "sk-openai"),
+    ],
+)
+def test_default_user_llm_args_sets_reasoning_effort_none_for_gpt_6_luna(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    expected_env: str,
+    expected_key: str,
+) -> None:
+    rollout_module = importlib.import_module("art.tau_bench.rollout")
+    for key in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(expected_env, expected_key)
+
+    args = rollout_module.default_user_llm_args(model_name)
+
+    assert args == {
+        "temperature": 0.0,
+        "reasoning_effort": "none",
+        "api_key": expected_key,
+    }
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "gpt-4.1-2025-04-14",
+        "gpt-6-astra",
+        "anthropic/claude-sonnet-4-6",
+        "gemini/gemini-2.5-flash",
+    ],
+)
+def test_default_user_llm_args_omits_reasoning_effort_for_other_models(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+) -> None:
+    rollout_module = importlib.import_module("art.tau_bench.rollout")
+    for key in (
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    assert rollout_module.default_user_llm_args(model_name) == {"temperature": 0.0}
