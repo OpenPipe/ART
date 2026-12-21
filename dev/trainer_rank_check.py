@@ -583,13 +583,15 @@ def _slot_gradients(
     requests: Sequence[ForwardInput],
     slots: Sequence[str],
 ) -> dict[str, list[torch.Tensor]]:
+    from art.trainer_rank._impl import _effective_param_grad
+
     rank.zero_grad()
     _output_loss(rank.dp_rank_forward(requests)).backward()
     return {
         slot: [
             torch.zeros_like(parameter, dtype=torch.float32, device="cpu")
-            if parameter.grad is None
-            else parameter.grad.detach().float().cpu().clone()
+            if (gradient := _effective_param_grad(parameter)) is None
+            else gradient.detach().float().cpu().clone()
             for parameter in rank._checkpoint_slots[slot].params
         ]
         for slot in slots

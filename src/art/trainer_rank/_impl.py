@@ -1006,8 +1006,22 @@ class _CheckpointSlot:
     )
 
 
+def _effective_param_grad(param: torch.nn.Parameter) -> torch.Tensor | None:
+    main_grad = getattr(param, "main_grad", None)
+    grad = param.grad
+    if main_grad is None and grad is None:
+        return None
+    if main_grad is not None and grad is not None:
+        return (
+            main_grad.detach()
+            .to(dtype=torch.float32)
+            .add(grad.detach().to(dtype=torch.float32))
+        )
+    return main_grad if main_grad is not None else grad
+
+
 def _has_param_grad(param: torch.nn.Parameter) -> bool:
-    return param.grad is not None or getattr(param, "main_grad", None) is not None
+    return _effective_param_grad(param) is not None
 
 
 def _clear_param_grad(param: torch.nn.Parameter) -> None:
@@ -1041,11 +1055,10 @@ def _install_slot_fp32_grad_hooks(slot: _CheckpointSlot) -> None:
             or hasattr(param, "main_grad")
         ):
             continue
+        handle = param.register_post_accumulate_grad_hook(_accumulate_param_main_grad)
+        slot.grad_hook_handles.append(handle)
         setattr(param, "_art_fp32_grad_accum", True)
         setattr(param, "main_grad", None)
-        slot.grad_hook_handles.append(
-            param.register_post_accumulate_grad_hook(_accumulate_param_main_grad)
-        )
 
 
 def _detach_slot_fp32_grad_hooks(slot: _CheckpointSlot) -> None:
@@ -1064,20 +1077,10 @@ def _param_fp32_grad(
     *,
     scale_grads: float,
 ) -> torch.Tensor:
-    main_grad = getattr(param, "main_grad", None)
-    grad = param.grad
-    if main_grad is None and grad is None:
+    grad = _effective_param_grad(param)
+    if grad is None:
         return torch.zeros_like(param, dtype=torch.float32)
-    if main_grad is not None and grad is not None:
-        return (
-            main_grad.detach()
-            .to(dtype=torch.float32)
-            .add(grad.detach().to(dtype=torch.float32))
-            .mul_(scale_grads)
-        )
-    source = main_grad if main_grad is not None else grad
-    assert source is not None
-    return source.detach().to(dtype=torch.float32, copy=True).mul_(scale_grads)
+    return grad.detach().to(dtype=torch.float32, copy=True).mul_(scale_grads)
 
 
 _KeySetDigest = tuple[int, bytes]

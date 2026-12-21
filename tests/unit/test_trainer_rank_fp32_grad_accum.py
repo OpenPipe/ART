@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.util
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -15,6 +17,7 @@ from art.trainer_rank._impl import (
     TrainerRankSlotStateError,
     _CheckpointSlot,
     _detach_slot_fp32_grad_hooks,
+    _effective_param_grad,
     _install_slot_fp32_grad_hooks,
     _param_fp32_grad,
 )
@@ -274,3 +277,95 @@ def test_pending_adapter_gradient_bytes_prices_fp32_staging_until_allocated(
 
     unhooked_param.sum().backward()
     assert trainer._pending_adapter_gradient_bytes(refs) == ()
+
+
+def _load_dev_module(
+    monkeypatch: pytest.MonkeyPatch, name: str, filename: str
+) -> ModuleType:
+    path = Path(__file__).resolve().parents[2] / "dev" / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_dev_gradient_readers_use_effective_grad_and_distinguish_absent_from_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "dev"))
+    check_mod = _load_dev_module(
+        monkeypatch, "_test_dev_trainer_rank_check", "trainer_rank_check.py"
+    )
+    landing_mod = _load_dev_module(
+        monkeypatch,
+        "_test_dev_trainer_rank_landing",
+        "trainer_rank_landing_acceptance.py",
+    )
+    recompute_mod = _load_dev_module(
+        monkeypatch,
+        "_test_dev_trainer_rank_recompute",
+        "trainer_rank_recompute_memory.py",
+    )
+
+    param = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))
+    slot = _CheckpointSlot(params=(param,))
+    _install_slot_fp32_grad_hooks(slot)
+    trainer = _make_fake_rank("policy", slot)
+
+    # Absent gradient before backward: effective grad is None, recompute reports 0 tensors.
+    assert _effective_param_grad(param) is None
+    assert recompute_mod._slot_gradient_tensors(trainer, "policy") == []
+    assert torch.equal(
+        landing_mod._lora_gradients(trainer, "policy")[0],
+        torch.zeros(4, 4, dtype=torch.float32),
+    )
+
+    # Hooked backward drains .grad into FP32 main_grad; all three readers see it.
+    scale = torch.full((4, 4), 0.75, dtype=torch.bfloat16)
+    setattr(
+        trainer,
+        "dp_rank_forward",
+        lambda _requests: [
+            SimpleNamespace(
+                target_logprobs=None,
+                top_k=None,
+                logits=None,
+                hidden_states=(param * scale).float(),
+            )
+        ],
+    )
+    slot_grads = check_mod._slot_gradients(trainer, [], ["policy"])
+    assert param.grad is None
+    eff_after_bw = _effective_param_grad(param)
+    assert eff_after_bw is not None
+    assert bool(slot_grads["policy"][0].count_nonzero())
+    assert torch.allclose(slot_grads["policy"][0], eff_after_bw.cpu())
+
+    landing_grads = landing_mod._lora_gradients(trainer, "policy")
+    assert len(landing_grads) == 1
+    assert torch.allclose(landing_grads[0], eff_after_bw.cpu())
+
+    recompute_grads = recompute_mod._slot_gradient_tensors(trainer, "policy")
+    assert len(recompute_grads) == 1
+    assert torch.allclose(recompute_grads[0], eff_after_bw)
+
+    # After zero_grad(), effective grad is absent (None) again.
+    trainer.zero_grad()
+    assert _effective_param_grad(param) is None
+    assert recompute_mod._slot_gradient_tensors(trainer, "policy") == []
+    assert torch.equal(
+        landing_mod._lora_gradients(trainer, "policy")[0],
+        torch.zeros(4, 4, dtype=torch.float32),
+    )
+
+    # Explicit zero gradient stays distinct from absent (None).
+    (param * 0.0).sum().backward()
+    assert param.grad is None
+    zero_eff = _effective_param_grad(param)
+    assert zero_eff is not None
+    assert not bool(zero_eff.count_nonzero())
+    zero_recompute = recompute_mod._slot_gradient_tensors(trainer, "policy")
+    assert len(zero_recompute) == 1
+    assert not bool(zero_recompute[0].count_nonzero())

@@ -2159,6 +2159,8 @@ def _rollback_load(
     name: str,
     previous: object,
     group: dist.ProcessGroup | None,
+    *,
+    staged_slot: object = None,
 ) -> None:
     def rollback() -> None:
         from art.trainer_rank._impl import (
@@ -2170,6 +2172,8 @@ def _rollback_load(
         temp_slot = trainer._checkpoint_slots.pop(temporary, None)
         if temp_slot is not None:
             _detach_slot_fp32_grad_hooks(temp_slot)
+        if isinstance(staged_slot, _CheckpointSlot) and staged_slot is not temp_slot:
+            _detach_slot_fp32_grad_hooks(staged_slot)
         if previous is None:
             trainer._checkpoint_slots.pop(name, None)
         else:
@@ -2265,6 +2269,7 @@ def _load_checkpoint(
     temporary = f"__art_loading_{uuid.uuid4().hex}"
     snapshot = _slot_snapshot(trainer)
     previous = trainer._checkpoint_slots.get(name)
+    staged_slot: Any = None
     try:
         loaded = _phase(
             lambda: trainer._load_checkpoint_slot(
@@ -2302,9 +2307,13 @@ def _load_checkpoint(
             ),
             snapshot=forward_only,
         )
-        if not forward_only:
-            _install_slot_fp32_grad_hooks(staged_slot)
         trainer._checkpoint_slots[temporary] = staged_slot
+        if not forward_only:
+            _phase(
+                lambda: _install_slot_fp32_grad_hooks(staged_slot),
+                "install checkpoint grad hooks",
+                group,
+            )
         _phase(
             lambda: trainer._validate_loaded_checkpoint_config(temporary, config),
             "validate loaded checkpoint config",
@@ -2338,7 +2347,15 @@ def _load_checkpoint(
         if previous is not None:
             _detach_slot_fp32_grad_hooks(previous)
     except BaseException:
-        _rollback_load(trainer, snapshot, temporary, name, previous, group)
+        _rollback_load(
+            trainer,
+            snapshot,
+            temporary,
+            name,
+            previous,
+            group,
+            staged_slot=staged_slot,
+        )
         raise
 
 

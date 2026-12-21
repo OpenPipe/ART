@@ -1222,10 +1222,12 @@ def _assert_tp_peers_agree(fingerprint: dict[str, object], label: str) -> None:
 def _lora_gradients(rank: Any, slot: str) -> list[Any]:
     import torch
 
+    from art.trainer_rank._impl import _effective_param_grad
+
     return [
         torch.zeros_like(parameter, dtype=torch.float32, device="cpu")
-        if parameter.grad is None
-        else parameter.grad.detach().float().cpu().clone()
+        if (gradient := _effective_param_grad(parameter)) is None
+        else gradient.detach().float().cpu().clone()
         for parameter in rank._checkpoint_slots[slot].params
     ]
 
