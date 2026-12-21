@@ -32,6 +32,15 @@ def test_advantages_above_std_guard_are_normalized():
     assert compute_advantages([0.0, 4e-8]) == pytest.approx([-1.0, 1.0])
 
 
+@pytest.mark.parametrize("normalize", [True, False])
+def test_reward_offset_preserves_small_advantages(normalize):
+    rewards = [0.0, 4e-8]
+    shifted = [reward + 1.0 for reward in rewards]
+    assert compute_advantages(shifted, normalize) == pytest.approx(
+        compute_advantages(rewards, normalize)
+    )
+
+
 def test_advantage_normalization_can_be_disabled():
     assert compute_advantages([0.0, 1.0, 2.0, 3.0], False) == [-1.5, -0.5, 0.5, 1.5]
 
