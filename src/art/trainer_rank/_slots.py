@@ -757,7 +757,10 @@ def _selected_dynamic_checkpoints(
 def _checkpoint_grad_flags(self: TrainerRank, names: Sequence[str]) -> tuple[bool, ...]:
     flags = _impl.torch.tensor(
         [
-            any(param.grad is not None for param in self._checkpoint_slots[name].params)
+            any(
+                _impl._has_param_grad(param)
+                for param in self._checkpoint_slots[name].params
+            )
             for name in names
         ],
         device=self.device,
@@ -878,7 +881,7 @@ def _guard_slot_can_load(self: TrainerRank, ref: "LoRASlotRef") -> None:
         raise _impl.TrainerRankSlotStateError(
             f"Cannot load over forward-only snapshot checkpoint {ref.name!r}"
         )
-    if slot is not None and any(param.grad is not None for param in slot.params):
+    if slot is not None and any(_impl._has_param_grad(param) for param in slot.params):
         raise _impl.TrainerRankSlotStateError(
             f"Cannot load checkpoint {ref.name!r} while it has accumulated "
             "gradients. Call optim_step() or zero_grad() before replacing it."

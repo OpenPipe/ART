@@ -2161,13 +2161,18 @@ def _rollback_load(
     group: dist.ProcessGroup | None,
 ) -> None:
     def rollback() -> None:
+        from art.trainer_rank._impl import (
+            _CheckpointSlot,
+            _detach_slot_fp32_grad_hooks,
+        )
+
         _restore_slots(snapshot)
-        trainer._checkpoint_slots.pop(temporary, None)
+        temp_slot = trainer._checkpoint_slots.pop(temporary, None)
+        if temp_slot is not None:
+            _detach_slot_fp32_grad_hooks(temp_slot)
         if previous is None:
             trainer._checkpoint_slots.pop(name, None)
         else:
-            from art.trainer_rank._impl import _CheckpointSlot
-
             trainer._checkpoint_slots[name] = cast(_CheckpointSlot, previous)
 
     _phase(rollback, "roll back checkpoint load", group)
@@ -2281,9 +2286,13 @@ def _load_checkpoint(
         if forward_only:
             for param in params:
                 param.requires_grad_(False)
-        from art.trainer_rank._impl import _CheckpointSlot
+        from art.trainer_rank._impl import (
+            _CheckpointSlot,
+            _detach_slot_fp32_grad_hooks,
+            _install_slot_fp32_grad_hooks,
+        )
 
-        trainer._checkpoint_slots[temporary] = _CheckpointSlot(
+        staged_slot = _CheckpointSlot(
             params,
             config,
             custom_payload=(
@@ -2293,6 +2302,9 @@ def _load_checkpoint(
             ),
             snapshot=forward_only,
         )
+        if not forward_only:
+            _install_slot_fp32_grad_hooks(staged_slot)
+        trainer._checkpoint_slots[temporary] = staged_slot
         _phase(
             lambda: trainer._validate_loaded_checkpoint_config(temporary, config),
             "validate loaded checkpoint config",
@@ -2323,6 +2335,8 @@ def _load_checkpoint(
             trainer._checkpoint_slots[name] = staged
 
         _phase(commit, "commit checkpoint", group)
+        if previous is not None:
+            _detach_slot_fp32_grad_hooks(previous)
     except BaseException:
         _rollback_load(trainer, snapshot, temporary, name, previous, group)
         raise

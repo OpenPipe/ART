@@ -2012,7 +2012,12 @@ def _pending_adapter_gradient_bytes(
             and param.grad is None
             and getattr(param, "main_grad", None) is None
         ):
-            sizes[layer_of[param_id]] += param.numel() * param.element_size()
+            grad_element_size = (
+                max(4, param.element_size())
+                if getattr(param, "_art_fp32_grad_accum", False)
+                else param.element_size()
+            )
+            sizes[layer_of[param_id]] += param.numel() * grad_element_size
     result = tuple(sizes) if any(sizes) else ()
     if inventory is not None and inventory.rank is self:
         inventory.pending_gradients[refs] = result
