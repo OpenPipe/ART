@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import importlib.util
 from pathlib import Path
 import sys
@@ -369,3 +370,177 @@ def test_dev_gradient_readers_use_effective_grad_and_distinguish_absent_from_zer
     zero_recompute = recompute_mod._slot_gradient_tensors(trainer, "policy")
     assert len(zero_recompute) == 1
     assert not bool(zero_recompute[0].count_nonzero())
+
+
+def _load_real_lora_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Import ``art.megatron.lora``, stubbing missing GPU deps on CPU-only CI."""
+    if (
+        importlib.util.find_spec("megatron") is not None
+        and importlib.util.find_spec("megatron.bridge") is not None
+        and importlib.util.find_spec("megatron.core") is not None
+        and importlib.util.find_spec("quack") is not None
+    ):
+        return importlib.import_module("art.megatron.lora")
+
+    class _DummyBase(torch.nn.Module):
+        pass
+
+    def _pkg(name: str) -> ModuleType:
+        mod: Any = ModuleType(name)
+        mod.__path__ = []
+        return cast(ModuleType, mod)
+
+    ps_mod: Any = ModuleType("megatron.core.parallel_state")
+    ps_mod.get_expert_model_parallel_rank = lambda: 0
+    ps_mod.get_expert_data_parallel_rank = lambda: 0
+    ps_mod.get_data_parallel_rank = lambda **_kwargs: 0
+    ps_mod.get_tensor_model_parallel_world_size = lambda: 1
+    ps_mod.get_tensor_model_parallel_rank = lambda: 0
+    ps_mod.get_expert_tensor_parallel_group = lambda **_kwargs: None
+    ps_mod.get_expert_tensor_and_model_parallel_group = lambda **_kwargs: None
+    ps_mod.get_pipeline_model_parallel_world_size = lambda: 1
+
+    te_mod = ModuleType("megatron.core.extensions.transformer_engine")
+    for cls_name in (
+        "TEColumnParallelGroupedLinear",
+        "TEColumnParallelLinear",
+        "TELayerNormColumnParallelLinear",
+        "TERowParallelGroupedLinear",
+        "TERowParallelLinear",
+    ):
+        setattr(te_mod, cls_name, _DummyBase)
+
+    gdn_mod: Any = ModuleType("megatron.core.ssm.gated_delta_net")
+    gdn_mod.GatedDeltaNet = _DummyBase
+
+    mappings_mod = ModuleType("megatron.core.tensor_parallel.mappings")
+    for fn_name in (
+        "copy_to_tensor_model_parallel_region",
+        "gather_from_sequence_parallel_region",
+        "reduce_from_tensor_model_parallel_region",
+        "reduce_scatter_to_sequence_parallel_region",
+    ):
+        setattr(mappings_mod, fn_name, lambda x: x)
+
+    attn_mod: Any = ModuleType("megatron.core.transformer.attention")
+    attn_mod.SelfAttention = _DummyBase
+
+    experts_mod: Any = ModuleType("megatron.core.transformer.moe.experts")
+    experts_mod.TEGroupedMLP = _DummyBase
+
+    router_mod: Any = ModuleType("megatron.core.transformer.moe.router")
+    router_mod.TopKRouter = _DummyBase
+
+    layer_mod: Any = ModuleType("megatron.core.transformer.transformer_layer")
+    layer_mod.TransformerLayer = _DummyBase
+
+    provider_mod: Any = ModuleType("megatron.bridge.models.gpt_provider")
+    provider_mod.GPTModelProvider = object
+
+    class _AutoMapping:
+        @staticmethod
+        def register_module_type(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    param_mapping_mod: Any = ModuleType(
+        "megatron.bridge.models.conversion.param_mapping"
+    )
+    param_mapping_mod.AutoMapping = _AutoMapping
+
+    quack_mod: Any = ModuleType("art.megatron.kernels.cute_grouped_lora_quack")
+    quack_mod.quack_grouped_lora = lambda *args, **kwargs: None
+    quack_mod.quack_grouped_lora_dual = lambda *args, **kwargs: None
+
+    stubs: dict[str, ModuleType] = {
+        "megatron": _pkg("megatron"),
+        "megatron.bridge": _pkg("megatron.bridge"),
+        "megatron.bridge.models": _pkg("megatron.bridge.models"),
+        "megatron.bridge.models.gpt_provider": provider_mod,
+        "megatron.bridge.models.conversion": _pkg("megatron.bridge.models.conversion"),
+        "megatron.bridge.models.conversion.param_mapping": param_mapping_mod,
+        "megatron.core": _pkg("megatron.core"),
+        "megatron.core.parallel_state": ps_mod,
+        "megatron.core.extensions": _pkg("megatron.core.extensions"),
+        "megatron.core.extensions.transformer_engine": te_mod,
+        "megatron.core.ssm": _pkg("megatron.core.ssm"),
+        "megatron.core.ssm.gated_delta_net": gdn_mod,
+        "megatron.core.tensor_parallel": _pkg("megatron.core.tensor_parallel"),
+        "megatron.core.tensor_parallel.mappings": mappings_mod,
+        "megatron.core.transformer": _pkg("megatron.core.transformer"),
+        "megatron.core.transformer.attention": attn_mod,
+        "megatron.core.transformer.moe": _pkg("megatron.core.transformer.moe"),
+        "megatron.core.transformer.moe.experts": experts_mod,
+        "megatron.core.transformer.moe.router": router_mod,
+        "megatron.core.transformer.transformer_layer": layer_mod,
+        "art.megatron.kernels.cute_grouped_lora_quack": quack_mod,
+    }
+    for name, mod in stubs.items():
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "art.megatron.lora", raising=False)
+    monkeypatch.delitem(sys.modules, "art.megatron.expert_parallel", raising=False)
+    lora_mod = importlib.import_module("art.megatron.lora")
+    monkeypatch.setitem(sys.modules, "art.megatron.lora", lora_mod)
+    return lora_mod
+
+
+def test_lora_overwrite_guard_detects_live_fp32_main_grad(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = _load_real_lora_module(monkeypatch)
+    monkeypatch.setattr(lm.ps, "get_expert_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lm.ps, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    lora = lm.LoRA(
+        prefix,
+        in_features=6,
+        out_features=4,
+        rank=2,
+        alpha=4.0,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+    )
+    ref = lm.LoRASlotRef("checkpoint", "policy")
+    adapter_v1 = {
+        f"{prefix}.lora_A.weight": torch.ones(2, 6, dtype=torch.bfloat16),
+        f"{prefix}.lora_B.weight": torch.full((4, 2), 0.5, dtype=torch.bfloat16),
+    }
+    adapter_v2 = {
+        f"{prefix}.lora_A.weight": torch.full((2, 6), 2.0, dtype=torch.bfloat16),
+        f"{prefix}.lora_B.weight": torch.full((4, 2), 1.5, dtype=torch.bfloat16),
+    }
+
+    assert lora.load_lora_slot(ref, adapter_v1, alpha=4.0, requires_grad=True)
+    slot_params = tuple(lora.lora_slot_params(ref))
+    slot = _CheckpointSlot(params=slot_params)
+    _install_slot_fp32_grad_hooks(slot)
+    trainer = _make_fake_rank("policy", slot)
+
+    assert not lora._has_live_slot_grads(ref)
+
+    # Accumulate gradient into FP32 main_grad on A_T; param.grad is drained to None.
+    slot_params[0].sum().backward()
+    assert all(param.grad is None for param in slot_params)
+    assert _main_grad(slot_params[0]).dtype == torch.float32
+    assert lora._has_live_slot_grads(ref)
+
+    with pytest.raises(RuntimeError, match="Cannot overwrite live LoRA slot"):
+        lora.load_lora_slot(ref, adapter_v2, alpha=4.0, requires_grad=True)
+    assert tuple(lora.lora_slot_params(ref)) == slot_params
+
+    # Clearing grads via zero_grad() re-enables slot overwrite.
+    trainer.zero_grad()
+    assert not lora._has_live_slot_grads(ref)
+    assert lora.load_lora_slot(ref, adapter_v2, alpha=4.0, requires_grad=True)
+
+    # Also verify B_T alone holding FP32 main_grad triggers the overwrite guard.
+    slot_params_v2 = tuple(lora.lora_slot_params(ref))
+    slot_v2 = _CheckpointSlot(params=slot_params_v2)
+    _install_slot_fp32_grad_hooks(slot_v2)
+    slot_params_v2[1].sum().backward()
+    assert all(param.grad is None for param in slot_params_v2)
+    assert _main_grad(slot_params_v2[1]).dtype == torch.float32
+    assert lora._has_live_slot_grads(ref)
+    with pytest.raises(RuntimeError, match="Cannot overwrite live LoRA slot"):
+        lora.load_lora_slot(ref, adapter_v1, alpha=4.0, requires_grad=True)

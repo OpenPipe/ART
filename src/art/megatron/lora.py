@@ -993,7 +993,8 @@ class LoRA(torch.nn.Module):
     def _has_live_slot_grads(self, ref: LoRASlotRef) -> bool:
         slot = self._slot(ref)
         return slot is not None and any(
-            param.grad is not None for param in (slot.A_T, slot.B_T)
+            param.grad is not None or getattr(param, "main_grad", None) is not None
+            for param in (slot.A_T, slot.B_T)
         )
 
     def load_lora(self, adapter_model: dict[str, torch.Tensor]) -> None:
