@@ -1001,6 +1001,86 @@ class _CheckpointSlot:
     custom: dict[str, _CustomObject] = dataclass_field(default_factory=dict)
     custom_payload: "PreparedCustomPayload | None" = None
     snapshot: bool = False
+    grad_hook_handles: list[Any] = dataclass_field(
+        default_factory=list, repr=False, compare=False
+    )
+
+
+def _effective_param_grad(param: torch.nn.Parameter) -> torch.Tensor | None:
+    main_grad = getattr(param, "main_grad", None)
+    grad = param.grad
+    if main_grad is None and grad is None:
+        return None
+    if main_grad is not None and grad is not None:
+        return (
+            main_grad.detach()
+            .to(dtype=torch.float32)
+            .add(grad.detach().to(dtype=torch.float32))
+        )
+    return main_grad if main_grad is not None else grad
+
+
+def _has_param_grad(param: torch.nn.Parameter) -> bool:
+    return _effective_param_grad(param) is not None
+
+
+def _clear_param_grad(param: torch.nn.Parameter) -> None:
+    param.grad = None
+    if getattr(param, "_art_fp32_grad_accum", False):
+        setattr(param, "main_grad", None)
+
+
+def _accumulate_param_main_grad(param: torch.nn.Parameter) -> None:
+    grad = param.grad
+    if grad is None:
+        return
+    param.grad = None
+    main_grad = getattr(param, "main_grad", None)
+    if main_grad is None:
+        setattr(param, "main_grad", grad.detach().to(dtype=torch.float32))
+    else:
+        main_grad.add_(grad.detach())
+
+
+def _install_slot_fp32_grad_hooks(slot: _CheckpointSlot) -> None:
+    if slot.snapshot:
+        return
+    for param in slot.params:
+        if (
+            not param.requires_grad
+            or not param.is_floating_point()
+            or param.element_size() >= 4
+            or getattr(param, "_art_custom_checkpoint_param", False)
+            or getattr(param, "_art_fp32_grad_accum", False)
+            or hasattr(param, "main_grad")
+        ):
+            continue
+        handle = param.register_post_accumulate_grad_hook(_accumulate_param_main_grad)
+        slot.grad_hook_handles.append(handle)
+        setattr(param, "_art_fp32_grad_accum", True)
+        setattr(param, "main_grad", None)
+
+
+def _detach_slot_fp32_grad_hooks(slot: _CheckpointSlot) -> None:
+    for handle in slot.grad_hook_handles:
+        handle.remove()
+    slot.grad_hook_handles.clear()
+    for param in slot.params:
+        if getattr(param, "_art_fp32_grad_accum", False):
+            if hasattr(param, "main_grad"):
+                delattr(param, "main_grad")
+            delattr(param, "_art_fp32_grad_accum")
+
+
+def _param_fp32_grad(
+    param: torch.nn.Parameter,
+    *,
+    scale_grads: float,
+) -> torch.Tensor:
+    grad = _effective_param_grad(param)
+    if grad is None:
+        return torch.zeros_like(param, dtype=torch.float32)
+    return grad.detach().to(dtype=torch.float32, copy=True).mul_(scale_grads)
 
 
 _KeySetDigest = tuple[int, bytes]
@@ -2650,7 +2730,7 @@ class TrainerRank:
             optimizer.zero_grad()
         for slot in self._checkpoint_slots.values():
             for param in slot.params:
-                param.grad = None
+                _clear_param_grad(param)
         self._prune_slot_graphs()
 
     def module(
@@ -3919,12 +3999,7 @@ class TrainerRank:
             buckets.setdefault(key, (group, op, []))[2].append(grad)
 
         grads = tuple(
-            (
-                torch.zeros_like(param, dtype=torch.float32)
-                if param.grad is None
-                else param.grad.detach().float().mul(scale_grads)
-            )
-            for param in params
+            _param_fp32_grad(param, scale_grads=scale_grads) for param in params
         )
         for param, grad in zip(params, grads, strict=True):
             if bool(getattr(param, "allreduce", True)):

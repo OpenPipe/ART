@@ -269,7 +269,7 @@ def _dynamic_optim_step(
     if not math.isfinite(grad_norm):
         for name in checkpoint_names:
             for param in self._checkpoint_slots[name].params:
-                param.grad = None
+                _impl._clear_param_grad(param)
             self._prune_slot_graphs(self._slot_ref(name))
         return metrics
     previous = {
@@ -320,7 +320,7 @@ def _dynamic_optim_step(
         with _impl.torch.no_grad():
             for model, master in zip(model_params, dynamic.master_params, strict=True):
                 model.copy_(master)
-                model.grad = None
+                _impl._clear_param_grad(model)
         self._prune_slot_graphs(self._slot_ref(name))
         self._checkpoint_slots[name].revision += 1
     return metrics
@@ -337,7 +337,7 @@ def _dynamic_param_step_flags(
     if not custom:
         return (True,) * len(params)
     flags = _impl.torch.tensor(
-        [param.grad is not None for _, param in custom],
+        [_impl._has_param_grad(param) for _, param in custom],
         device=self.device,
         dtype=_impl.torch.int32,
     )

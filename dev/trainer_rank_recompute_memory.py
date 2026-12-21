@@ -17,10 +17,21 @@ import os
 from pathlib import Path
 import subprocess
 import time
+from typing import Any
 
 from dotenv import load_dotenv
 import torch
 import torch.distributed as dist
+
+
+def _slot_gradient_tensors(rank: Any, slot: str) -> list[torch.Tensor]:
+    from art.trainer_rank._impl import _effective_param_grad
+
+    return [
+        gradient
+        for p in rank._checkpoint_slots[slot].params
+        if (gradient := _effective_param_grad(p)) is not None
+    ]
 
 
 def main() -> None:
@@ -278,11 +289,7 @@ def main() -> None:
                 torch.cuda.synchronize()
                 backward_peak = torch.cuda.max_memory_allocated()
                 backward_seconds = time.monotonic() - started
-                gradients = [
-                    p.grad
-                    for p in rank._checkpoint_slots[slot].params
-                    if p.grad is not None
-                ]
+                gradients = _slot_gradient_tensors(rank, slot)
                 emit(
                     {
                         **row,

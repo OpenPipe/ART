@@ -2312,7 +2312,20 @@ def _checkpoint_load_failure_worker(
         trainer._local_lora_adapter_templates = lambda: {}  # type: ignore[method-assign]
         trainer._guard_slot_can_load = lambda _ref: None  # type: ignore[method-assign]
         trainer._load_checkpoint_slot = lambda *_args, **_kwargs: 1  # type: ignore[method-assign]
-        trainer._validate_checkpoint_consistency = lambda *_args: ()  # type: ignore[method-assign]
+        hook_params: tuple[torch.nn.Parameter, ...] = ()
+        if phase in ("hooks", "commit"):
+            first_param = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            second_param = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            if phase == "hooks" and rank == 1:
+                setattr(
+                    second_param,
+                    "register_post_accumulate_grad_hook",
+                    lambda _hook: (_ for _ in ()).throw(
+                        RuntimeError("injected hook registration")
+                    ),
+                )
+            hook_params = (first_param, second_param)
+        trainer._validate_checkpoint_consistency = lambda *_args: hook_params  # type: ignore[method-assign]
         trainer._validate_loaded_checkpoint_config = lambda *_args: None  # type: ignore[method-assign]
         trainer._restore_canonical_optimizer = lambda *_args: cast(Any, object())  # type: ignore[method-assign]
         setattr(checkpoint_module, "_slot_snapshot", lambda *_args: ())
@@ -2413,6 +2426,14 @@ def _checkpoint_load_failure_worker(
         assert not any(
             name.startswith("__art_loading_") for name in trainer._checkpoint_slots
         )
+        for param in hook_params:
+            assert not getattr(param, "_art_fp32_grad_accum", False)
+            assert not hasattr(param, "main_grad")
+        if hook_params:
+            sum(param.sum() for param in hook_params).backward()
+            for param in hook_params:
+                assert param.grad is not None
+                assert not hasattr(param, "main_grad")
         completed = torch.tensor(1)
         dist.all_reduce(completed)
         assert completed.item() == world_size
@@ -2432,7 +2453,7 @@ def _checkpoint_load_failure_worker(
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("phase", ("read", "optimizer", "commit", "export"))
+@pytest.mark.parametrize("phase", ("read", "hooks", "optimizer", "commit", "export"))
 def test_checkpoint_load_failure_is_collective_and_transactional(
     tmp_path: Path, phase: str
 ) -> None:
