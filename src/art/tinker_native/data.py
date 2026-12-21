@@ -36,7 +36,8 @@ def compute_advantages(
         return []
     if all(abs(reward - rewards[0]) <= 1e-12 for reward in rewards[1:]):
         return [0.0] * len(rewards)
-    rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
+    # Rounding before centering can turn distinct rewards into a constant group.
+    rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
     centered = rewards_tensor - rewards_tensor.mean()
     if not normalize_advantages:
         return centered.tolist()
