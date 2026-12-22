@@ -13,7 +13,7 @@ dependencies = [
     "requests>=2.32.0",
     "typing-extensions>=4.13",
     "typer>=0.15.2",
-    "litellm>=1.71.1,<=1.82.0",
+    "litellm>=1.71.1,!=1.82.7,!=1.82.8,!=1.107.0",
     "weave>=0.54.0",
     "polars>=1.26.0",
     "tblib>=3.0.0",
