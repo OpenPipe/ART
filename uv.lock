@@ -4508,7 +4508,7 @@ requires-dist = [
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=0.3.51" },
     { name = "langchain-openai", marker = "extra == 'langgraph'", specifier = ">=0.3.27" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.6.2" },
-    { name = "litellm", specifier = ">=1.71.1,<=1.82.0" },
+    { name = "litellm", specifier = ">=1.71.1,!=1.82.7,!=1.82.8,!=1.107.0" },
     { name = "matplotlib", marker = "extra == 'plotting'", specifier = ">=3.10.1" },
     { name = "msgspec", marker = "extra == 'distributed'", specifier = ">=0.21.0" },
     { name = "msgspec", marker = "extra == 'distributed-cu130'", specifier = ">=0.21.0" },
