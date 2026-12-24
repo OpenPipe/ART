@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from ..model import Model, TrainableModel
 
 
+def _model_artifact_uri(model: "Model") -> str:
+    # A run name identifies an artifact only within its W&B entity and project.
+    return f"wandb-artifact:///{model.entity}/{model.project}/{model._storage_name()}"
+
+
 def _extract_step_from_wandb_artifact(artifact: "Artifact") -> int | None:
     """Extract step number from a W&B artifact's aliases."""
     for alias in artifact.aliases:
@@ -159,11 +164,9 @@ class ServerlessBackend:
                   adapter_lease, otherwise latest checkpoint.
         """
         assert model.entity is not None, "Model entity is required"
+        base_name = _model_artifact_uri(model)
         if step is None:
-            step = pinned_inference_step(model._storage_name())
-        base_name = (
-            f"wandb-artifact:///{model.entity}/{model.project}/{model._storage_name()}"
-        )
+            step = pinned_inference_step(base_name)
         if step is not None:
             return f"{base_name}:step{step}"
         return base_name
@@ -174,7 +177,7 @@ class ServerlessBackend:
         model: AnyTrainableModel,
         step: int,
     ) -> AsyncIterator[None]:
-        async with pin_inference_step(model._storage_name(), step):
+        async with pin_inference_step(_model_artifact_uri(model), step):
             yield
 
     @asynccontextmanager
@@ -183,7 +186,7 @@ class ServerlessBackend:
         model: AnyTrainableModel,
         step: int,
     ) -> AsyncIterator[None]:
-        async with pin_inference_step(model._storage_name(), step):
+        async with pin_inference_step(_model_artifact_uri(model), step):
             yield
 
     async def _get_step(self, model: "Model") -> int:
