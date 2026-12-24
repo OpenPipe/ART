@@ -579,7 +579,7 @@ class ServerlessBackend:
         # Serialize trajectories to a temporary JSONL file (streaming - no memory load)
         num_trajectories = 0
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".jsonl", delete=False
+            mode="w", suffix=".jsonl", delete_on_close=False
         ) as tmp_file:
             for trajectory in trajectories:
                 # Convert trajectory to the expected JSONL format
@@ -590,21 +590,16 @@ class ServerlessBackend:
                     line["tools"] = trajectory.tools
                 tmp_file.write(json.dumps(line) + "\n")
                 num_trajectories += 1
-            tmp_file_path = tmp_file.name
+            if num_trajectories == 0:
+                if verbose:
+                    print("No trajectories to train on")
+                return
 
-        if num_trajectories == 0:
+            # Close before W&B reopens the file. The context still owns cleanup
+            # if either streaming the input or uploading the artifact fails.
+            tmp_file.close()
             if verbose:
-                print("No trajectories to train on")
-            import os
-
-            os.unlink(tmp_file_path)
-            return
-
-        if verbose:
-            print(f"Serialized {num_trajectories} trajectories")
-
-        try:
-            if verbose:
+                print(f"Serialized {num_trajectories} trajectories")
                 print("Uploading training data to W&B artifacts...")
 
             # Upload the file to W&B as a dataset artifact
@@ -632,7 +627,7 @@ class ServerlessBackend:
                         "num_trajectories": num_trajectories,
                     },
                 )
-                artifact.add_file(tmp_file_path, name="train.jsonl")
+                artifact.add_file(tmp_file.name, name="train.jsonl")
                 artifact = run.log_artifact(artifact)
                 try:
                     artifact = artifact.wait()
@@ -646,11 +641,6 @@ class ServerlessBackend:
                 # Finish the run so the workflow can resume it later
                 # The workflow uses wandb_run with resume="must" to continue this run
                 run.finish()
-        finally:
-            # Clean up temporary file
-            import os
-
-            os.unlink(tmp_file_path)
 
         # Construct the artifact URL with unique name (v0 is the first version)
         training_data_url = (
