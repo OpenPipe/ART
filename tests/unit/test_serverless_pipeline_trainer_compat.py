@@ -140,6 +140,51 @@ async def test_serverless_train_rejects_unsupported_pipeline_kwargs() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sft", [False, True])
+async def test_poll_resumes_after_training_started(sft: bool) -> None:
+    backend = _make_backend()
+    model = TrainableModel(
+        name="event-cursor",
+        run_name="event-cursor",
+        project="pipeline-tests",
+        base_model="test-model",
+    )
+    model.id = "model-id"
+    model.entity = "entity"
+    jobs = backend._client.sft_training_jobs if sft else backend._client.training_jobs
+    cursors: list[Any] = []
+
+    async def events_list(*, training_job_id: str, after: Any):
+        cursors.append(after)
+        if len(cursors) == 1:
+            yield SimpleNamespace(
+                id="start", type="training_started", data={"num_sequences": 1}
+            )
+        else:
+            yield SimpleNamespace(id="end", type="training_ended", data={})
+
+    with (
+        patch.object(jobs, "create", AsyncMock(return_value=SimpleNamespace(id="job"))),
+        patch.object(jobs.events, "list", events_list),
+        patch("art.serverless.backend.asyncio.sleep", AsyncMock()),
+        patch("art.serverless.backend.wandb_sdk.settings"),
+        patch("art.serverless.backend.wandb_sdk.init"),
+        patch("art.serverless.backend.wandb_sdk.artifact"),
+        patch.object(model, "_get_wandb_run", return_value=None),
+    ):
+        group = _make_group()
+        events = (
+            backend._train_sft(model, group.trajectories, TrainSFTConfig(), {})
+            if sft
+            else backend._train_model(model, [group], TrainConfig(), {})
+        )
+        async for _ in events:
+            pass
+
+    assert cursors[1:] == ["start"]
+
+
+@pytest.mark.asyncio
 async def test_serverless_train_model_forwards_experimental_config() -> None:
     backend = _make_backend()
     model = TrainableModel(
