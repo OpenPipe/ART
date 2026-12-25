@@ -255,6 +255,37 @@ class TestHistoryJsonlCompatibility:
         mock_backend._delete_checkpoint_files.assert_awaited_once_with(model, [3, 2])
 
     @pytest.mark.asyncio
+    async def test_delete_checkpoints_finds_metric_after_sft_warmup(
+        self, tmp_path: Path
+    ):
+        """The best step survives when many SFT rows precede the first RL row."""
+        model = TrainableModel(
+            run_name="test-model",
+            name="test-model",
+            project="test-project",
+            base_model="gpt-4",
+            base_path=str(tmp_path),
+            report_metrics=[],
+        )
+        mock_backend = MagicMock()
+        mock_backend._get_step = AsyncMock(return_value=4)
+        mock_backend._delete_checkpoint_files = AsyncMock()
+        model._backend = mock_backend
+
+        for gradient_step in range(1, 121):
+            await model.log(
+                metrics={"gradient_step": gradient_step, "loss/train": 1.0},
+                split="sft",
+                step=1,
+            )
+        for step, reward in [(2, 0.2), (3, 0.9), (4, 0.5)]:
+            await model.log([Trajectory(reward=reward)], split="val", step=step)
+
+        await model.delete_checkpoints()
+
+        mock_backend._delete_checkpoint_files.assert_awaited_once_with(model, [4, 3])
+
+    @pytest.mark.asyncio
     async def test_history_appends_entries(
         self, tmp_path: Path, sample_trajectory_groups: list[TrajectoryGroup]
     ):

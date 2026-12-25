@@ -1682,7 +1682,8 @@ class TrainableModel(Model[ModelConfig, StateType], Generic[ModelConfig, StateTy
         # Read history.jsonl to find best step
         try:
             best_step = (
-                pl.read_ndjson(f"{output_dir}/history.jsonl")
+                # The metric may first appear after the default 100-row schema sample.
+                pl.read_ndjson(f"{output_dir}/history.jsonl", infer_schema_length=None)
                 .drop_nulls(subset=[best_checkpoint_metric])
                 .group_by("step")
                 .agg(pl.col(best_checkpoint_metric).mean())
