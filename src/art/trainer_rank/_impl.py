@@ -2162,6 +2162,7 @@ from art.trainer_rank import _memory, _micro_batch_planner, _optimizer, _slots
 
 class TrainerRank:
     _pipeline: Pipeline | None = None
+    _forward_item_cache: dict[int, _ForwardItem] | None
 
     def __init__(self, runtime: TrainingRuntime) -> None:
         self._forward_replica_group: dist.ProcessGroup | None = None
@@ -2234,11 +2235,6 @@ class TrainerRank:
         # cost model prices GDN state hand-offs per GDN layer, not per layer.
         self._gdn_layers = _gdn_layer_count(runtime.model[0])
         self._mixer_top_gaps = _mixer_top_gaps(runtime.model[0])
-        if self._gdn_layers == 0 and bool(
-            getattr(runtime.model_support_handler, "build_gdn_execution_spec", False)
-        ):
-            self._gdn_layers = self._num_layers
-            self._mixer_top_gaps = (None, 0)
         self._lora_modules_per_layer = _lora_modules_per_layer(runtime.model[0])
         # A fitted layout cost table applies only to the execution classes it
         # was calibrated on (device class, dtype, model geometry, parallel
@@ -2269,18 +2265,24 @@ class TrainerRank:
             or getattr(spec, "is_moe", False)
             or getattr(runtime.model_support_handler, "is_moe", False)
         )
-        self._geometry = ModelGeometry.from_config(
-            getattr(metadata_model, "config", None) or runtime.provider,
-            has_gdn=self._gdn_layers > 0,
-            has_moe=is_moe,
-        )
         _dp, tp_size, cp_size, _pp = self._topology_key()
         ep_size, etp_size = _expert_parallel_shape(runtime.provider)
         self._parallel_shape = ParallelShape(
             tp=tp_size, cp=cp_size, ep=ep_size, etp=etp_size
         )
         if pp_size > 1:
-            self._pipeline = Pipeline(self, pp_size)
+            self._pipeline = Pipeline(self, pp_size, has_moe=is_moe)
+            is_moe = self._pipeline.has_moe
+        # Use the handler fallback only when the whole model lacks a
+        # readable GDN count. An attention-only stage can have zero locally.
+        if self._layout_gdn_layers == 0 and bool(
+            getattr(runtime.model_support_handler, "build_gdn_execution_spec", False)
+        ):
+            self._gdn_layers = self._num_layers
+            self._mixer_top_gaps = (None, 0)
+        self._geometry = ModelGeometry.from_config(
+            memory_config, has_gdn=self._layout_gdn_layers > 0, has_moe=is_moe
+        )
         forward_stages: list[tuple[int, int]] = []
         gradient_stages: list[tuple[int, int]] = []
         self._moe_output_bytes_per_token = (
@@ -2430,6 +2432,12 @@ class TrainerRank:
         self._last_forward_telemetry_snapshot: dict[str, Any] | None = None
         _configure_moe_dispatcher_caches(runtime.model)
         self.zero_grad()
+
+    @property
+    def _layout_gdn_layers(self) -> int:
+        if self._pipeline is not None and self._pipeline.gdn_layers:
+            return self._pipeline.gdn_layers
+        return self._gdn_layers
 
     def _expert_admission_scope_error(
         self, cohort: dist.ProcessGroup | None

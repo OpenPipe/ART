@@ -10,6 +10,7 @@ pipeline stage checks its own global layer keys and the replicated custom head.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import timedelta
 import os
 from pathlib import Path
@@ -78,6 +79,7 @@ def check(rank: TrainerRank, names: tuple[str, ...], path: Path) -> None:
     params = {}
     for name in names:
         keys = [keys[0] for keys in rank._local_parameter_key_groups(name)] + ["score"]
+        assert len(keys) == len(set(keys)), f"duplicate parameter in {name}"
         for key, p in zip(keys, rank._checkpoint_slots[name].params, strict=True):
             params[name, key] = p
     before = {k: p.detach().cpu().float().clone() for k, p in params.items()}
@@ -103,20 +105,37 @@ def check(rank: TrainerRank, names: tuple[str, ...], path: Path) -> None:
         torch.save(
             dict(outputs=outputs, grads=grads, updates=updates, norms=norms), ref
         )
+        print(f"PP=1 parameters={len(params)} reference={ref}", flush=True)
         return
     expected = torch.load(ref, weights_only=True, map_location="cpu")
     seen: list[list[tuple[str, str]]] = [[] for _ in range(dist.get_world_size())]
     dist.all_gather_object(seen, list(params))
-    assert set().union(*seen) == expected["grads"].keys()
+    # A union alone would hide a decoder parameter duplicated across stages.
+    owners = Counter(key for stage in seen for key in stage)
+    assert owners.keys() == expected["grads"].keys()
+    for key, count in owners.items():
+        assert count == (len(seen) if key[1] == "score" else 1), (key, count)
     torch.testing.assert_close(outputs, expected["outputs"], rtol=0.02, atol=0.02)
     torch.testing.assert_close(norms, expected["norms"], rtol=0.02, atol=1e-5)
-    for key in params:
-        torch.testing.assert_close(
-            grads[key], expected["grads"][key], rtol=0.02, atol=1e-5
+    peaks = {
+        "outputs": max(
+            (x - y).abs().max().item()
+            for i, pair in outputs.items()
+            for x, y in zip(pair, expected["outputs"][i], strict=True)
+        ),
+        "norms": max(abs(norms[n] - expected["norms"][n]) for n in names),
+    }
+    for field, values, atol in (("grads", grads, 1e-5), ("updates", updates, 1e-4)):
+        target = {k: expected[field][k] for k in params}
+        torch.testing.assert_close(values, target, rtol=0.02, atol=atol)
+        peaks[field] = max(
+            (x - target[k]).abs().max().item() for k, x in values.items()
         )
-        torch.testing.assert_close(
-            updates[key], expected["updates"][key], rtol=0.02, atol=1e-4
-        )
+    print(
+        f"PP={len(seen)} rank={dist.get_rank()} parameters={len(params)} "
+        f"max_abs_error={peaks}",
+        flush=True,
+    )
 
 
 def main():

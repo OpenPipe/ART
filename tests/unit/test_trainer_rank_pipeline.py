@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 from itertools import batched
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, cast
@@ -19,7 +20,9 @@ from art.trainer_rank import (
     ForwardInput,
     MaterializedCheckpoint,
     TrainerRank,
+    TrainerRankMemoryError,
     TrainerRankRuntimeSupportError,
+    _impl,
 )
 
 
@@ -35,11 +38,11 @@ class _Decoder(torch.nn.Module):
         super().__init__()
         self.input_tensor = None
         self.site = LoRA(_prefix(stage), 2, 2, 2, 2, torch.float32, torch.device("cpu"))
-        self.fail = False
+        self.error: Exception | None = None
 
     def forward(self, hidden_states, **kwargs):
-        if self.fail:
-            raise ValueError("injected decoder failure")
+        if self.error is not None:
+            raise self.error
         x = self.input_tensor if hidden_states is None else hidden_states
         return torch.tanh(self.site(x))
 
@@ -124,6 +127,27 @@ def _exercise(size):
     with pytest.raises(TrainerRankRuntimeSupportError, match="non-interleaved"):
         TrainerRank(runtime)
     chunk.post_process = post
+    # Model-wide scoring flags must agree even when no stage has both
+    # kinds of layer. Memory accounting must keep the actual local counts.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_impl, "_moe_layer_count", lambda _: int(stage == size - 1))
+        patch.setattr(_impl, "_gdn_layer_count", lambda _: int(stage == 0))
+        patch.setattr(chunk.config, "num_moe_experts", 4, raising=False)
+        patch.setattr(chunk.config, "moe_aux_loss_coeff", 0.0, raising=False)
+        patch.setattr(chunk.config, "linear_num_value_heads", 8, raising=False)
+        patch.setattr(runtime.model_support_handler, "build_gdn_execution_spec", True)
+        mixed = TrainerRank(runtime)
+        assert mixed._geometry.moe_experts == 4
+        assert mixed._geometry.gdn_value_heads == 8
+        assert mixed._moe_layers == int(stage == size - 1)
+        assert mixed._gdn_layers == int(stage == 0)
+        assert mixed._planner_topology_facts().gdn_layers == 1
+        assert mixed._planner_topology_facts(grad_enabled=False).gdn_layers == 1
+        # Genuine differences in model configuration must still be rejected.
+        chunk.config.linear_num_value_heads += stage
+        with pytest.raises(TrainerRankRuntimeSupportError, match="identical layout"):
+            TrainerRank(runtime)
+
     rank = TrainerRank(runtime)
     with pytest.raises(ValueError, match="PP=1"):
         rank.set_forward_replica_group(ps.get_pipeline_model_parallel_group())
@@ -203,10 +227,23 @@ def _exercise(size):
         rank.dp_rank_forward(
             [replace(requests[0], target_tokens=torch.arange(5) + stage)]
         )
-    chunk.decoder.fail = stage == 1
+    if stage == 1:
+        chunk.decoder.error = ValueError("injected decoder failure")
     with pytest.raises((RuntimeError, ValueError), match="injected decoder failure"):
         rank.dp_rank_forward([requests[0]])
-    chunk.decoder.fail = False
+    chunk.decoder.error = None
+    # Every stage must take the same retry path, including the stage that
+    # raised. Exercise both a decoder hop and the final output stage.
+    for owner in (0, size - 1):
+        if stage == owner:
+            chunk.decoder.error = torch.cuda.OutOfMemoryError("injected OOM")
+        with pytest.raises(TrainerRankMemoryError) as exc:
+            rank.dp_rank_forward([requests[0]])
+        assert isinstance(exc.value.__cause__, torch.cuda.OutOfMemoryError)
+        assert "injected OOM" in str(exc.value.__cause__)
+        chunk.decoder.error = None
+        assert chunk.decoder.input_tensor is None
+
     assert rank.dp_rank_forward([]) == []
     # A loss need not use every projected field. Retained backwards still
     # traverse each activation link once per caller backward.
@@ -303,5 +340,5 @@ def test_pipeline_api(tmp_path, size, world):
         _worker,
         args=((tmp_path / "join").as_uri(), size, world),
         nprocs=world,
-        start_method="fork",
+        start_method="fork" if sys.platform == "linux" else "spawn",
     )

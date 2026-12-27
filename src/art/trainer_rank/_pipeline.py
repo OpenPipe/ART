@@ -39,6 +39,12 @@ class _Spec:
         return torch.empty(self.shape, dtype=self.dtype, device=device)
 
 
+@dataclass(frozen=True)
+class _StageFailure:
+    message: str
+    oom: bool
+
+
 class _Hop(torch.autograd.Function):
     """Carry one packed activation to the next decoder chunk."""
 
@@ -158,7 +164,7 @@ def _restore(
 
 
 class Pipeline:
-    def __init__(self, rank: TrainerRank, size: int):
+    def __init__(self, rank: TrainerRank, size: int, *, has_moe: bool):
         from ._impl import TrainerRankRuntimeSupportError, _language_model
 
         if not dist.is_initialized():
@@ -198,15 +204,20 @@ class Pipeline:
             and callable(getattr(model, "set_input_tensor", None))
             and (self.stage != self.last or hasattr(model, "output_layer"))
         )
-        ready = [None] * size
-        dist.all_gather_object(ready, supported, group=group)
-        if model is None or not all(ready):
+        # Scoring needs model-wide counts even if a stage is entirely dense.
+        # Keep layer counts local for memory accounting.
+        local = (supported, rank._gdn_layers, has_moe)
+        stages = [local] * size
+        dist.all_gather_object(stages, local, group=group)
+        if model is None or not all(ready for ready, _, _ in stages):
             raise TrainerRankRuntimeSupportError(
                 "TrainerRank PP requires TP=CP=EP=ETP=1 and one non-interleaved "
                 "GPT chunk per stage with embeddings first and the output head last"
             )
 
         self.model = model
+        self.gdn_layers = sum(count for _, count, _ in stages)
+        self.has_moe = any(moe for _, _, moe in stages)
 
     def validate(self, rank: TrainerRank, plan: _FlatForwardPlan) -> None:
         from ._impl import TrainerRankRuntimeSupportError
@@ -285,17 +296,24 @@ class Pipeline:
                         header[0] = _Spec.of(hidden)
                 except Exception as exc:
                     error = exc
-                    header[0] = f"TrainerRank pipeline stage {stage} failed: {exc}"
+                    header[0] = _StageFailure(
+                        f"TrainerRank pipeline stage {stage} failed: {exc}",
+                        isinstance(exc, torch.cuda.OutOfMemoryError),
+                    )
             dist.broadcast_object_list(
                 header,
                 src=dist.get_global_rank(self.group, stage),
                 group=self.group,
                 device=rank.device,
             )
-            if isinstance(header[0], str):
+            if isinstance(header[0], _StageFailure):
                 if error is not None:
                     raise error
-                raise RuntimeError(header[0])
+                # All stages must enter the planner's OOM reporting and
+                # recovery path, without pickling the original exception.
+                if header[0].oom:
+                    raise torch.cuda.OutOfMemoryError(header[0].message)
+                raise RuntimeError(header[0].message)
             if stage < self.last:
                 link = cast(
                     torch.Tensor, _Hop.apply(self.group, stage, header[0], link, hidden)
