@@ -10,6 +10,8 @@ API boundary, after every caller has had a chance to supply a loss.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 import weakref
@@ -40,6 +42,21 @@ class _DecoderGraph:
         else:
             self.grad.add_(leaf.grad)
         leaf.grad = None
+
+
+@contextmanager
+def _backward_status(failed: torch.Tensor) -> Iterator[None]:
+    """Keep local failures from sending peers into the next collective."""
+    try:
+        yield
+    except Exception:
+        failed.fill_(1)
+        raise
+    finally:
+        # A failure inside a device collective itself is still fatal.
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        raise RuntimeError("HybridEP backward failed on another rank")
 
 
 class ExpertSchedule:
@@ -131,34 +148,31 @@ class ExpertSchedule:
             dtype=torch.int32,
             device=device,
         )
-        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        world_size = dist.get_world_size()
+        dist.all_reduce(flags, op=dist.ReduceOp.SUM)
         work = list(zip(self.pending, flags.tolist(), strict=True))
         if any(used and frozen for _, (used, _, frozen) in work):
             raise RuntimeError("HybridEP decoder trainability differs across ranks")
         # Publish the same surviving set *before* entering autograd. Never
         # retry a partially consumed wave, even if one rank's callback fails.
         self.pending = [g for g, (used, live, _) in work if live and not used]
-        failed = flags.new_zeros(())
+        # The counts are on the host now. Reuse their storage even under OOM.
+        failed = flags[0, 0].zero_()
         try:
             for graph, (used, _, _) in reversed(work):
                 if not used:
                     continue
                 hidden, grad = graph.hidden, graph.grad
                 graph.hidden = graph.grad = None
-                try:
-                    assert hidden is not None
-                    torch.autograd.backward(
-                        hidden, torch.zeros_like(hidden) if grad is None else grad
-                    )
-                except Exception:
-                    failed.fill_(1)
-                    raise
-                finally:
-                    # No peer starts an earlier decoder backward after another
-                    # rank failed. Device/communicator faults remain fatal.
-                    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
-                if failed.item():
-                    raise RuntimeError("HybridEP backward failed on another rank")
+                assert hidden is not None
+                if used < world_size:
+                    # A missing adjoint needs a local allocation. Agree that
+                    # it succeeded before any peer enters the decoder all-to-all.
+                    with _backward_status(failed):
+                        if grad is None:
+                            grad = torch.zeros_like(hidden)
+                with _backward_status(failed):
+                    torch.autograd.backward(hidden, grad)
         finally:
             for graph, (used, live, _) in work:
                 if used or not live:

@@ -196,6 +196,34 @@ def _failed_backward(index):
     assert not schedule.pending
 
 
+def _failed_zero_grad(index):
+    # Only rank 0 has a loss. If rank 1 cannot allocate its zero adjoint,
+    # neither rank may enter the decoder's first all-to-all.
+    schedule = ExpertSchedule()
+    w = torch.nn.Parameter(torch.tensor(2.0))
+    retained = schedule.capture(w * 2)
+    output = schedule.capture(w * 3)
+    if not index:
+        output.backward()
+
+    def fail(_):
+        raise torch.OutOfMemoryError("injected zero adjoint failure")
+
+    with pytest.MonkeyPatch.context() as patch:
+        if index:
+            patch.setattr(torch, "zeros_like", fail)
+        with pytest.raises(
+            RuntimeError, match="injected zero adjoint failure|failed on another rank"
+        ):
+            schedule.flush(w.device)
+    assert w.grad is None
+    assert len(schedule.pending) == 1
+    retained.backward()
+    schedule.flush(w.device)
+    torch.testing.assert_close(w.grad, torch.tensor(2.0))
+    assert not schedule.pending
+
+
 def _strict_step(index):
     from test_trainer_rank_validation import _runtime
 
@@ -256,6 +284,21 @@ def _wave_backoff(index):
         and selected.check.estimated_required_bytes == 110
     )
 
+    # Both ranks use the same checkpoint, so only the peer's buffer growth
+    # can force rank 0 to reject the wider wave.
+    inputs = [inputs[0], inputs[1], inputs[3], inputs[3]]
+    trainer._plan_hybridep_growth_bytes = lambda plan: (
+        10 if index and plan.request_count == 2 else 0
+    )
+    limit = 100 + int(10 * _impl._MEMORY_SAFETY_FACTOR)
+    trainer._available_memory_bytes = lambda *args: 200 if index else limit - 1
+    selected = trainer._select_next_micro_batch(inputs, 0)
+    assert selected.stats_global_count == 2 and selected.check.fits
+    assert selected.rejected_candidates > 0
+    trainer._available_memory_bytes = lambda *args: 200 if index else limit
+    selected = trainer._select_next_micro_batch(inputs, 0)
+    assert selected.stats_global_count == 4 and selected.check.fits
+
 
 def test_router_list_settings_and_import_error(monkeypatch):
     import sys
@@ -299,6 +342,7 @@ def _worker(index, rendezvous):
         _alignment(index)
         _oracle(index)
         _failed_backward(index)
+        _failed_zero_grad(index)
         _strict_step(index)
         _wave_backoff(index)
     finally:
