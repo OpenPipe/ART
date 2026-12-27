@@ -2556,7 +2556,9 @@ def _update_peak_memory_profile(
     caller_phase: bool = False,
     interval: tuple[int, int] | None = None,
 ) -> None:
-    if baseline is None:
+    # Peer work has no representation in this DP-local signature. Neither
+    # the forward nor the post-yield peak may train the local profile.
+    if baseline is None or getattr(plan, "expert_extra_bytes", 0):
         return
     peak = int(_impl.torch.cuda.max_memory_allocated(self.device))
     resets = self.__dict__.get("_peak_resets", 0)
@@ -2836,6 +2838,7 @@ def _memory_check(
     *,
     sync_across_dp: bool = False,
     sync_planning_errors: bool = False,
+    include_hybridep_growth: bool = True,
 ) -> _impl._MemoryCheck:
     with self._planning_status(sync_planning_errors):
         required = self._estimate_required_memory_bytes_from_values(
@@ -2851,8 +2854,10 @@ def _memory_check(
             retained_tokens=self._plan_retained_tokens(forward),
             caller_cp_workload=getattr(forward, "caller_cp_workload", None),
         )
-        growth = int(
-            self._plan_hybridep_growth_bytes(forward) * _impl._MEMORY_SAFETY_FACTOR
+        growth = (
+            int(self._plan_hybridep_growth_bytes(forward) * _impl._MEMORY_SAFETY_FACTOR)
+            if include_hybridep_growth
+            else 0
         )
         if growth:
             growth = math.ceil(
@@ -2861,7 +2866,7 @@ def _memory_check(
                     self._memory_profiles.get(forward.signature), forward.packed_tokens
                 )
             )
-        required += growth
+        required += growth + forward.expert_extra_bytes
     return self._memory_check_required(required, sync_across_dp=sync_across_dp)
 
 

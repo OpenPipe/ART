@@ -71,11 +71,16 @@ class TrainerRank(_impl.TrainerRank):
     at construction. Tensor parallelism is supported; the planner's memory
     profile is keyed by topology and calibrates itself online.
 
-    Construction is collective within the TP x CP admission group. Expert
-    tensor/model groups and enabled global router auxiliary-loss groups must
-    be contained in that group, whose members must
-    agree on layout scoring and accelerator facts; unsupported configurations
-    raise ``TrainerRankRuntimeSupportError`` before any forward.
+    Expert groups contained in TP x CP can run independent DP batches.
+    HybridEP spanning DP lanes supports TP=CP=PP=ETP=1 with dropless routing
+    and no router auxiliary loss. Construction and forward calls are then
+    collective across DP, including calls with empty local inputs. Each rank
+    supplies its own losses. Decoder backwards run in matching checkpoint
+    order at the next collective TrainerRank call (including iterator resume,
+    dp_reduce or optim_step). Finish each wave's losses before that boundary,
+    or retain the whole wave for a combined loss over multiple forwards.
+    Other expert-group layouts and global auxiliary losses spanning DP are
+    rejected before execution.
     """
 
     def __init__(self, runtime: TrainingRuntime) -> None:

@@ -98,7 +98,7 @@ def optim_step(
     checkpoints: Sequence[str] | None = None,
     on_live_graphs: Literal["allow", "error"] = "allow",
 ) -> dict[str, float]:
-    self._guard_forward_collective("optim_step")
+    self._guard_forward_collective("optim_step", flush=False)
     if on_live_graphs not in ("allow", "error"):
         raise ValueError(
             f"on_live_graphs must be either 'allow' or 'error', got {on_live_graphs!r}"
@@ -165,6 +165,8 @@ def optim_step(
     )
     if on_live_graphs == "error":
         self._guard_checkpoints_can_step(selected_checkpoints)
+    if self._expert_schedule is not None:
+        self._expert_schedule.flush(self.device)
     with _impl._telemetry_phase(
         "optim",
         {"checkpoint_count": len(selected_checkpoints)},

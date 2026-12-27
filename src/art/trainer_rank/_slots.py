@@ -758,6 +758,10 @@ def _checkpoint_grad_flags(self: TrainerRank, names: Sequence[str]) -> tuple[boo
     flags = _impl.torch.tensor(
         [
             any(param.grad is not None for param in self._checkpoint_slots[name].params)
+            or (
+                self._expert_schedule is not None
+                and self._expert_schedule.has_gradient(name)
+            )
             for name in names
         ],
         device=self.device,

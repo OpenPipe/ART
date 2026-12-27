@@ -862,6 +862,10 @@ def _search_next_micro_batch(
 
     def estimate(width: int) -> tuple[_MemoryCheck, bool, bool] | None:
         nonlocal exact_failed_width
+        # Only a materialized plan knows which peer checkpoint dispatches
+        # need a filler and how far the shared HybridEP buffer will grow.
+        if self._expert_schedule is not None:
+            return None
         width = normalize(width)
         if width in estimates:
             return estimates[width]
@@ -1136,6 +1140,8 @@ def _search_next_micro_batch(
                 memory_minimal=layout_modes.get(width, False),
                 sync_planning_errors=True,
             )
+            if self._expert_schedule is not None:
+                plan = self._expert_schedule.align(self, plan)
             plans[width] = plan
         return plan
 
@@ -1270,6 +1276,14 @@ def _search_next_micro_batch(
                         else:
                             first = None
         if first is not None and not first.check.fits:
+            if self._expert_schedule is not None:
+                # A DP-only split cannot bypass the synchronized price.
+                return _impl._ForwardRefusal(
+                    first.plan,
+                    first.check,
+                    "smallest aligned HybridEP wave exceeds available memory",
+                    overridable=False,
+                )
             # The smallest wave cannot run unsplit: best effort is the
             # bounded split ladder. Each DP rank runs it on its own share,
             # then all ranks agree on the outcome (one collective, always)

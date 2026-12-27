@@ -1,5 +1,6 @@
 """CPU/Gloo construction guards for execution scope and layout scoring."""
 
+import builtins
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -73,15 +74,19 @@ def _worker(index, directory, mode, world_size):
     )
     row: dict[str, Any] = dict(constructed=False, error=None, init_exchanges=0)
     try:
+        cross_dp = mode in ("ep", "hybridep", "mixed-dispatcher", "router-import")
         tp = 2 if mode == "contained-etp" else 1
         cp = (
             8
             if mode in ("homogeneous-cp8", "global-aux-cp8")
-            else (1 if mode in ("etp", "ep", "contained-etp", "global-aux") else 2)
+            else (
+                1 if cross_dp or mode in ("etp", "contained-etp", "global-aux") else 2
+            )
         )
         ep = (
             2
-            if mode in ("ep", "contained-ep", "expert-type-error", "expert-key-error")
+            if cross_dp
+            or mode in ("contained-ep", "expert-type-error", "expert-key-error")
             else 1
         )
         etp = 2 if mode in ("etp", "contained-etp") else 1
@@ -115,7 +120,7 @@ def _worker(index, directory, mode, world_size):
         original_select = _impl.select_scoring
 
         def gather(output, value, *, group=None):
-            assert group is cohort
+            assert group is (dist.group.WORLD if cross_dp else cohort)
             assert dist.get_backend(group) == "gloo"
             row["init_exchanges"] += 1
             return original_gather(output, value, group=group)
@@ -157,6 +162,20 @@ def _worker(index, directory, mode, world_size):
                     ps, "get_expert_tensor_and_model_parallel_group", unavailable
                 )
             runtime = _runtime()
+            if mode == "router-import" and index == 1:
+                original_import = builtins.__import__
+
+                def load(name, *args, **kwargs):
+                    if name == "megatron.core.transformer.moe.router":
+                        raise OSError("unavailable router library")
+                    return original_import(name, *args, **kwargs)
+
+                patch.setattr(builtins, "__import__", load)
+            if mode in ("hybridep", "router-import") or (
+                mode == "mixed-dispatcher" and index == 0
+            ):
+                runtime.provider.moe_flex_dispatcher_backend = "hybridep"
+                runtime.provider.moe_aux_loss_coeff = 0.0
             if mode in (
                 "global-aux",
                 "global-aux-cp8",
@@ -427,3 +446,22 @@ def test_disabled_routers_override_enabled_provider(tmp_path):
     assert all(row["provider_coefficient"] == 0.3 for row in rows), rows
     assert all(row["constructed"] and row["error"] is None for row in rows), rows
     assert all(row["init_exchanges"] == 1 for row in rows), rows
+
+
+def test_hybridep_can_span_independent_dp_lanes(tmp_path):
+    rows = _run(tmp_path, "hybridep")
+    assert all(row["constructed"] and row["init_exchanges"] == 1 for row in rows), rows
+    assert all(row["memory_ranks"] == [i] for i, row in enumerate(rows)), rows
+    assert all(row["expert_ranks"] == [0, 1] for row in rows), rows
+
+
+def test_mixed_dispatchers_fail_together_before_expert_dispatch(tmp_path):
+    rows = _run(tmp_path, "mixed-dispatcher")
+    assert all("requires the HybridEP dispatcher" in row["error"] for row in rows), rows
+
+
+def test_router_import_failure_joins_cohort_exchange(tmp_path):
+    rows = _run(tmp_path, "router-import")
+    assert all(row["init_exchanges"] == 1 for row in rows), rows
+    assert all("TrainerRankRuntimeSupportError" in row["error"] for row in rows), rows
+    assert all("unavailable router library" in row["error"] for row in rows), rows
