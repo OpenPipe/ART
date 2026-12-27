@@ -478,6 +478,36 @@ def test_create_sft_dataset_iterator_initial_step():
     assert resumed_chunks[0].config.learning_rate == all_chunks[1].config.learning_rate
 
 
+def test_create_sft_dataset_iterator_initial_step_uneven_epochs():
+    """Resuming continues at initial_step when an epoch's last chunk is short."""
+    trajs = _make_trajectories(30)  # 15 batches per epoch: chunks of 10 and 5
+    kwargs = dict(
+        chunk_size=10, epochs=2, batch_size=2, shuffle=False, show_progress=False
+    )
+    full = list(create_sft_dataset_iterator(trajs, **kwargs))
+    full_batches = [
+        (chunk.step + i, chunk.trajectories[2 * i : 2 * i + 2])
+        for chunk in full
+        for i in range(len(chunk.config.learning_rate))
+    ]
+    full_lrs = [lr for chunk in full for lr in chunk.config.learning_rate]
+
+    for initial_step in (12, 15, 25):
+        resumed = list(
+            create_sft_dataset_iterator(trajs, initial_step=initial_step, **kwargs)
+        )
+        assert resumed[0].step == initial_step
+        resumed_batches = [
+            (chunk.step + i, chunk.trajectories[2 * i : 2 * i + 2])
+            for chunk in resumed
+            for i in range(len(chunk.config.learning_rate))
+        ]
+        assert resumed_batches == full_batches[initial_step:]
+        assert [
+            lr for chunk in resumed for lr in chunk.config.learning_rate
+        ] == full_lrs[initial_step:]
+
+
 def test_create_sft_dataset_iterator_deterministic():
     """Test that create_sft_dataset_iterator is deterministic with the same seed."""
     trajs = _make_trajectories(50)
