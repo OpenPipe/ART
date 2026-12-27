@@ -72,6 +72,7 @@ from art.trainer_rank import (  # noqa: F401  # ``_gdn_memory`` is read as ``_im
 )
 from art.trainer_rank._backward_work import BackwardWork
 from art.trainer_rank._backward_work import region as _backward_region
+from art.trainer_rank._expert_schedule import ExpertSchedule
 from art.trainer_rank._planner_cost import (
     ModelGeometry,
     ParallelShape,
@@ -2160,6 +2161,8 @@ from art.trainer_rank import _memory, _micro_batch_planner, _optimizer, _slots
 
 
 class TrainerRank:
+    _expert_schedule: ExpertSchedule | None = None
+
     def __init__(self, runtime: TrainingRuntime) -> None:
         self._forward_replica_group: dist.ProcessGroup | None = None
         options = _planner_misses.parse_options(os.environ)
@@ -2277,6 +2280,8 @@ class TrainerRank:
         self._parallel_shape = ParallelShape(
             tp=tp_size, cp=cp_size, ep=ep_size, etp=etp_size
         )
+        if ep_size > 1 and _dp > 1 and tp_size == cp_size == etp_size == _pp == 1:
+            self._expert_schedule = ExpertSchedule()
         forward_stages: list[tuple[int, int]] = []
         gradient_stages: list[tuple[int, int]] = []
         self._moe_output_bytes_per_token = (
@@ -2328,6 +2333,9 @@ class TrainerRank:
             device_memory_bytes=device_memory,
             param_dtype=str(parameter.dtype),
         )
+        # The cohort check above proves either containment or coordinated
+        # scheduling. Don't silently accept a changed runtime topology.
+        self._verified_expert_dp = _dp if ep_size > 1 else 1
         self._coefficient_version = selection.version
         self._coefficient_table = selection.table_id
         self._planner_coefficients = selection.coefficients
@@ -2590,13 +2598,19 @@ class TrainerRank:
     ) -> None:
         # Agree once, before layout selection, slot setup or model execution.
         # A local scope error joins the exchange so no cohort peer waits alone.
-        cohort = self._forward_memory_group()
+        local_cohort = self._forward_memory_group()
+        # Cross-DP dispatch has a second, collective admission check after
+        # independent DP planning. Do not add WORLD votes inside local retries.
+        cohort = dist.group.WORLD if self._expert_schedule is not None else local_cohort
         scope_error = (
             "; ".join(
                 error
                 for error in (
                     self._expert_admission_scope_error(cohort),
-                    self._global_aux_admission_scope_error(cohort),
+                    self._global_aux_admission_scope_error(local_cohort),
+                    self._expert_schedule.scope_error(self, local_cohort)
+                    if self._expert_schedule is not None
+                    else None,
                 )
                 if error is not None
             )
@@ -2641,6 +2655,9 @@ class TrainerRank:
             )
 
     def zero_grad(self) -> None:
+        if self._expert_schedule is not None:
+            for graph in self._expert_schedule.pending:
+                graph.grad = None
         for chunk in self.runtime.model:
             zero_grad_buffer = getattr(chunk, "zero_grad_buffer", None)
             if callable(zero_grad_buffer):
@@ -3116,6 +3133,9 @@ class TrainerRank:
                     "yield_empty=True on every rank."
                 )
 
+        if self._expert_schedule is not None:
+            self._expert_schedule.flush(self.device)
+
     @_backward_region
     def _release_cached_memory_for_backward(
         self, plan: _AnyForwardPlan, *, error: BaseException | None = None
@@ -3229,9 +3249,10 @@ class TrainerRank:
             self._reset_planning_telemetry()
             materialized = _materialize(inputs)
             requests = list(_flatten(materialized))
-            plan, check = self._plan_admissible_forward(
-                requests, checkpoint=checkpoint, context="dp_rank_forward"
-            )
+            with self._planning_status(self._expert_schedule is not None):
+                plan, check = self._plan_admissible_forward(
+                    requests, checkpoint=checkpoint, context="dp_rank_forward"
+                )
             tracked_outputs = self._execute_admitted_plan(
                 plan, check=check, context="dp_rank_forward"
             )
@@ -4031,7 +4052,9 @@ class TrainerRank:
     ) -> tuple[tuple[tuple["LoRASlotRef | None", bool], tuple[int, ...]], ...]:
         if ensure_slots:
             self._ensure_checkpoint_slots_for(requests, checkpoint=checkpoint)
-        groups: dict[tuple[LoRASlotRef | None, bool, torch.Size | None], list[int]] = {}
+        groups: dict[
+            tuple[LoRASlotRef | None, bool, tuple[int, ...] | None], list[int]
+        ] = {}
         for index, request in enumerate(requests):
             if (
                 request.target_tokens is not None
@@ -4048,7 +4071,7 @@ class TrainerRank:
                             else not request.no_grad
                         ),
                         # Packed segments concatenate on the token axis only.
-                        request.routed_experts.shape[1:]
+                        tuple(request.routed_experts.shape[1:])
                         if request.routed_experts is not None
                         else None,
                     ),
@@ -4067,6 +4090,8 @@ class TrainerRank:
         check: _MemoryCheck,
         context: str,
     ) -> tuple[list[AnyForwardOutput], int | None]:
+        if self._expert_schedule is not None:
+            plan = self._expert_schedule.align(self, plan, check)
         if not getattr(self, "_planner_observing_split", False):
             self._begin_planner_observation(plan, check)
         if torch.cuda.is_available() and self.device.type == "cuda":
@@ -4350,6 +4375,10 @@ class TrainerRank:
                             )
                         with use_routes(routes):
                             item_outputs = self._forward_packed(group.items, prepared)
+                    if not group.request_indices:
+                        # A dispatch-only row has no public output or caller loss.
+                        del item_outputs
+                        continue
                     item_outputs = [
                         replace(
                             output,
@@ -5082,9 +5111,10 @@ class TrainerRank:
         items: Sequence[_ForwardItem],
         prepared: _PreparedPackedForward,
     ) -> list[AnyForwardOutput]:
-        hidden_by_row = self._gather_sequence_parallel_hidden(
-            self._decoder_hidden(prepared)
-        )
+        hidden = self._decoder_hidden(prepared)
+        if self._expert_schedule is not None:
+            hidden = self._expert_schedule.capture(hidden)
+        hidden_by_row = self._gather_sequence_parallel_hidden(hidden)
         group = prepared.context_parallel_group
         if group is None:
             return self._project_head(items, prepared, hidden_by_row)
@@ -6279,6 +6309,15 @@ class TrainerRank:
         )
         current = fused_a2a._hybrid_ep_buffer
         live = self._has_live_hybridep_graphs()
+        if self._expert_schedule is not None:
+            rows, sequence_length, live = self._expert_schedule.dimensions(
+                self.device,
+                rows,
+                sequence_length,
+                current,
+                live or bool(self._expert_schedule.pending),
+                getattr(self, "_hybridep_buffer_id", None),
+            )
         max_rows = max(rows)
         # The buffer must hold the busiest rank's planned rows: cost-aware CP
         # plans (few long histories, shared prefixes) can put more than the
@@ -6329,12 +6368,16 @@ class TrainerRank:
             if configured_ep <= 1:
                 return
             topology = self._topology()
-        if int(topology.dp) > 1:
+        # Contained EP groups already share a TP x CP plan. An overlapping
+        # group must have passed the coordinated schedule's construction checks.
+        if int(topology.dp) > 1 and not (
+            dist.is_available()
+            and dist.is_initialized()
+            and int(topology.dp) == getattr(self, "_verified_expert_dp", 1)
+        ):
             raise NotImplementedError(
-                "TrainerRank does not support combining data parallelism with "
-                "expert parallelism because uneven DP inputs can desynchronize "
-                "HybridEP collectives. For MoE models, use DP=1 with CP and EP "
-                "set to the world size."
+                "HybridEP requires the DP process groups verified at construction. "
+                "Use DP=1 without distributed initialization."
             )
 
     @staticmethod
