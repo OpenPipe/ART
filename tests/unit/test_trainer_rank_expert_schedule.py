@@ -12,6 +12,7 @@ import torch.distributed as dist
 from torch.distributed.nn.functional import all_to_all_single
 import torch.multiprocessing as mp
 
+from art.trainer_rank import AdamParams, TrainerRank, _impl
 from art.trainer_rank._expert_schedule import ExpertSchedule
 from art.trainer_rank._impl import TrainerRankSlotStateError
 
@@ -26,6 +27,8 @@ class _Group:
 @dataclass
 class _Plan:
     groups: tuple[_Group, ...]
+    expert_groups: tuple[_Group, ...] | None = None
+    expert_extra_bytes: int = 0
 
 
 def _alignment(index):
@@ -33,13 +36,10 @@ def _alignment(index):
     plan = _Plan(
         tuple(_Group(SimpleNamespace(name=n), True, (i,)) for i, n in enumerate(names))
     )
-    check = SimpleNamespace(estimated_required_bytes=100, local_required_bytes=90)
-    required = []
 
-    def admit(n, *, sync_across_dp):
-        assert sync_across_dp
-        required.append(n)
-        return SimpleNamespace(fits=True)
+    def price(_, *, include_hybridep_growth):
+        assert not include_hybridep_growth
+        return SimpleNamespace(estimated_required_bytes=100)
 
     def filler(requests, *, ensure_slots):
         assert not ensure_slots
@@ -53,21 +53,30 @@ def _alignment(index):
         _planning_status=lambda _: nullcontext(),
         _plan_hybridep_growth_bytes=lambda _: 100 * index,
         _plan_flat_forward=filler,
-        _memory_check=lambda _: check,
-        _memory_check_required=admit,
+        _memory_check=price,
     )
     schedule = ExpertSchedule()
-    aligned = schedule.align(cast(Any, rank), cast(Any, plan), cast(Any, check))
-    assert [g.slot_ref.name for g in aligned.groups if g.slot_ref is not None] == [
+    aligned = schedule.align(cast(Any, rank), cast(Any, plan))
+    assert aligned.groups == plan.groups and aligned.expert_groups is not None
+    assert [
+        g.slot_ref.name for g in aligned.expert_groups if g.slot_ref is not None
+    ] == [
         "a",
         "b",
         "a",
         "c",
     ]
-    assert [g.request_indices for g in aligned.groups] == (
+    assert [g.request_indices for g in aligned.expert_groups] == (
         [(0,), (1,), (2,), ()] if not index else [(), (0,), (), (1,)]
     )
-    assert required[0] > 200
+    assert aligned.expert_extra_bytes == (
+        100 + int(100 * _impl._MEMORY_SAFETY_FACTOR) if not index else 200
+    )
+    # Neither profiling phase may attribute peer work to the local signature.
+    for caller in (False, True):
+        _impl._memory._update_peak_memory_profile(
+            cast(Any, rank), aligned, 0, caller_phase=caller
+        )
     current = SimpleNamespace(
         configurer=SimpleNamespace(
             buffer_config=SimpleNamespace(max_num_of_tokens_per_rank=512)
@@ -158,6 +167,125 @@ def _oracle(index):
     assert not schedule.pending
 
 
+def _failed_backward(index):
+    cpu = torch.device("cpu")
+    schedule = ExpertSchedule()
+    w = torch.nn.Parameter(torch.tensor(2.0))
+    retained = schedule.capture(w * 2)
+
+    def fail(grad):
+        if not index:
+            raise ValueError("injected backward error")
+        return grad
+
+    middle = w * 3
+    middle.register_hook(fail)
+    losses = [schedule.capture(h) for h in (w * 5, middle, w * 7)]
+    torch.stack(losses).sum().backward()
+    pending = list(schedule.pending)
+    with pytest.raises(
+        (ValueError, RuntimeError), match="injected backward|failed on another rank"
+    ):
+        schedule.flush(cpu)
+    assert schedule.pending == pending[:1]
+    assert all(g.hidden is None and g.grad is None for g in pending[1:])
+    w.grad = None
+    retained.backward()
+    schedule.flush(cpu)
+    torch.testing.assert_close(w.grad, torch.tensor(2.0))
+    assert not schedule.pending
+
+
+def _strict_step(index):
+    from test_trainer_rank_validation import _runtime
+
+    trainer = TrainerRank(_runtime())
+    schedule = ExpertSchedule()
+    trainer._expert_schedule = schedule
+    weight = torch.nn.Parameter(torch.tensor(2.0))
+    trainer._checkpoint_slots["a"] = _impl._CheckpointSlot(params=(weight,))
+    leaf = schedule.capture(weight * 4, "a")
+    out = trainer._track_slot_graph_outputs(
+        trainer._slot_ref("a"), [_impl.ForwardOutput(None, None, None, leaf)]
+    )[0]
+    assert out.hidden_states is not None
+    if not index:
+        out.hidden_states.sum().backward()
+    with pytest.raises(TrainerRankSlotStateError, match="live backward graph"):
+        trainer.optim_step(
+            params=AdamParams(learning_rate=0.01), on_live_graphs="error"
+        )
+    assert weight.grad is None and len(schedule.pending) == 1
+    assert schedule.has_gradient("a") == (index == 0)
+    if index:
+        out.hidden_states.sum().backward()
+    schedule.flush(trainer.device)
+    torch.testing.assert_close(weight.grad, torch.tensor(4.0))
+
+
+def _wave_backoff(index):
+    from test_trainer_rank_validation import _runtime
+
+    from art.trainer_rank import ForwardInput
+
+    # Width four gives rank 1 two requests for a, so b needs a filler there.
+    # Without charging that row both ranks would admit the wider wave.
+    trainer = cast(Any, TrainerRank(_runtime()))
+    singleton = [dist.new_group([i]) for i in range(2)][index]
+    trainer._expert_schedule = ExpertSchedule()
+    trainer._dp_rank_and_size = lambda: (index, 2)
+    trainer._forward_memory_group = lambda: singleton
+    trainer._all_ranks_have_memory_profile = lambda **kwargs: True
+    trainer._available_memory_bytes = lambda *args: 105
+    trainer._estimate_required_memory_bytes_from_values = lambda **k: (
+        10 if k["packed_tokens"] == 1 else 100
+    )
+    for name in ("a", "b"):
+        trainer._checkpoint_slots[name] = _impl._CheckpointSlot()
+    inputs = [
+        ForwardInput(input_tokens=torch.arange(5) + i, hidden_states=True, checkpoint=c)
+        for i, c in enumerate(("a", "a", "b", "a"))
+    ]
+    selected = trainer._select_next_micro_batch(inputs, 0)
+    assert selected.stats_global_count == 2 and selected.check.fits
+    assert selected.rejected_candidates > 0
+    trainer._available_memory_bytes = lambda *args: 110
+    selected = trainer._select_next_micro_batch(inputs, 0)
+    assert (
+        selected.stats_global_count == 4
+        and selected.check.estimated_required_bytes == 110
+    )
+
+
+def test_router_list_settings_and_import_error(monkeypatch):
+    import sys
+
+    pytest.importorskip("megatron.core.transformer.moe.router")
+    provider = SimpleNamespace(
+        moe_router_load_balancing_type=["aux_loss"],
+        moe_aux_loss_coeff=[0.0],
+        moe_flex_dispatcher_backend="hybridep",
+    )
+    rank = SimpleNamespace(
+        runtime=SimpleNamespace(provider=provider, model=[]),
+        _dp_rank_and_size=lambda: (0, 2),
+    )
+    local = SimpleNamespace(size=lambda: 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+
+    def check():
+        return ExpertSchedule.scope_error(cast(Any, rank), cast(Any, local))
+
+    assert check() is None
+    provider.moe_router_load_balancing_type = ["sinkhorn"]
+    assert check() is not None
+    provider.moe_router_load_balancing_type = ["aux_loss"]
+    provider.moe_aux_loss_coeff = [0.1]
+    assert check() is not None
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.moe.router", None)
+    assert "Cannot verify" in (check() or "")
+
+
 def _worker(index, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -170,6 +298,9 @@ def _worker(index, rendezvous):
     try:
         _alignment(index)
         _oracle(index)
+        _failed_backward(index)
+        _strict_step(index)
+        _wave_backoff(index)
     finally:
         dist.destroy_process_group()
 

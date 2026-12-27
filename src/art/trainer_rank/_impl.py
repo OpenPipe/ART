@@ -1204,6 +1204,8 @@ class _FlatForwardPlan:
     selected_max_depth: int = 0
     inactive_logical_tokens: int = 0
     caller_cp_workload: _memory._CPWorkload | None = None
+    expert_groups: tuple[_ForwardGroupPlan, ...] | None = None
+    expert_extra_bytes: int = 0
 
     @property
     def active_logical_tokens(self) -> int:
@@ -2162,6 +2164,7 @@ from art.trainer_rank import _memory, _micro_batch_planner, _optimizer, _slots
 
 class TrainerRank:
     _expert_schedule: ExpertSchedule | None = None
+    _forward_item_cache: dict[int, _ForwardItem] | None
 
     def __init__(self, runtime: TrainingRuntime) -> None:
         self._forward_replica_group: dist.ProcessGroup | None = None
@@ -3123,7 +3126,7 @@ class TrainerRank:
         finally:
             batches.close()
 
-    def _guard_forward_collective(self, operation: str) -> None:
+    def _guard_forward_collective(self, operation: str, *, flush: bool = True) -> None:
         for thread, start, stop in tuple(self._skipped_forward_waves.values()):
             if thread == threading.get_ident():
                 raise RuntimeError(
@@ -3133,7 +3136,7 @@ class TrainerRank:
                     "yield_empty=True on every rank."
                 )
 
-        if self._expert_schedule is not None:
+        if flush and self._expert_schedule is not None:
             self._expert_schedule.flush(self.device)
 
     @_backward_region
@@ -3253,6 +3256,25 @@ class TrainerRank:
                 plan, check = self._plan_admissible_forward(
                     requests, checkpoint=checkpoint, context="dp_rank_forward"
                 )
+            if self._expert_schedule is not None:
+                # DP-local admission can retry asymmetrically. Join only once
+                # every rank has a plan. Internal splitting is disabled for EP.
+                assert isinstance(plan, _FlatForwardPlan)
+                plan = self._expert_schedule.align(self, plan)
+                required = check.local_required_bytes
+                check = self._memory_check_required(
+                    (check.estimated_required_bytes if required is None else required)
+                    + plan.expert_extra_bytes,
+                    sync_across_dp=True,
+                )
+                if not check.fits:
+                    raise _memory_error(
+                        context="dp_rank_forward",
+                        message="aligned expert wave exceeds available memory",
+                        packed_tokens=plan.packed_tokens,
+                        logical_tokens=plan.logical_tokens,
+                        check=check,
+                    )
             tracked_outputs = self._execute_admitted_plan(
                 plan, check=check, context="dp_rank_forward"
             )
@@ -4090,8 +4112,6 @@ class TrainerRank:
         check: _MemoryCheck,
         context: str,
     ) -> tuple[list[AnyForwardOutput], int | None]:
-        if self._expert_schedule is not None:
-            plan = self._expert_schedule.align(self, plan, check)
         if not getattr(self, "_planner_observing_split", False):
             self._begin_planner_observation(plan, check)
         if torch.cuda.is_available() and self.device.type == "cuda":
@@ -4315,6 +4335,8 @@ class TrainerRank:
         }
 
     def _execute_flat_plan(self, plan: _FlatForwardPlan) -> list[AnyForwardOutput]:
+        if getattr(plan, "expert_groups", None) is not None:
+            plan = replace(plan, groups=plan.expert_groups)
         outputs = [
             ForwardOutput(None, None, None, None, checkpoint, no_grad)
             for checkpoint, no_grad in plan.output_metadata
@@ -4374,7 +4396,19 @@ class TrainerRank:
                                 total_layers=self._num_route_layers(),
                             )
                         with use_routes(routes):
-                            item_outputs = self._forward_packed(group.items, prepared)
+                            if self._expert_schedule is None:
+                                item_outputs = self._forward_packed(
+                                    group.items, prepared
+                                )
+                            else:
+                                slot = (
+                                    None
+                                    if group.slot_ref is None
+                                    else group.slot_ref.name
+                                )
+                                item_outputs = self._forward_packed(
+                                    group.items, prepared, expert_slot=slot
+                                )
                     if not group.request_indices:
                         # A dispatch-only row has no public output or caller loss.
                         del item_outputs
@@ -5110,10 +5144,12 @@ class TrainerRank:
         self,
         items: Sequence[_ForwardItem],
         prepared: _PreparedPackedForward,
+        *,
+        expert_slot: str | None = None,
     ) -> list[AnyForwardOutput]:
         hidden = self._decoder_hidden(prepared)
         if self._expert_schedule is not None:
-            hidden = self._expert_schedule.capture(hidden)
+            hidden = self._expert_schedule.capture(hidden, expert_slot)
         hidden_by_row = self._gather_sequence_parallel_hidden(hidden)
         group = prepared.context_parallel_group
         if group is None:

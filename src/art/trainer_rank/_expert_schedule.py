@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 
 if TYPE_CHECKING:
-    from ._impl import TrainerRank, _FlatForwardPlan, _MemoryCheck
+    from ._impl import TrainerRank, _FlatForwardPlan
 
 # Distinct route shapes can produce multiple groups for the same slot.
 _Key = tuple[str | None, bool, int]
@@ -28,6 +28,7 @@ _Key = tuple[str | None, bool, int]
 class _DecoderGraph:
     hidden: torch.Tensor | None
     leaf: weakref.ReferenceType[torch.Tensor]
+    checkpoint: str | None
     grad: torch.Tensor | None = None
 
     def accumulate(self, leaf: torch.Tensor) -> None:
@@ -49,52 +50,64 @@ class ExpertSchedule:
 
     @staticmethod
     def scope_error(rank: TrainerRank, local: dist.ProcessGroup | None) -> str | None:
-        if (
-            local is None
-            or local.size() != 1
-            or rank._dp_rank_and_size()[1] != dist.get_world_size()
-        ):
-            return "Cross-DP HybridEP requires TP=CP=PP=ETP=1 and independent DP lanes"
-        if (
-            getattr(rank.runtime.provider, "moe_flex_dispatcher_backend", None)
-            != "hybridep"
-        ):
-            return "Cross-DP expert admission requires the HybridEP dispatcher"
-        # A dispatch-only row must have no training effect. Batch-dependent
-        # routing, token dropping and auxiliary gradients violate that contract.
-        from megatron.core.transformer.moe.router import Router
+        try:
+            from megatron.core.transformer.moe.router import Router
 
-        configs = [
-            getattr(router, "config", None)
-            for chunk in rank.runtime.model
-            for router in chunk.modules()
-            if isinstance(router, Router)
-        ]
-        for config in configs or [rank.runtime.provider]:
-            if config is None:
-                return "Cross-DP HybridEP could not verify router settings"
-            if getattr(
-                config, "moe_router_load_balancing_type", None
-            ) == "sinkhorn" or any(
-                getattr(config, key, None)
-                for key in (
-                    "moe_aux_loss_coeff",
-                    "moe_z_loss_coeff",
-                    "moe_router_enable_expert_bias",
-                    "moe_expert_capacity_factor",
-                    "moe_router_force_load_balancing",
-                )
+            if (
+                local is None
+                or local.size() != 1
+                or rank._dp_rank_and_size()[1] != dist.get_world_size()
             ):
                 return (
-                    "Cross-DP HybridEP requires dropless, auxiliary-loss-free routing"
+                    "Cross-DP HybridEP requires TP=CP=PP=ETP=1 and independent DP lanes"
                 )
+            provider = rank.runtime.provider
+            if getattr(provider, "moe_flex_dispatcher_backend", None) != "hybridep":
+                return "Cross-DP expert admission requires the HybridEP dispatcher"
+            # A dispatch-only row must not change the routing or gradients of
+            # real rows. Inspect the actual routers, including per-layer overrides.
+            configs = [
+                router.config
+                for chunk in rank.runtime.model
+                for router in chunk.modules()
+                if isinstance(router, Router)
+            ]
+            for config in configs or [provider]:
+                kind = getattr(config, "moe_router_load_balancing_type", None)
+                kinds = kind if isinstance(kind, list) else [kind]
+                coeff = getattr(config, "moe_aux_loss_coeff", None)
+                coeffs = coeff if isinstance(coeff, list) else [coeff]
+                if (
+                    "sinkhorn" in kinds
+                    or not kinds
+                    or len(coeffs) != len(kinds)
+                    or any(not isinstance(v, (int, float)) or v != 0 for v in coeffs)
+                    or any(
+                        getattr(config, key, None)
+                        for key in (
+                            "moe_z_loss_coeff",
+                            "moe_router_enable_expert_bias",
+                            "moe_expert_capacity_factor",
+                            "moe_router_force_load_balancing",
+                        )
+                    )
+                ):
+                    return "Cross-DP HybridEP requires dropless, auxiliary-loss-free routing"
+        except Exception as exc:
+            # The constructor must still exchange the failure with every peer.
+            return f"Cannot verify HybridEP router settings: {exc}"
         return None
 
-    def capture(self, hidden: torch.Tensor) -> torch.Tensor:
+    def has_gradient(self, name: str) -> bool:
+        return any(g.checkpoint == name and g.grad is not None for g in self.pending)
+
+    def capture(
+        self, hidden: torch.Tensor, checkpoint: str | None = None
+    ) -> torch.Tensor:
         if not torch.is_grad_enabled():
             return hidden
         leaf = hidden.detach().requires_grad_(hidden.requires_grad)
-        graph = _DecoderGraph(hidden, weakref.ref(leaf))
+        graph = _DecoderGraph(hidden, weakref.ref(leaf), checkpoint)
         self.pending.append(graph)
         if leaf.requires_grad:
             leaf.register_post_accumulate_grad_hook(graph.accumulate)
@@ -119,28 +132,40 @@ class ExpertSchedule:
             device=device,
         )
         dist.all_reduce(flags, op=dist.ReduceOp.MAX)
-        keep: list[_DecoderGraph] = []
         work = list(zip(self.pending, flags.tolist(), strict=True))
         if any(used and frozen for _, (used, _, frozen) in work):
             raise RuntimeError("HybridEP decoder trainability differs across ranks")
-        for graph, (used, live, _) in reversed(work):
-            hidden = graph.hidden
-            assert hidden is not None
-            if used:
-                grad = graph.grad
-                torch.autograd.backward(
-                    hidden, torch.zeros_like(hidden) if grad is None else grad
-                )
-            elif live:
-                keep.append(graph)
-                continue
-            graph.hidden = graph.grad = None
-        self.pending = keep[::-1]
+        # Publish the same surviving set *before* entering autograd. Never
+        # retry a partially consumed wave, even if one rank's callback fails.
+        self.pending = [g for g, (used, live, _) in work if live and not used]
+        failed = flags.new_zeros(())
+        try:
+            for graph, (used, _, _) in reversed(work):
+                if not used:
+                    continue
+                hidden, grad = graph.hidden, graph.grad
+                graph.hidden = graph.grad = None
+                try:
+                    assert hidden is not None
+                    torch.autograd.backward(
+                        hidden, torch.zeros_like(hidden) if grad is None else grad
+                    )
+                except Exception:
+                    failed.fill_(1)
+                    raise
+                finally:
+                    # No peer starts an earlier decoder backward after another
+                    # rank failed. Device/communicator faults remain fatal.
+                    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+                if failed.item():
+                    raise RuntimeError("HybridEP backward failed on another rank")
+        finally:
+            for graph, (used, live, _) in work:
+                if used or not live:
+                    graph.hidden = graph.grad = None
 
-    def align(
-        self, rank: TrainerRank, plan: _FlatForwardPlan, check: _MemoryCheck
-    ) -> _FlatForwardPlan:
-        """Join independent plans only after all DP-local admission retries."""
+    def align(self, rank: TrainerRank, plan: _FlatForwardPlan) -> _FlatForwardPlan:
+        """Price the peer work without changing the local plan's token counts."""
         from . import _impl
 
         groups: dict[_Key, _impl._ForwardGroupPlan] = {}
@@ -162,7 +187,9 @@ class ExpertSchedule:
 
         with rank._planning_status(True):
             # A peer's larger dispatch can grow *our* communication buffer.
-            extra = max(size for _, size in peers) - growth
+            extra = int(
+                (max(size for _, size in peers) - growth) * _impl._MEMORY_SAFETY_FACTOR
+            )
             for key in order:
                 if key in groups:
                     continue
@@ -178,24 +205,16 @@ class ExpertSchedule:
                 filler = rank._plan_flat_forward([dummy], ensure_slots=False)
                 (group,) = filler.groups
                 groups[key] = replace(group, request_indices=())
-                extra += rank._memory_check(filler).estimated_required_bytes
-            required = (
-                check.local_required_bytes
-                if check.local_required_bytes is not None
-                else check.estimated_required_bytes
-            )
-        shared = rank._memory_check_required(
-            required + int(extra * _impl._MEMORY_SAFETY_FACTOR), sync_across_dp=True
+                # The buffer is shared by all groups. Its growth was priced
+                # once above. The filler estimate already has its safety margin.
+                extra += rank._memory_check(
+                    filler, include_hybridep_growth=False
+                ).estimated_required_bytes
+        return replace(
+            plan,
+            expert_groups=tuple(groups[key] for key in order),
+            expert_extra_bytes=extra,
         )
-        if not shared.fits:
-            raise _impl._memory_error(
-                context="HybridEP",
-                message="aligned expert wave exceeds the available memory",
-                packed_tokens=plan.packed_tokens,
-                logical_tokens=plan.logical_tokens,
-                check=shared,
-            )
-        return replace(plan, groups=tuple(groups[key] for key in order))
 
     @staticmethod
     def dimensions(
