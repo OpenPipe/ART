@@ -25,6 +25,7 @@ class TokenPricing:
     cached_prompt_per_million: float | None = None
     cache_creation_per_million: float | None = None
     cache_read_per_million: float | None = None
+    cache_creation_1h_per_million: float | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class _AnthropicTokenUsage:
     output_tokens: float
     cache_creation_input_tokens: float
     cache_read_input_tokens: float
+    cache_creation_1h_input_tokens: float
 
 
 MODEL_TOKEN_PRICING: dict[str, TokenPricing] = {
@@ -53,6 +55,7 @@ MODEL_TOKEN_PRICING: dict[str, TokenPricing] = {
         completion_per_million=15.0,
         cache_creation_per_million=3.75,
         cache_read_per_million=0.30,
+        cache_creation_1h_per_million=6.0,
     ),
 }
 
@@ -93,12 +96,16 @@ def _litellm_token_pricing(model_name: str) -> TokenPricing | None:
     cache_creation_per_million = _litellm_price_per_million(
         model_info, "cache_creation_input_token_cost"
     )
+    cache_creation_1h_per_million = _litellm_price_per_million(
+        model_info, "cache_creation_input_token_cost_above_1hr"
+    )
     return TokenPricing(
         prompt_per_million=prompt_per_million,
         completion_per_million=completion_per_million,
         cached_prompt_per_million=cache_read_per_million,
         cache_creation_per_million=cache_creation_per_million,
         cache_read_per_million=cache_read_per_million,
+        cache_creation_1h_per_million=cache_creation_1h_per_million,
     )
 
 
@@ -232,6 +239,10 @@ def _extract_anthropic_token_counts(response: Any) -> _AnthropicTokenUsage | Non
         _read_usage_field(usage, "cache_creation_input_tokens") or 0.0
     )
     cache_read_input_tokens = _read_usage_field(usage, "cache_read_input_tokens") or 0.0
+    cache_creation_1h_input_tokens = (
+        _read_usage_nested_field(usage, "cache_creation", "ephemeral_1h_input_tokens")
+        or 0.0
+    )
     if (
         input_tokens is None
         and output_tokens is None
@@ -244,6 +255,9 @@ def _extract_anthropic_token_counts(response: Any) -> _AnthropicTokenUsage | Non
         output_tokens=output_tokens or 0.0,
         cache_creation_input_tokens=cache_creation_input_tokens,
         cache_read_input_tokens=cache_read_input_tokens,
+        cache_creation_1h_input_tokens=min(
+            cache_creation_1h_input_tokens, cache_creation_input_tokens
+        ),
     )
 
 
@@ -286,6 +300,11 @@ def _estimate_anthropic_cost(
         if pricing.cache_creation_per_million is not None
         else pricing.prompt_per_million
     )
+    cache_creation_1h_price = (
+        pricing.cache_creation_1h_per_million
+        if pricing.cache_creation_1h_per_million is not None
+        else 2 * pricing.prompt_per_million
+    )
     cache_read_price = (
         pricing.cache_read_per_million
         if pricing.cache_read_per_million is not None
@@ -294,8 +313,13 @@ def _estimate_anthropic_cost(
     return (
         tokens_to_cost(token_counts.input_tokens, pricing.prompt_per_million)
         + tokens_to_cost(
-            token_counts.cache_creation_input_tokens,
+            token_counts.cache_creation_input_tokens
+            - token_counts.cache_creation_1h_input_tokens,
             cache_creation_price,
+        )
+        + tokens_to_cost(
+            token_counts.cache_creation_1h_input_tokens,
+            cache_creation_1h_price,
         )
         + tokens_to_cost(
             token_counts.cache_read_input_tokens,
@@ -369,6 +393,7 @@ def _merge_token_pricing(
             if cache_read_price_per_million is not None
             else base_pricing.cache_read_per_million
         ),
+        cache_creation_1h_per_million=base_pricing.cache_creation_1h_per_million,
     )
 
 
