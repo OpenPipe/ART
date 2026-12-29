@@ -77,6 +77,12 @@ async def test_load_aggregated_trajectories_includes_reward(tmp_path):
     )
     assert rewards_only["metric_reward"][0] == pytest.approx((0.5 + 0.6 + 0.2) / 3)
 
+    std_only = await load_latest_metrics(
+        project_name="proj", metrics=["reward_std_dev"], art_path=str(tmp_path)
+    )
+    assert std_only["metric_reward_std_dev"][0] == pytest.approx((0.5 + 0.02**0.5) / 2)
+    assert "metric_reward" not in std_only.columns
+
     latest = await load_latest_metrics(project_name="proj", art_path=str(tmp_path))
     assert latest["metric_reward"][0] == pytest.approx((0.5 + 0.6 + 0.2) / 3)
 
@@ -129,3 +135,34 @@ async def test_load_aggregated_trajectories_reward_metric_override(tmp_path):
     assert rows["both"]["metric_reward"] == pytest.approx(10.0)
     assert rows["one"]["metric_reward_std_dev"] == pytest.approx(1.0)
     assert rows["both"]["metric_reward_std_dev"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_reward_std_dev_uses_group_rewards_over_logged_metric(tmp_path):
+    from art.utils.benchmarking.aggregate_trajectories import (
+        load_aggregated_trajectories,
+    )
+
+    traj_dir = tmp_path / "proj" / "models" / "model" / "trajectories" / "val"
+    traj_dir.mkdir(parents=True)
+    trajectories = [
+        Trajectory(
+            reward=reward,
+            messages_and_choices=[{"role": "user", "content": "hi"}],
+            metrics={"reward_std_dev": 99.0, "accuracy": 0.5},
+        )
+        for reward in (0.0, 2.0)
+    ]
+    write_trajectory_groups_parquet(
+        [TrajectoryGroup(trajectories)], traj_dir / "0000.parquet"
+    )
+
+    df = await load_aggregated_trajectories(project_name="proj", art_path=str(tmp_path))
+    assert df["metric_reward_std_dev"][0] == pytest.approx(1.0)
+    assert "metric_reward_std_dev_right" not in df.columns
+
+    filtered = await load_aggregated_trajectories(
+        project_name="proj", metrics=["accuracy"], art_path=str(tmp_path)
+    )
+    assert filtered["metric_accuracy"][0] == 0.5
+    assert "metric_reward_std_dev" not in filtered.columns
