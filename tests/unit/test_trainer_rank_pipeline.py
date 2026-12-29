@@ -23,6 +23,7 @@ from art.trainer_rank import (
     TrainerRankMemoryError,
     TrainerRankRuntimeSupportError,
     _impl,
+    _pipeline,
 )
 
 
@@ -242,6 +243,29 @@ def _exercise(size):
         assert isinstance(exc.value.__cause__, torch.cuda.OutOfMemoryError)
         assert "injected OOM" in str(exc.value.__cause__)
         chunk.decoder.error = None
+        assert chunk.decoder.input_tensor is None
+
+    # Stage 1 receives the first activation. Stage 0 only allocates output
+    # replicas, so fail its second field after the first one succeeded.
+    for receiver, fail_at in ((1, 1), (0, 2)):
+        calls = 0
+        allocate = _pipeline._Spec.allocate
+
+        def fail_allocation(spec, device):
+            nonlocal calls
+            calls += 1
+            if calls == fail_at:
+                raise torch.cuda.OutOfMemoryError("injected transfer OOM")
+            return allocate(spec, device)
+
+        with pytest.MonkeyPatch.context() as patch:
+            if stage == receiver:
+                patch.setattr(_pipeline._Spec, "allocate", fail_allocation)
+            with pytest.raises(TrainerRankMemoryError) as exc:
+                rank.dp_rank_forward([requests[0]])
+        assert isinstance(exc.value.__cause__, torch.cuda.OutOfMemoryError)
+        if stage == receiver:
+            assert "injected transfer OOM" in str(exc.value.__cause__)
         assert chunk.decoder.input_tensor is None
 
     assert rank.dp_rank_forward([]) == []

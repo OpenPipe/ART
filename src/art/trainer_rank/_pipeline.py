@@ -8,6 +8,8 @@ adjoints. A zero-element dependency carries the ordering on the other stages.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 from typing import TYPE_CHECKING, Any, Sequence, cast
@@ -45,6 +47,30 @@ class _StageFailure:
     oom: bool
 
 
+@contextmanager
+def _prepare_transfer(group: dist.ProcessGroup, device: torch.device) -> Iterator[None]:
+    """Agree on forward buffer readiness before posting any blocking transfer."""
+    # Reserve the vote before a receive allocation or contiguous copy can fail.
+    status = torch.zeros((), dtype=torch.int32, device=device)
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+        status.fill_(2 if isinstance(exc, torch.cuda.OutOfMemoryError) else 1)
+    dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
+    code = status.item()
+    # OOM takes priority even if a different stage also failed.
+    if code == 2 and not isinstance(error, torch.cuda.OutOfMemoryError):
+        raise torch.cuda.OutOfMemoryError(
+            "Another pipeline stage ran out of memory preparing a transfer"
+        ) from error
+    if error is not None:
+        raise error
+    if code:
+        raise RuntimeError("Another pipeline stage failed to prepare a transfer")
+
+
 class _Hop(torch.autograd.Function):
     """Carry one packed activation to the next decoder chunk."""
 
@@ -60,15 +86,20 @@ class _Hop(torch.autograd.Function):
         ctx.group, ctx.source, ctx.spec = group, source, spec
         ctx.device = previous.device
         ctx.set_materialize_grads(False)
-        if group.rank() == source:
+        stage = group.rank()
+        with _prepare_transfer(group, previous.device):
+            if stage == source:
+                assert local is not None
+                local = local.contiguous()
+            elif stage == source + 1:
+                local = spec.allocate(previous.device)
+        if stage == source:
             assert local is not None
-            dist.send(
-                local.contiguous(), dist.get_global_rank(group, source + 1), group
-            )
-        elif group.rank() == source + 1:
-            received = spec.allocate(previous.device)
-            dist.recv(received, dist.get_global_rank(group, source), group)
-            return received
+            dist.send(local, dist.get_global_rank(group, source + 1), group)
+        elif stage == source + 1:
+            assert local is not None
+            dist.recv(local, dist.get_global_rank(group, source), group)
+            return local
         return previous.new_empty(0)
 
     @staticmethod
@@ -102,16 +133,17 @@ class _Replicate(torch.autograd.Function):
         ctx.device = dependency.device
         ctx.set_materialize_grads(False)
         last = dist.get_global_rank(group, group.size() - 1)
-        result = []
-        for i, spec in enumerate(specs):
-            tensor = (
+        # One vote for all fields, including a failure on a later output.
+        with _prepare_transfer(group, dependency.device):
+            result = [
                 local[i].detach().contiguous()
                 if ctx.owner
                 else spec.allocate(dependency.device)
-            )
+                for i, spec in enumerate(specs)
+            ]
+        for tensor in result:
             if tensor.numel():
                 dist.broadcast(tensor, last, group)
-            result.append(tensor)
         ctx.mark_non_differentiable(
             *(
                 value
