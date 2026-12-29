@@ -143,7 +143,7 @@ def _worker(index: int, directory: Path) -> None:
                 SimpleNamespace(topology=(2, 1, 1, 1))
             )
             rank._forward_item = lambda request: SimpleNamespace(
-                input_ids=request.input_tokens, request=request
+                input_ids=request.input_tokens, request=request, images=request.images
             )
             rank._forward_output_metadata = lambda *args, **kwargs: (None, True)
 

@@ -66,10 +66,15 @@ class TrainerRank(_impl.TrainerRank):
     The constructor intentionally accepts only the training runtime. Prefix
     sharing and microbatch width are data-dependent planner decisions;
     output-head chunking and memory margins are internal calibrated policy.
-    None are user tuning parameters. Requires PP=1 (TrainerRank does not use
-    the MCore pipeline schedule); PP>1 raises ``TrainerRankRuntimeSupportError``
-    at construction. Tensor parallelism is supported; the planner's memory
-    profile is keyed by topology and calibrates itself online.
+    None are user tuning parameters. Tensor parallelism is supported; the
+    planner's memory profile is keyed by topology and calibrates itself online.
+
+    For PP>1 use one non-interleaved GPT chunk per stage with TP=CP=EP=ETP=1.
+    Stages within each DP lane supply identical text requests and evaluate
+    the same losses and backwards. Activations and their gradients travel
+    between adjacent stages. All stages receive full outputs and may use the
+    same registered custom heads. This synchronous schedule does not overlap
+    microbatches. Images, routing replay and custom replica groups require PP=1.
 
     Construction is collective within the TP x CP admission group. Expert
     tensor/model groups and enabled global router auxiliary-loss groups must
@@ -277,7 +282,7 @@ class TrainerRank(_impl.TrainerRank):
 
         Per-position outputs contain the full flattened input sequence in source
         order, including with context parallelism. Callers must compute identical
-        losses on every TP/CP replica; ART routes gradients to owning rows
+        losses on every TP/CP/PP replica; ART routes gradients to owning rows
         without multiplying them by the number of replicas. `dp_reduce` combines
         only distinct data-parallel batches.
 
@@ -388,7 +393,7 @@ class TrainerRank(_impl.TrainerRank):
         *,
         op: dist.ReduceOp.RedOpType = dist.ReduceOp.SUM,
     ) -> None:
-        """Reduce in place over data-parallel batches, excluding TP/CP replicas."""
+        """Reduce in place over data-parallel batches, excluding TP/CP/PP replicas."""
         super().dp_reduce(tensor, op=op)
 
     # Callers written against the v1 names; there is no `options=` keyword.

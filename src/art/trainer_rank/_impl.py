@@ -72,6 +72,7 @@ from art.trainer_rank import (  # noqa: F401  # ``_gdn_memory`` is read as ``_im
 )
 from art.trainer_rank._backward_work import BackwardWork
 from art.trainer_rank._backward_work import region as _backward_region
+from art.trainer_rank._pipeline import Pipeline
 from art.trainer_rank._planner_cost import (
     ModelGeometry,
     ParallelShape,
@@ -211,7 +212,7 @@ class _LocalLoRASlotRef:
 
 @dataclass(frozen=True)
 class ForwardOutput(Generic[LogprobsT, TopKT, LogitsT, HiddenStatesT]):
-    """Per-request tensors in flattened input order, replicated across TP/CP."""
+    """Per-request tensors in flattened input order, replicated across TP/CP/PP."""
 
     target_logprobs: LogprobsT
     top_k: TopKT
@@ -2160,6 +2161,9 @@ from art.trainer_rank import _memory, _micro_batch_planner, _optimizer, _slots
 
 
 class TrainerRank:
+    _pipeline: Pipeline | None = None
+    _forward_item_cache: dict[int, _ForwardItem] | None
+
     def __init__(self, runtime: TrainingRuntime) -> None:
         self._forward_replica_group: dist.ProcessGroup | None = None
         options = _planner_misses.parse_options(os.environ)
@@ -2175,10 +2179,9 @@ class TrainerRank:
         self._planner_overlap_generation = 0
         self._planner_observation: dict[str, Any] | None = None
         pp_size = int(getattr(runtime.provider, "pipeline_model_parallel_size", 1) or 1)
-        if pp_size > 1 or len(runtime.model) > 1:
+        if len(runtime.model) != 1:
             raise TrainerRankRuntimeSupportError(
-                "TrainerRank does not use the MCore forward/backward schedule and "
-                "therefore requires PP=1 with exactly one local model chunk; "
+                "TrainerRank requires exactly one local model chunk; "
                 f"got pp={pp_size}, chunks={len(runtime.model)}"
             )
         # Tensor parallelism is admitted: the vocab-parallel head, sequence-
@@ -2232,11 +2235,6 @@ class TrainerRank:
         # cost model prices GDN state hand-offs per GDN layer, not per layer.
         self._gdn_layers = _gdn_layer_count(runtime.model[0])
         self._mixer_top_gaps = _mixer_top_gaps(runtime.model[0])
-        if self._gdn_layers == 0 and bool(
-            getattr(runtime.model_support_handler, "build_gdn_execution_spec", False)
-        ):
-            self._gdn_layers = self._num_layers
-            self._mixer_top_gaps = (None, 0)
         self._lora_modules_per_layer = _lora_modules_per_layer(runtime.model[0])
         # A fitted layout cost table applies only to the execution classes it
         # was calibrated on (device class, dtype, model geometry, parallel
@@ -2267,15 +2265,23 @@ class TrainerRank:
             or getattr(spec, "is_moe", False)
             or getattr(runtime.model_support_handler, "is_moe", False)
         )
-        self._geometry = ModelGeometry.from_config(
-            getattr(metadata_model, "config", None) or runtime.provider,
-            has_gdn=self._gdn_layers > 0,
-            has_moe=is_moe,
-        )
         _dp, tp_size, cp_size, _pp = self._topology_key()
         ep_size, etp_size = _expert_parallel_shape(runtime.provider)
         self._parallel_shape = ParallelShape(
             tp=tp_size, cp=cp_size, ep=ep_size, etp=etp_size
+        )
+        if pp_size > 1:
+            self._pipeline = Pipeline(self, pp_size, has_moe=is_moe)
+            is_moe = self._pipeline.has_moe
+        # Use the handler fallback only when the whole model lacks a
+        # readable GDN count. An attention-only stage can have zero locally.
+        if self._layout_gdn_layers == 0 and bool(
+            getattr(runtime.model_support_handler, "build_gdn_execution_spec", False)
+        ):
+            self._gdn_layers = self._num_layers
+            self._mixer_top_gaps = (None, 0)
+        self._geometry = ModelGeometry.from_config(
+            memory_config, has_gdn=self._layout_gdn_layers > 0, has_moe=is_moe
         )
         forward_stages: list[tuple[int, int]] = []
         gradient_stages: list[tuple[int, int]] = []
@@ -2426,6 +2432,12 @@ class TrainerRank:
         self._last_forward_telemetry_snapshot: dict[str, Any] | None = None
         _configure_moe_dispatcher_caches(runtime.model)
         self.zero_grad()
+
+    @property
+    def _layout_gdn_layers(self) -> int:
+        if self._pipeline is not None and self._pipeline.gdn_layers:
+            return self._pipeline.gdn_layers
+        return self._gdn_layers
 
     def _expert_admission_scope_error(
         self, cohort: dist.ProcessGroup | None
@@ -3964,6 +3976,8 @@ class TrainerRank:
         A Gloo group uses CPU admission votes even for a CUDA model.
         """
         if group is not None:
+            if self._pipeline is not None:
+                raise ValueError("forward replica groups require PP=1")
             if any(
                 getattr(self._parallel_shape, key) != 1
                 for key in ("tp", "cp", "ep", "etp")
@@ -4031,7 +4045,9 @@ class TrainerRank:
     ) -> tuple[tuple[tuple["LoRASlotRef | None", bool], tuple[int, ...]], ...]:
         if ensure_slots:
             self._ensure_checkpoint_slots_for(requests, checkpoint=checkpoint)
-        groups: dict[tuple[LoRASlotRef | None, bool, torch.Size | None], list[int]] = {}
+        groups: dict[
+            tuple[LoRASlotRef | None, bool, tuple[int, ...] | None], list[int]
+        ] = {}
         for index, request in enumerate(requests):
             if (
                 request.target_tokens is not None
@@ -4048,7 +4064,7 @@ class TrainerRank:
                             else not request.no_grad
                         ),
                         # Packed segments concatenate on the token axis only.
-                        request.routed_experts.shape[1:]
+                        tuple(request.routed_experts.shape[1:])
                         if request.routed_experts is not None
                         else None,
                     ),
@@ -4290,6 +4306,8 @@ class TrainerRank:
         }
 
     def _execute_flat_plan(self, plan: _FlatForwardPlan) -> list[AnyForwardOutput]:
+        if self._pipeline is not None:
+            self._pipeline.validate(self, plan)
         outputs = [
             ForwardOutput(None, None, None, None, checkpoint, no_grad)
             for checkpoint, no_grad in plan.output_metadata
@@ -5082,6 +5100,8 @@ class TrainerRank:
         items: Sequence[_ForwardItem],
         prepared: _PreparedPackedForward,
     ) -> list[AnyForwardOutput]:
+        if self._pipeline is not None:
+            return self._pipeline.forward(self, items, prepared)
         hidden_by_row = self._gather_sequence_parallel_hidden(
             self._decoder_hidden(prepared)
         )
@@ -6552,7 +6572,14 @@ class TrainerRank:
     _memory_check = _memory._memory_check
     _refresh_memory_check = _memory._refresh_memory_check
     _memory_check_required = _memory._memory_check_required
-    _forward_memory_group = staticmethod(_memory._forward_memory_group)
+
+    def _forward_memory_group(self) -> dist.ProcessGroup | None:
+        # Every pipeline stage must admit the same packed wave, even when
+        # only the embedding or output stage hits its memory limit.
+        if self._pipeline is not None:
+            return self._pipeline.group
+        return _memory._forward_memory_group()
+
     _estimate_required_memory_bytes_from_values = (
         _memory._estimate_required_memory_bytes_from_values
     )
@@ -7052,6 +7079,14 @@ def _include_in_distributed_grad_norm(param: torch.nn.Parameter) -> bool:
     )
     if replica_group is not None and replica_group.size() > 1:
         if replica_group.rank() != 0:
+            return False
+    if (
+        getattr(param, "_art_custom_checkpoint_param", False)
+        and ps.get_pipeline_model_parallel_world_size() > 1
+    ):
+        # Model weights are stage-local. Each stage holds the same custom
+        # parameters and sees the same caller loss.
+        if ps.get_pipeline_model_parallel_rank() != 0:
             return False
     if getattr(param, "lora_shared_expert", False):
         group = ps.get_expert_tensor_and_model_parallel_group(check_initialized=False)

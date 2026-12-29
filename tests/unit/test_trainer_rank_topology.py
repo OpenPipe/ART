@@ -1,12 +1,4 @@
-"""Constructor topology contract for TrainerRank.
-
-Written before lifting the TP>1 refusal (test-first). TrainerRank never used
-the MCore pipeline schedule, so PP>1 stays refused; tensor parallelism is
-executed by machinery that pre-dates the automatic planner (vocab-parallel
-head, sequence-parallel gather, TP padding of packed batches, sharded LoRA
-gradient reduction) and is admitted again, with the planner's memory profile
-keyed by topology so TP=2 calibrates itself online.
-"""
+"""Single-chunk and initialized pipeline topology requirements."""
 
 from __future__ import annotations
 
@@ -68,7 +60,7 @@ def test_trainer_rank_recompute_support(
     TrainerRank(runtime)
 
 
-def test_trainer_rank_still_refuses_pipeline_parallel_runtimes() -> None:
+def test_trainer_rank_rejects_uninitialized_pipeline_and_local_chunks() -> None:
     with pytest.raises(TrainerRankRuntimeSupportError, match="PP=1"):
         TrainerRank(_runtime(pp=2))
     with pytest.raises(TrainerRankRuntimeSupportError, match="one local model chunk"):

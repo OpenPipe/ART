@@ -1381,7 +1381,7 @@ def _planner_topology_facts(
         cp_size=cp_size,
         tp_size=tp_size,
         layers=self._num_layers,
-        gdn_layers=self._gdn_layers if uses_gdn else 0,
+        gdn_layers=self._layout_gdn_layers if uses_gdn else 0,
         uses_gdn=uses_gdn,
         ep_size=self._parallel_shape.ep,
         etp_size=self._parallel_shape.etp,
