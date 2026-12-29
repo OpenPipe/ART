@@ -56,42 +56,33 @@ async def load_aggregated_trajectories(
         reward = pl.coalesce(pl.col("metric_reward"), reward)
     df = df.with_columns(reward.alias("metric_reward"))
 
-    # Get all metric columns
-    metric_cols = [col for col in df.columns if col.startswith("metric_")]
-    if metrics:
-        # Filter to requested metrics
-        requested_metric_cols = [f"metric_{m}" for m in metrics]
-        metric_cols = [col for col in metric_cols if col in requested_metric_cols]
+    # Model.log() derives reward_std_dev from raw rewards, even when a
+    # trajectory supplies a metric of the same name.
+    std_col = "metric_reward_std_dev"
+    include_std = not metrics or "reward" in metrics or "reward_std_dev" in metrics
+    metric_cols = [
+        col
+        for col in df.columns
+        if col.startswith("metric_")
+        and col != std_col
+        and (not metrics or col.removeprefix("metric_") in metrics)
+    ]
 
-    # First aggregate within groups (average trajectories in each group)
-    group_agg = df.group_by(["model", "split", "step", "group_number"]).agg(
-        [pl.col(col).mean() for col in metric_cols]
-    )
-
-    # Then aggregate across groups (average of group averages)
-    step_agg = group_agg.group_by(["model", "split", "step"]).agg(
-        [pl.col(col).mean().alias(col) for col in metric_cols]
-    )
-
-    # Calculate reward standard deviation if reward is available
-    if "metric_reward" in metric_cols:
-        # Calculate std dev within groups, then average across groups. Like
-        # Model.log(), use the trajectory reward (not a "reward" metric that
-        # overrides it), the population std, skip single-trajectory groups,
-        # and report 0 when no group has more than one trajectory.
-        reward_std = (
-            df.group_by(["model", "split", "step", "group_number"])
-            .agg(
-                pl.col("reward").std(ddof=0).alias("group_reward_std"),
-                pl.col("reward").count().alias("group_size"),
-            )
-            .filter(pl.col("group_size") > 1)
-            .group_by(["model", "split", "step"])
-            .agg(pl.col("group_reward_std").mean().alias("metric_reward_std_dev"))
+    # Give each group equal weight. A singleton has no within-group spread
+    # to contribute to the step mean, so leave it null until after averaging.
+    group_metrics = [pl.col(col).mean() for col in metric_cols]
+    step_metrics = [pl.col(col).mean() for col in metric_cols]
+    if include_std:
+        group_metrics.append(
+            pl.when(pl.col("reward").count() > 1)
+            .then(pl.col("reward").std(ddof=0))
+            .alias(std_col)
         )
-        step_agg = step_agg.join(
-            reward_std, on=["model", "split", "step"], how="left"
-        ).with_columns(pl.col("metric_reward_std_dev").fill_null(0.0))
+        step_metrics.append(pl.col(std_col).mean().fill_null(0.0))
+
+    step_keys = ["model", "split", "step"]
+    group_agg = df.group_by([*step_keys, "group_number"]).agg(group_metrics)
+    step_agg = group_agg.group_by(step_keys).agg(step_metrics)
 
     # Add history timestamps if requested
     if include_history:
