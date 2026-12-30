@@ -302,6 +302,25 @@ def test_convert_openai_messages_to_renderer_format_stringifies_dict_arguments()
     }
 
 
+def test_convert_openai_messages_to_renderer_format_keeps_tools_without_system() -> (
+    None
+):
+    renderer = _get_test_renderer("qwen3_5", FakeTokenizer())
+    tools = [{"type": "function", "function": {"name": "lookup_weather"}}]
+    user = {"role": "user", "content": "Weather in Paris?"}
+
+    converted = convert_openai_messages_to_renderer_format(
+        [user], tools=tools, renderer=renderer
+    )
+
+    # An empty system message is the same request.
+    assert converted == convert_openai_messages_to_renderer_format(
+        [{"role": "system", "content": ""}, user], tools=tools, renderer=renderer
+    )
+    assert [message["role"] for message in converted] == ["system", "user"]
+    assert "lookup_weather" in converted[0]["content"]
+
+
 def test_get_renderer_supports_kimi_k25_factory() -> None:
     tokenizer = FakeTokenizer()
 
