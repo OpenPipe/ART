@@ -832,7 +832,7 @@ class TinkerNativeBackend:
     ) -> tuple[dict[int, str], dict[int, str]]:
         training_paths: dict[int, str] = {}
         sampler_paths: dict[int, str] = {}
-        step_pattern = re.compile(r"(?:weights/)?step_(\d+)$")
+        step_pattern = re.compile(r"(?:(?:sampler_)?weights/)?step_(\d+)$")
 
         for run_id in tinker_run_ids:
             try:
