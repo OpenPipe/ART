@@ -51,8 +51,11 @@ def convert_openai_messages_to_renderer_format(
     tools: list[dict[str, Any]] | None,
     renderer: Any,
 ) -> list[dict[str, Any]]:
-    if tools and len(messages) > 0 and messages[0].get("role") == "system":
-        original_system = messages[0].get("content", "")
+    if tools:
+        original_system = ""
+        if messages and messages[0].get("role") == "system":
+            original_system = messages[0].get("content", "")
+            messages = messages[1:]
 
         tool_specs = []
         for tool in tools:
@@ -67,7 +70,6 @@ def convert_openai_messages_to_renderer_format(
         )
 
         converted = list(tool_messages)
-        messages = messages[1:]
     else:
         converted = []
 
