@@ -3,10 +3,17 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("langchain_openai")
-from langchain_core.messages import AIMessage, HumanMessage  # noqa: E402
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,  # noqa: E402
+)
+from langchain_core.messages import HumanMessage  # noqa: E402
+from langchain_core.prompt_values import ChatPromptValue  # noqa: E402
 
 from art import Trajectory  # noqa: E402
-from art.langgraph.llm_wrapper import create_messages_from_logs  # noqa: E402
+from art.langgraph.llm_wrapper import (  # noqa: E402
+    LoggingLLM,
+    create_messages_from_logs,
+)
 from art.langgraph.logging import FileLogger
 
 
@@ -36,16 +43,18 @@ def test_file_logger_load_logs_returns_copy(tmp_path: Path):
     assert logger.load_logs() == [("completion-id", {"output": "ok"})]
 
 
-def test_create_messages_from_logs_reads_in_memory_entries(tmp_path: Path):
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        [HumanMessage(content="hello")],
+        ChatPromptValue(messages=[HumanMessage(content="hello")]),
+        "hello",
+    ],
+)
+def test_create_messages_from_logs_reads_in_memory_entries(tmp_path: Path, prompt):
     logger = FileLogger(str(tmp_path / "rollout"))
-    logger.log(
-        "completion-id",
-        {
-            "input": [HumanMessage(content="hello")],
-            "output": AIMessage(content="hi"),
-            "tools": None,
-        },
-    )
+    model = LoggingLLM(FakeListChatModel(responses=["hi"]), logger)
+    model.invoke(prompt)
 
     trajectory = create_messages_from_logs(logger, Trajectory())
 

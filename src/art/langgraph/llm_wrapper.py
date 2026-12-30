@@ -52,11 +52,11 @@ def create_messages_from_logs(logger: FileLogger, trajectory: Trajectory):
         new_tools = log_entry[1]["tools"]
         raw_output = output.get("raw") if hasattr(output, "get") else output
 
-        input_msgs = (
-            log_entry[1]["input"].to_messages()
-            if isinstance(log_entry[1]["input"], ChatPromptValue)
-            else log_entry[1]["input"]
-        )
+        input_msgs = log_entry[1]["input"]
+        if isinstance(input_msgs, str):
+            input_msgs = [HumanMessage(content=input_msgs)]
+        elif isinstance(input_msgs, ChatPromptValue):
+            input_msgs = input_msgs.to_messages()
         new_conversation = input_msgs + [raw_output]
 
         # Try to match with existing conversations
