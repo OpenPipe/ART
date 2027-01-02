@@ -16,6 +16,7 @@ from transformers.tokenization_utils_base import BatchEncoding, PreTrainedTokeni
 if TYPE_CHECKING:
     from transformers.image_processing_utils import BaseImageProcessor
 
+from .._nytro import batch_grpo_advantages as _nytro_batch_grpo_advantages
 from ..openai import ART_MOE_ROUTING_METADATA_KEY
 from ..trajectories import (
     ChatCompletionsExchange,
@@ -36,7 +37,6 @@ from ..utils.chat_template import (
     merge_chat_template_kwargs,
     normalize_tool_call_arguments_for_chat_template,
 )
-from .._nytro import batch_grpo_advantages as _nytro_batch_grpo_advantages
 from ..utils.grpo import rewards_have_zero_variance
 from .dynamo_tokens import choice_completion_logprobs, has_completion_logprobs
 from .moe_routing import (
