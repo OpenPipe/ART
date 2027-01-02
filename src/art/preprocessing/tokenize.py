@@ -16,6 +16,7 @@ from transformers.tokenization_utils_base import BatchEncoding, PreTrainedTokeni
 if TYPE_CHECKING:
     from transformers.image_processing_utils import BaseImageProcessor
 
+from .._nytro import batch_grpo_advantages as _nytro_batch_grpo_advantages
 from ..openai import ART_MOE_ROUTING_METADATA_KEY
 from ..trajectories import (
     ChatCompletionsExchange,
@@ -755,26 +756,42 @@ def tokenize_trajectory_groups(
     model: ModelSelector | str | None = None,
     _max_sequence_length: int | None = None,
 ) -> Generator["TokenizedResult", None, None]:
+    _precomputed_adv: list[list[float]] | None = None
+    if scale_rewards and len(trajectory_groups) >= 2:
+        _precomputed_adv = _nytro_batch_grpo_advantages(
+            [[t.reward for t in g] for g in trajectory_groups],
+            eps=1e-6,
+        )
     for prompt_id, group in enumerate(trajectory_groups):
         if not group:
             continue
         results: list[TokenizedResult] = []
-        zero_variance = rewards_have_zero_variance(
-            [trajectory.reward for trajectory in group]
-        )
-        # Calculate GRPO group mean and standard deviation
-        reward_mean = sum(trajectory.reward for trajectory in group) / len(group)
-        reward_std = 0.0
-        if not zero_variance:
-            reward_std = math.sqrt(
-                sum((trajectory.reward - reward_mean) ** 2 for trajectory in group)
-                / len(group)
+        if _precomputed_adv is not None:
+            group_advantages: list[float] | None = _precomputed_adv[prompt_id]
+            zero_variance = False
+            reward_mean = 0.0
+            reward_std = 0.0
+        else:
+            group_advantages = None
+            zero_variance = rewards_have_zero_variance(
+                [trajectory.reward for trajectory in group]
             )
-        for trajectory in group:
+            # Calculate GRPO group mean and standard deviation
+            reward_mean = sum(trajectory.reward for trajectory in group) / len(group)
+            reward_std = 0.0
+            if not zero_variance:
+                reward_std = math.sqrt(
+                    sum((trajectory.reward - reward_mean) ** 2 for trajectory in group)
+                    / len(group)
+                )
+        for _traj_idx, trajectory in enumerate(group):
             # Calculate GRPO advantage for this trajectory
-            advantage = 0.0 if zero_variance else trajectory.reward - reward_mean
-            if scale_rewards:
-                advantage /= reward_std + 1e-6
+            if group_advantages is not None:
+                advantage = group_advantages[_traj_idx]
+            else:
+                advantage = 0.0 if zero_variance else trajectory.reward - reward_mean
+                if scale_rewards:
+                    advantage /= reward_std + 1e-6
             if advantage == 0 and drop_zero_advantage_trajectories:
                 continue
             if trajectory.exchanges:
@@ -946,14 +963,12 @@ def tokenize_trajectory_groups(
         # TODO: Potentially support multiple prompts per group
         # Initial thought is to sort the results by token_ids and then
         # successively group prompts with the same prefix.
-        prompt_length = len(
-            list(
-                takewhile(
-                    lambda x: len(set(x)) == 1,
-                    zip(*(r.token_ids for r in results)),
-                )
-            )
-        )
+        prompt_length = 0
+        for row in zip(*(r.token_ids for r in results)):
+            first = row[0]
+            if any(tok != first for tok in row[1:]):
+                break
+            prompt_length += 1
         first_trainable_index = min(
             (
                 next(
