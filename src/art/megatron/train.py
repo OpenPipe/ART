@@ -36,9 +36,8 @@ import torch
 from torch._inductor.runtime.cache_dir_utils import cache_dir as inductor_cache_dir
 
 from art import dev, types
+from art.fipo import FIPOConfig, FIPODiagnosticsAccumulator
 from art.loss import (
-    AlignedLossInputs,
-    LossInputs,
     LossOffPolicyDiagnosticsAccumulator,
     loss_fn,
     shift_tensor,
@@ -630,6 +629,11 @@ def execute_megatron_rl_job(
         num_sequences, packed_sequence_length = map(int, packed_tensors["tokens"].shape)
         num_steps = math.ceil(num_sequences / global_grad_accumulation_sequences)
         topology = _infer_parallel_topology(runtime.model)
+        if (
+            job.experimental_config.fipo is not None
+            and job.experimental_config.fipo.enabled
+        ):
+            _validate_fipo_topology(topology)
         has_local_loss_stage = any(chunk_post_process(chunk) for chunk in runtime.model)
         hybridep_token_counts_by_step = (
             [
@@ -1038,10 +1042,7 @@ def _sft_validation_loss(
 
 
 def _experimental_train_config(job: TrainJobSpec) -> dev.TrainConfig:
-    return cast(
-        dev.TrainConfig,
-        job.experimental_config.model_dump(exclude_none=True),
-    )
+    return job.experimental_config.to_train_config()
 
 
 def _moe_replay_strict(job: TrainJobSpec) -> bool:
@@ -1583,12 +1584,10 @@ def _install_schedule_finalize(model_chunks: ModelChunks) -> None:
         config.finalize_model_grads_func = finalize_model_grads_extended
 
 
-def _zero_logprob_graph_contribution(
-    new_logprobs: torch.Tensor,
-    loss_inputs: LossInputs | AlignedLossInputs,
-) -> torch.Tensor:
-    assistant_mask = loss_inputs.align_inputs().assistant_mask.to(dtype=torch.bool)
-    return new_logprobs.masked_fill(~assistant_mask, 0.0).sum() * 0.0
+def _zero_logprob_graph_contribution(new_logprobs: torch.Tensor) -> torch.Tensor:
+    # An empty reduction keeps the autograd edge without risking inf * 0
+    # from a half-precision sum, including for ignored microbatches.
+    return new_logprobs[..., :0].sum()
 
 
 def _globalize_context_parallel_logprob_batch(
@@ -2787,6 +2786,13 @@ def _run_training_schedule(
     return outputs, metrics
 
 
+def _validate_fipo_topology(topology: ParallelTopology) -> None:
+    if int(topology.cp) > 1:
+        raise ValueError(
+            "FIPO requires full trajectories. Set cp=1 or fipo_enabled=False."
+        )
+
+
 def run_training_step(
     *,
     model_chunks: ModelChunks,
@@ -2809,6 +2815,7 @@ def run_training_step(
     inter_forward_backward_timing: _InterForwardBackwardTiming | None = None,
 ) -> TrainStepResult:
     schedule_prepare_started = time.perf_counter()
+    fipo_enabled = FIPOConfig.from_train_config(experimental_config).enabled
     micro_inputs = inputs if isinstance(inputs, list) else [inputs]
     if not micro_inputs:
         raise ValueError("run_training_step requires at least one packed sequence")
@@ -2835,6 +2842,8 @@ def run_training_step(
 
     device = next(model_chunks[0].parameters()).device
     topology = _infer_parallel_topology(model_chunks)
+    if fipo_enabled:
+        _validate_fipo_topology(topology)
     trace_token_uids = context_parallel_trace_token_uids_enabled(
         topology,
         moe_routing_replay_controller,
@@ -2913,17 +2922,25 @@ def run_training_step(
 
         def reduce_loss(output_tensor: torch.Tensor):
             new_logprobs = -output_tensor
-            compact_loss_inputs = token_output.compact_loss_inputs(prepared.loss_inputs)
+            if fipo_enabled:
+                # Preserve row boundaries and distances across non-assistant turns.
+                loss_inputs = prepared.loss_inputs.align_inputs()
+                policy_logprobs = token_output.restore(new_logprobs)
+                ref_logprobs = prepared.ref_logprobs
+            else:
+                loss_inputs = token_output.compact_loss_inputs(prepared.loss_inputs)
+                policy_logprobs = new_logprobs
+                ref_logprobs = token_output.select_optional(prepared.ref_logprobs)
             loss_info = loss_fn(
-                compact_loss_inputs,
-                new_logprobs=new_logprobs,
-                ref_logprobs=token_output.select_optional(prepared.ref_logprobs),
+                loss_inputs,
+                new_logprobs=policy_logprobs,
+                ref_logprobs=ref_logprobs,
                 entropies=None,
                 experimental_config=experimental_config,
                 reduction="sum",
             )
             micro_loss = loss_info.policy_loss + _zero_logprob_graph_contribution(
-                new_logprobs, compact_loss_inputs
+                policy_logprobs
             )
             if not micro_loss.requires_grad:
                 raise RuntimeError(
@@ -2932,6 +2949,11 @@ def run_training_step(
                 )
             num_tokens = _local_trainable_token_count_tensor(
                 [prepared.loss_inputs], device=device
+            )
+            restored = (
+                policy_logprobs.detach()
+                if fipo_enabled
+                else token_output.restore(new_logprobs.detach())
             )
             return (
                 micro_loss,
@@ -2946,9 +2968,8 @@ def run_training_step(
                         else float(loss_info.kl_policy_ref.item())
                     ),
                     "offpolicy_diagnostics": loss_info.offpolicy_diagnostics,
-                    "new_logprobs": token_output.restore(new_logprobs.detach()).to(
-                        "cpu"
-                    ),
+                    "fipo_diagnostics": loss_info.fipo_diagnostics,
+                    "new_logprobs": restored.to("cpu"),
                 },
             )
 
@@ -2993,8 +3014,11 @@ def run_training_step(
         if (value := data["kl_policy_ref"]) is not None
     ]
     loss_diagnostics = LossOffPolicyDiagnosticsAccumulator()
+    fipo_diagnostics = FIPODiagnosticsAccumulator() if fipo_enabled else None
     for data in pipeline_results:
         loss_diagnostics.add(data["offpolicy_diagnostics"])
+        if fipo_diagnostics is not None:
+            fipo_diagnostics.add(data["fipo_diagnostics"])
 
     token_count = _local_trainable_token_count_tensor(
         [prepared.loss_inputs for prepared in prepared_micros],
@@ -3021,6 +3045,12 @@ def run_training_step(
     loss_metrics = loss_diagnostics.to_metrics(
         group=ps.get_data_parallel_group(with_context_parallel=True),
     )
+    if fipo_diagnostics is not None:
+        loss_metrics.update(
+            fipo_diagnostics.to_metrics(
+                group=ps.get_data_parallel_group(with_context_parallel=True),
+            )
+        )
     loss_metrics_s = time.perf_counter() - loss_metrics_started
     inter_metrics_started = time.perf_counter()
     inter_metrics = collect_inter_schedule_metrics()

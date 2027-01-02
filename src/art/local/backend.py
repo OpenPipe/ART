@@ -46,6 +46,7 @@ from typing_extensions import Self
 if TYPE_CHECKING:
     from transformers.image_processing_utils import BaseImageProcessor
 
+from art.fipo import FIPOConfig
 from art.utils.output_dirs import (
     get_default_art_path,
     get_model_dir,
@@ -1308,6 +1309,7 @@ class LocalBackend:
         max_negative_advantage_importance_sampling_weight: float | None = None,
         mask_prob_ratio: bool = False,
         # Experimental parameters
+        fipo_config: FIPOConfig | None = None,
         kimi_k2_tau: float | None = None,
         precalculate_logprobs: bool = False,
         # LocalBackend-specific parameters
@@ -1370,6 +1372,7 @@ class LocalBackend:
             max_negative_advantage_importance_sampling_weight: Maximum weight
                 for negative advantage samples.
             mask_prob_ratio: Whether to mask probability ratios. Defaults to False.
+            fipo_config: Optional Future-KL influence settings for PPO or CISPO.
             kimi_k2_tau: Tau parameter for Kimi K2 algorithm.
             precalculate_logprobs: Whether to precalculate logprobs.
             allow_training_without_logprobs: Allow training even when no logprobs
@@ -1462,6 +1465,8 @@ class LocalBackend:
             final_training_step=final_training_step,
             grad_accumulation_sequences=grad_accumulation_sequences,
         )
+        if fipo_config is not None and fipo_config.enabled:
+            dev_config.update(fipo_config.to_train_config())
 
         # Collect metrics from training
         training_metrics: list[dict[str, float]] = []

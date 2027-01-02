@@ -64,7 +64,10 @@ export const navigation: NavigationGroup[] = [
   },
   {
     label: "Experimental",
-    items: [{ label: "GSPO", slug: "experimental/gspo" }],
+    items: [
+      { label: "GSPO", slug: "experimental/gspo" },
+      { label: "FIPO", slug: "experimental/fipo" },
+    ],
   },
 ];
 

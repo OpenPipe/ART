@@ -1,0 +1,104 @@
+---
+title: "FIPO (Future-KL Influenced Policy Optimization)"
+description: "Weight token advantages using discounted policy changes later in the same trajectory"
+---
+
+import { Note } from "../../../components/mdx-components";
+
+<Note>
+FIPO is an experimental feature. The API and behavior may change in future releases.
+</Note>
+
+## Overview
+
+[Future-KL Influenced Policy Optimization](https://arxiv.org/abs/2603.19835) (FIPO) uses changes in the probability of a completion to adjust the training signal for each assistant token. Two tokens with the same starting advantage can receive different updates depending on how the policy changed over the rest of their trajectory.
+
+FIPO is off by default. You can enable it with either CISPO or PPO. It uses the current and old policy log probabilities already available to ART, so it doesn't require a separate reference model.
+
+## How It Works
+
+For each sampled token, ART computes the change in log probability from the old policy to the current policy. The default estimator, `k1`, keeps the sign of that change. The sum includes the current token and discounts later tokens by their distance, following [equations (4)–(7) in the paper](https://arxiv.org/abs/2603.19835).
+
+```text
+Δⱼ = log πθ(yⱼ | prefixⱼ) − log πold(yⱼ | prefixⱼ)
+γ  = 2^(−1/τ)
+Fₜ = ∑ⱼ₌ₜᵀ γ^(j−t) Mⱼ Δⱼ
+wₜ = clip(exp(α Fₜ), clip_low, clip_high)
+```
+
+Here, `T` is the last position in the trajectory. The participation mask `Mⱼ` selects assistant tokens whose importance ratio is within the optional participation cap. With the default half-life `τ = 32`, a shift 32 positions ahead contributes half as much as the same shift at the current token.
+
+The paper uses a token-level ratio cap in equation (5). ART leaves this cap off by default. To use a threshold of 10, set `participation_ratio_cap=10.0` and keep token-level importance sampling. ART also bounds each log-ratio before computing the estimator, using ±10 for FP16 differences and ±20 otherwise.
+
+By default, influence weights range from 1.0 to 1.2. A positive Future-KL can increase the magnitude of an update by up to 20%. Set the lower bound to 0.8 to let negative Future-KL reduce the magnitude as well.
+
+ART applies an additional safety rule when the adjusted advantage is negative and the importance ratio exceeds the threshold. This rule and the participation cap use the ratio at the configured `importance_sampling_level`, before ratio clipping or masking.
+
+```text
+if Aₜ < 0 and rₜ > safety_threshold:
+    wₜ = clip(wₜ, safety_min_weight, 1.0)
+
+Ãₜ = Aₜ × stop_gradient(wₜ)
+```
+
+ART applies this token-level adjustment after `kimi_k2_tau` and any reference KL penalty. PPO or CISPO then uses the adjusted advantage. Gradients do not flow through the Future-KL weights.
+
+### Packed and multi-turn trajectories
+
+Each row starts a new scan. Within a row, every change in `group_ids` ends a trajectory, even if an earlier ID appears again later. Zero is a valid ID. The `assistant_mask` determines which tokens contribute.
+
+User messages and tool results within the same trajectory count toward distance but contribute no drift. For example, if two assistant tokens have two masked tokens between them, the later token's contribution to the earlier one is multiplied by `γ³`. Excluding a token with the participation cap also preserves its position.
+
+## Configuration
+
+Pass a `FIPOConfig` to `LocalBackend.train`. This example enables PPO with a 32-token half-life and excludes importance ratios above 3 from the sum.
+
+```python
+from art.fipo import FIPOConfig
+
+result = await backend.train(
+    model,
+    trajectory_groups,
+    loss_fn="ppo",
+    fipo_config=FIPOConfig(
+        enabled=True,
+        decay_rate=32.0,
+        participation_ratio_cap=3.0,
+    ),
+)
+await model.log(trajectory_groups, metrics=result.metrics, step=result.step, split="train")
+```
+
+For a fixed discount, use `FIPOConfig(enabled=True, decay_rate=None, gamma=0.95)`. When calling `art.loss.loss_fn` directly, use the prefixed keys in `experimental_config` shown below. For example, `{"fipo_enabled": True, "fipo_gamma": 0.95}` selects the same discount.
+
+| Training key | Default | Meaning |
+| --- | --- | --- |
+| `fipo_enabled` | `False` | Enable advantage modulation and diagnostics. |
+| `fipo_decay_rate` | `32.0` | Positive half-life in tokens. Set to `None` when supplying `gamma` to `FIPOConfig`. |
+| `fipo_gamma` | `None` | Direct discount in [0, 1]. Zero keeps only the current token. One gives all participating tokens equal weight. |
+| `fipo_alpha` | `1.0` | Nonnegative scale inside the exponential. Zero gives unit weights with the default bounds. |
+| `fipo_kl_mode` | `"k1"` | Use signed `Δ` (`k1`), `Δ² / 2` (`k2`), or `expm1(Δ) − Δ` (`k3`). |
+| `fipo_clip_low` | `1.0` | Lower influence bound. Use `None` to disable. |
+| `fipo_clip_high` | `1.2` | Upper influence bound. Use `None` to disable. |
+| `fipo_safety_threshold` | `2.0` | Positive ratio threshold for the negative-advantage guard. Use `None` to disable. |
+| `fipo_safety_min_weight` | `0.8` | Minimum guarded weight in [0, 1]. The maximum is 1. |
+| `fipo_participation_ratio_cap` | `None` | Optional positive ratio limit for contributions to Future-KL. An excluded token can still receive an update. |
+| `fipo_max_future_kl` | `20.0` | Positive bound on the absolute scaled signal before exponentiation. ART also limits the exponent to avoid overflow. |
+| `fipo_chunk_size` | `256` | Positive integer scan block width. Smaller blocks use less temporary memory without shortening the horizon. |
+
+## Diagnostics
+
+ART counts assistant tokens with nonzero training weights. Each such token counts once, regardless of the size of its training weight.
+
+| Metric | Interpretation |
+| --- | --- |
+| `loss/fipo_future_kl_mean` | Mean discounted signal before scaling and clipping. |
+| `loss/fipo_influence_weight_mean` | Mean final multiplier after clipping and safety adjustments. |
+| `loss/fipo_clipped_token_fraction` | Fraction changed by the influence bounds before the safety rule. |
+| `loss/fipo_safety_keep_ratio` | Fraction that did not trigger the negative-advantage guard. |
+| `loss/fipo_participating_token_fraction` | Fraction eligible to contribute to Future-KL. |
+
+## Limitations
+
+- Sharded context parallelism is unsupported. Each rank needs the full trajectory in token order. Disable context parallelism or turn off FIPO.
+- The packed scan builds a temporary matrix for each block. Its memory use grows quadratically with `fipo_chunk_size` and linearly with batch size.

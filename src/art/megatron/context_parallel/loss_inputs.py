@@ -9,6 +9,15 @@ class ContextParallelLossInputs(AlignedLossInputs):
     loss_all_reduce_group: Any | None = None
     entropies_are_aligned: bool = True
 
+    def validate_fipo_supported(self) -> None:
+        if self.loss_all_reduce_group is not None:
+            raise ValueError(
+                "FIPO is not supported with sharded ContextParallelLossInputs "
+                "(loss_all_reduce_group is set) because discounted future KL requires "
+                "full contiguous trajectory order across ranks. Disable context "
+                "parallelism or set fipo_enabled=False."
+            )
+
     def group_mean(self, values: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
         if self.loss_all_reduce_group is None:
             return super().group_mean(values, by)
