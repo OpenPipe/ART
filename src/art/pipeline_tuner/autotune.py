@@ -1073,12 +1073,83 @@ class PipelineAutotuner:
             risks[groups] = inherited_spill_probability
         return risks
 
-    def _packing_probability_upper(self, *, events: float, trials: float) -> float:
-        from scipy.stats import beta as beta_distribution
+    @staticmethod
+    def _betacf(a: float, b: float, x: float) -> float:
+        """Modified Lentz continued fraction for regularized incomplete beta."""
+        eps = 3.0e-14
+        fpmin = 1.0e-300
+        qab = a + b
+        qap = a + 1.0
+        qam = a - 1.0
+        c = 1.0
+        d = 1.0 - qab * x / qap
+        if abs(d) < fpmin:
+            d = fpmin
+        d = 1.0 / d
+        h = d
+        for m in range(1, 201):
+            m2 = 2 * m
+            aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+            d = 1.0 + aa * d
+            if abs(d) < fpmin:
+                d = fpmin
+            c = 1.0 + aa / c
+            if abs(c) < fpmin:
+                c = fpmin
+            d = 1.0 / d
+            h *= d * c
+            aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+            d = 1.0 + aa * d
+            if abs(d) < fpmin:
+                d = fpmin
+            c = 1.0 + aa / c
+            if abs(c) < fpmin:
+                c = fpmin
+            d = 1.0 / d
+            delta = d * c
+            h *= delta
+            if abs(delta - 1.0) < eps:
+                break
+        return h
 
+    @classmethod
+    def _betainc(cls, a: float, b: float, x: float) -> float:
+        if x <= 0.0:
+            return 0.0
+        if x >= 1.0:
+            return 1.0
+        bt = math.exp(
+            math.lgamma(a + b)
+            - math.lgamma(a)
+            - math.lgamma(b)
+            + a * math.log(x)
+            + b * math.log1p(-x)
+        )
+        if x < (a + 1.0) / (a + b + 2.0):
+            return bt * cls._betacf(a, b, x) / a
+        return 1.0 - bt * cls._betacf(b, a, 1.0 - x) / b
+
+    @classmethod
+    def _beta_ppf(cls, p: float, a: float, b: float) -> float:
+        if p <= 0.0:
+            return 0.0
+        if p >= 1.0:
+            return 1.0
+        lo, hi = 0.0, 1.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if cls._betainc(a, b, mid) < p:
+                lo = mid
+            else:
+                hi = mid
+            if hi - lo <= 1.0e-13:
+                break
+        return 0.5 * (lo + hi)
+
+    def _packing_probability_upper(self, *, events: float, trials: float) -> float:
         non_events = max(0.0, trials - events)
         value = float(
-            beta_distribution.ppf(
+            self._beta_ppf(
                 self.config.packing_spill_confidence,
                 self.config.packing_spill_prior_alpha + events,
                 self.config.packing_spill_prior_beta + non_events,
