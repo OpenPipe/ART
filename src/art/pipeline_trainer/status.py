@@ -330,11 +330,9 @@ class StatusReporter:
         return sum(1 for group in batch if self._group_zero_variance(group))
 
     def _group_zero_variance(self, group: TrajectoryGroup) -> bool:
-        rewards = [t.reward for t in group.trajectories]
-        if len(rewards) <= 1:
-            return True
-        first = rewards[0]
-        return all(abs(r - first) <= 1e-12 for r in rewards[1:])
+        from ..utils.grpo import rewards_have_zero_variance
+
+        return rewards_have_zero_variance([t.reward for t in group.trajectories])
 
     def _compute_group_std_dev(self, group: TrajectoryGroup) -> float:
         rewards = [t.reward for t in group.trajectories]

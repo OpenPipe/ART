@@ -684,9 +684,10 @@ def _first_trainable_token_index(
     logprobs: np.ndarray,
 ) -> int:
     # Prompt scores are metadata; only the mask identifies training targets.
-    trainable = assistant_mask
-    indices = np.flatnonzero(trainable)
-    return int(indices[0]) if int(indices.size) > 0 else int(assistant_mask.shape[0])
+    if assistant_mask.size == 0:
+        return 0
+    idx = int(np.argmax(assistant_mask))
+    return idx if bool(assistant_mask[idx]) else int(assistant_mask.shape[0])
 
 
 def _prefix_tree_row_plan(
