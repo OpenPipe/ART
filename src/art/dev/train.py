@@ -20,6 +20,30 @@ positive advantages. Defaults to 0.0 (perfectly balanced)."""
     epsilon_high: (
         float | None
     )  # asymmetric clip upper bound. Defaults to epsilon when None
+    fipo_alpha: float
+    """Scale Future-KL before exponentiation. Defaults to 1.0."""
+    fipo_chunk_size: int
+    """Block width for the reverse scan. Defaults to 256 tokens."""
+    fipo_clip_high: float | None
+    """Upper influence weight bound (1.2). None disables it."""
+    fipo_clip_low: float | None
+    """Lower influence weight bound (1.0). None disables it."""
+    fipo_decay_rate: float | None
+    """Future-KL half-life in tokens (32.0). Mutually exclusive with fipo_gamma."""
+    fipo_enabled: bool
+    """Enable Future-KL Influenced Policy Optimization. Defaults to False."""
+    fipo_gamma: float | None
+    """Explicit per-token discount in [0, 1] in place of the half-life."""
+    fipo_kl_mode: Literal["k1", "k2", "k3"]
+    """Per-token estimator. Defaults to the signed log-ratio (k1)."""
+    fipo_max_future_kl: float
+    """Limit the absolute scaled Future-KL before exponentiation. Defaults to 20."""
+    fipo_participation_ratio_cap: float | None
+    """Exclude ratios above this value from Future-KL. Defaults to None."""
+    fipo_safety_min_weight: float
+    """Minimum weight when the negative-advantage guard fires. Defaults to 0.8."""
+    fipo_safety_threshold: float | None
+    """Ratio above which to guard negative advantages (2.0). None disables it."""
     importance_sampling_level: Literal[
         "token", "sequence", "average", "geometric_average"
     ]

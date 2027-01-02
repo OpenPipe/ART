@@ -1190,16 +1190,13 @@ class DistributedMegatronService:
         experimental_config: dev.TrainConfig,
     ) -> AsyncIterator[dict[str, float]]:
         def build_job(fields: _TrainerJobFields) -> TrainerJobSpec:
-            values = {
-                key: value
-                for key, value in experimental_config.items()
-                if key in ExperimentalTrainConfig.model_fields and value is not None
-            }
             return TrainJobSpec(
                 **fields,
                 batch=batch.leases.ref,
                 config=CurrentTrainConfig.model_validate(config.model_dump()),
-                experimental_config=ExperimentalTrainConfig.model_validate(values),
+                experimental_config=ExperimentalTrainConfig.from_train_config(
+                    experimental_config
+                ),
             )
 
         dispatch_event = self._take_pipeline_train_dispatch()

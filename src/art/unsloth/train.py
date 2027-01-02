@@ -510,6 +510,9 @@ def get_compute_loss_fn(trainer: "GRPOTrainer") -> Callable[..., torch.Tensor]:
             trainer._metrics["train"]["loss/kl_policy_ref"].append(
                 loss.kl_policy_ref.item()
             )
+        if loss.fipo_diagnostics is not None:
+            for key, value in loss.fipo_diagnostics.to_metrics().items():
+                trainer._metrics["train"][key].append(value)
         return loss.policy_loss
 
     return compute_loss

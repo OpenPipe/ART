@@ -4,13 +4,15 @@ from collections.abc import Sequence
 import hashlib
 import json
 import math
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
+from art import dev
 from art.distributed.adapter_transport import AdapterTransferTarget
 from art.distributed.data_plane import PackedBatchRef
 from art.distributed.specs import NixlTransportSpec, TrainerMeshSpec
+from art.fipo import FIPOConfig
 from art.types import TrainConfig, TrainSFTConfig
 
 
@@ -98,6 +100,9 @@ class ExperimentalTrainConfig(_Spec):
     allow_training_without_logprobs: bool | None = None
     epsilon: float | None = None
     epsilon_high: float | None = None
+    fipo: FIPOConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None or not value.enabled
+    )
     importance_sampling_level: Literal[
         "token", "sequence", "average", "geometric_average"
     ] = "token"
@@ -119,6 +124,26 @@ class ExperimentalTrainConfig(_Spec):
     scale_rewards: bool = True
     truncated_importance_sampling: float | None = None
     moe_routing_replay_strict: bool = True
+
+    @classmethod
+    def from_train_config(cls, config: dev.TrainConfig) -> "ExperimentalTrainConfig":
+        values = {
+            key: value
+            for key, value in config.items()
+            if key != "fipo" and key in cls.model_fields and value is not None
+        }
+        if config.get("fipo_enabled", False) is not False:
+            values["fipo"] = FIPOConfig.from_train_config(config)
+        return cls.model_validate(values)
+
+    def to_train_config(self) -> dev.TrainConfig:
+        config = cast(
+            dev.TrainConfig, self.model_dump(exclude={"fipo"}, exclude_none=True)
+        )
+        # None explicitly disables individual FIPO bounds.
+        if self.fipo is not None and self.fipo.enabled:
+            config.update(self.fipo.to_train_config())
+        return config
 
 
 class TrainerGeneration(_Spec):

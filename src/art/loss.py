@@ -4,6 +4,7 @@ import warnings
 from pydantic import BaseModel, ConfigDict
 import torch
 
+from art.fipo import FIPOConfig, FIPODiagnostics, compute_fipo_influence
 from art.utils.group_aggregate import group_aggregate
 
 from . import dev
@@ -177,6 +178,7 @@ class Loss(BaseModel):
     probs_corr: torch.Tensor
     kl_policy_ref: torch.Tensor | None = None
     offpolicy_diagnostics: LossOffPolicyDiagnostics | None = None
+    fipo_diagnostics: FIPODiagnostics | None = None
 
 
 class AlignedLossInputs(BaseModel):
@@ -192,6 +194,9 @@ class AlignedLossInputs(BaseModel):
 
     def align_inputs(self) -> "AlignedLossInputs":
         return self
+
+    def validate_fipo_supported(self) -> None:
+        """Sharded subclasses must reject scans without full trajectory order."""
 
     def group_mean(self, values: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
         return group_aggregate(values, by=by, reduce="mean")
@@ -270,6 +275,11 @@ def loss_fn(
     reduction: Literal["mean", "sum"] = "mean",
 ) -> Loss:
     aligned_inputs = inputs.align_inputs()
+    fipo_config = None
+    if experimental_config.get("fipo_enabled", False) is not False:
+        fipo_config = FIPOConfig.from_train_config(experimental_config)
+        # Reject sharded inputs before any group means or KL collectives.
+        aligned_inputs.validate_fipo_supported()
     old_logprobs = aligned_inputs.old_logprobs
     advantages = aligned_inputs.advantages
     assistant_mask_bool = aligned_inputs.assistant_mask.to(dtype=torch.bool)
@@ -279,6 +289,15 @@ def loss_fn(
         ref_logprobs = _mask_ignored_tokens(ref_logprobs, assistant_mask_bool)
     assistant_mask = assistant_mask_bool.to(new_logprobs.dtype)
     weights = aligned_inputs.weights
+    if fipo_config is not None:
+        # Zero multiplication cannot mask NaN padding. Half-precision products
+        # and even the denominator for an empty mask can overflow or underflow.
+        advantages = _mask_ignored_tokens(advantages, assistant_mask_bool)
+        weights = _mask_ignored_tokens(weights, assistant_mask_bool)
+        if advantages.dtype in (torch.float16, torch.bfloat16):
+            advantages = advantages.float()
+        if new_logprobs.dtype in (torch.float16, torch.bfloat16):
+            assistant_mask = assistant_mask.float()
     probs_corr = compute_probs_corr(
         torch.where(
             assistant_mask_bool,
@@ -354,6 +373,20 @@ def loss_fn(
         kl_penalty = kl_penalty_coef * (avg_kl - kl_per_token) * assistant_mask
         advantages = advantages + kl_penalty
         kl_policy_ref = avg_kl
+    fipo_diagnostics: FIPODiagnostics | None = None
+    if fipo_config is not None:
+        fipo_weight, fipo_diagnostics = compute_fipo_influence(
+            logprob_diff=logprob_diff,
+            prob_ratio=raw_prob_ratio,
+            advantages=advantages,
+            assistant_mask=assistant_mask_bool,
+            config=fipo_config,
+            group_ids=aligned_inputs.group_ids,
+            weights=weights,
+            log_ratio_bound=log_ratio_bound,
+            policy_dtype=new_logprobs.dtype,
+        )
+        advantages = advantages * fipo_weight
     offpolicy_diagnostics = LossOffPolicyDiagnostics.from_tensors(
         prob_ratio=raw_prob_ratio,
         advantages=advantages,
@@ -411,6 +444,7 @@ def loss_fn(
         probs_corr=probs_corr,
         kl_policy_ref=kl_policy_ref,
         offpolicy_diagnostics=offpolicy_diagnostics,
+        fipo_diagnostics=fipo_diagnostics,
     )
 
 
